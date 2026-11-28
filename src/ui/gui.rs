@@ -4163,9 +4163,12 @@ impl GpGuiApp {
         if !linked && self.mail_send_open(write_ch) && self.take_mail_line(write_ch, &line) {
             return;
         }
+        // Monitor text is sent as written. `//Help` there is not a command.
+        // A channel runs a command only when the line itself starts with `//`.
+        let on_monitor = matches!(self.active, ActivePane::Monitor);
         // Local test of a script: the next typed line is its input.
         // A second //RUN is refused. A linked channel sends typed text onward.
-        if !linked && self.external_busy(write_ch) {
+        if !on_monitor && !linked && self.external_busy(write_ch) {
             if self.another_run(&line) {
                 self.warn_running(write_ch);
                 return;
@@ -4200,27 +4203,30 @@ impl GpGuiApp {
         // A linked channel: `//mh` and the rest go to the other station.
         // Running them here as well shows this station's answer (its own
         // heard list) and then the other station's answer on top.
-        if let Some((action, args)) = parse_line(&line) {
-            if typed_runs_locally(linked, action) {
-                self.handle_remote(action, &args);
-                return;
-            }
-            // A linked `//RTT` would make DOS answer `//e //rtt #<short clock>`
-            // and then ignore the echo. Send our own millisecond stamp for
-            // DOS to echo, so the trip is measured here when it comes back.
-            if linked
-                && action == RemoteAction::RoundTrip
-                && matches!(rtt_ask(&args), RttAsk::Probe)
-            {
-                if let ActivePane::Channel(n) = self.active {
-                    self.start_rtt(n);
+        // A leading space is prose (` //Help`), on a channel and on the monitor.
+        if !on_monitor {
+            if let Some((action, args)) = parse_line(&line) {
+                if typed_runs_locally(linked, action) {
+                    self.handle_remote(action, &args);
                     return;
                 }
+                // A linked `//RTT` would make DOS answer `//e //rtt #<short clock>`
+                // and then ignore the echo. Send our own millisecond stamp for
+                // DOS to echo, so the trip is measured here when it comes back.
+                if linked
+                    && action == RemoteAction::RoundTrip
+                    && matches!(rtt_ask(&args), RttAsk::Probe)
+                {
+                    if let ActivePane::Channel(n) = self.active {
+                        self.start_rtt(n);
+                        return;
+                    }
+                }
+            } else if !linked && slash_verb(&line).is_some() {
+                // Internal missed. GPI in data/, then an EXTERNAL program, then the refusal.
+                self.resolve_file_command(write_ch, &line);
+                return;
             }
-        } else if !linked && slash_verb(&line).is_some() {
-            // Internal missed. GPI in data/, then an EXTERNAL program, then the refusal.
-            self.resolve_file_command(write_ch, &line);
-            return;
         }
 
         let line = &channel_line;
@@ -8459,6 +8465,16 @@ impl GpGuiApp {
                 self.submit();
                 return;
             }
+            // Typing focuses the compose line so a click on the transcript
+            // is not required. Function keys and ALT+ shortcuts are not typing.
+            // Editor, menus, and panes without a compose line never get here.
+            if !self.popup_chrome_open() && compose_typing_wants_focus(ctx) {
+                if let Some(id) = self.compose_focus_id() {
+                    if ctx.memory(|m| m.focused()) != Some(id) {
+                        ctx.memory_mut(|m| m.request_focus(id));
+                    }
+                }
+            }
         }
         if eat_key(ctx, none, egui::Key::Insert) {
             self.status = "Insert/overwrite is not built yet".into();
@@ -9026,6 +9042,24 @@ fn beacon_file_label(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
+fn is_function_key(key: egui::Key) -> bool {
+    matches!(
+        key,
+        egui::Key::F1
+            | egui::Key::F2
+            | egui::Key::F3
+            | egui::Key::F4
+            | egui::Key::F5
+            | egui::Key::F6
+            | egui::Key::F7
+            | egui::Key::F8
+            | egui::Key::F9
+            | egui::Key::F10
+            | egui::Key::F11
+            | egui::Key::F12
+    )
+}
+
 fn fn_key(n: u8) -> Option<egui::Key> {
     Some(match n {
         1 => egui::Key::F1,
@@ -9290,6 +9324,52 @@ fn mods_match(have: egui::Modifiers, want: egui::Modifiers) -> bool {
         && have.shift == want.shift
         && have.ctrl == want.ctrl
         && have.command == want.command
+}
+
+/// A character, paste, or Backspace on Monitor or a channel.
+///
+/// Function keys and plain ALT+ chords are shortcuts, so they do not count.
+/// AltGr is Ctrl+Alt plus a character, and that still counts as typing.
+fn compose_typing_wants_focus(ctx: &Context) -> bool {
+    ctx.input(|i| {
+        if i.modifiers.alt && !i.modifiers.ctrl {
+            return false;
+        }
+        let mut typing = false;
+        for ev in &i.events {
+            match ev {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    if is_function_key(*key) || (modifiers.alt && !modifiers.ctrl) {
+                        return false;
+                    }
+                    if *key == egui::Key::Backspace
+                        && !modifiers.alt
+                        && !modifiers.ctrl
+                        && !modifiers.command
+                    {
+                        typing = true;
+                    }
+                }
+                egui::Event::Text(text) if text.chars().any(|c| !c.is_control()) => {
+                    typing = true;
+                }
+                egui::Event::Paste(text) if !text.is_empty() => typing = true,
+                egui::Event::Ime(egui::ImeEvent::Enabled) => typing = true,
+                egui::Event::Ime(egui::ImeEvent::Preedit(text) | egui::ImeEvent::Commit(text))
+                    if !text.is_empty() =>
+                {
+                    typing = true
+                }
+                _ => {}
+            }
+        }
+        typing
+    })
 }
 
 /// Consume `key` only when the modifier set matches. Shift-F is not F.
@@ -17704,6 +17784,137 @@ mod input_tests {
         });
     }
 
+    fn type_on_screen(
+        app: &mut GpGuiApp,
+        ctx: &Context,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+        text: &str,
+    ) {
+        let mut events = vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }];
+        if !text.is_empty() {
+            events.push(egui::Event::Text(text.to_string()));
+        }
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.poll_hotkeys(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.draw_prewrite(ui, ui.max_rect());
+                });
+            },
+        );
+    }
+
+    fn drop_focus(ctx: &Context) {
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+    }
+
+    #[test]
+    fn typing_on_monitor_or_channel_focuses_compose_and_keeps_the_character() {
+        with_offline_app("wa8ded", |app, _, ctx| {
+            app.show_radio_gate = false;
+            app.start_screen = None;
+            let none = egui::Modifiers::NONE;
+
+            app.active = ActivePane::Monitor;
+            drop_focus(ctx);
+            type_on_screen(app, ctx, egui::Key::Q, none, "q");
+            assert_eq!(app.compose[0].input, "q");
+            assert_eq!(ctx.memory(|m| m.focused()), Some(compose_id_for(0)));
+
+            app.compose[0].input.clear();
+            app.active = ActivePane::Channel(3);
+            drop_focus(ctx);
+            type_on_screen(app, ctx, egui::Key::K, none, "k");
+            assert_eq!(app.compose[3].input, "k");
+            assert_eq!(ctx.memory(|m| m.focused()), Some(compose_id_for(3)));
+            assert!(app.compose[0].input.is_empty());
+
+            app.compose[3].input = "ab".into();
+            drop_focus(ctx);
+            place_compose_caret(ctx, compose_id_for(3), 2);
+            type_on_screen(app, ctx, egui::Key::Backspace, none, "");
+            assert_eq!(app.compose[3].input, "a");
+
+            let alt_gr = egui::Modifiers {
+                alt: true,
+                ctrl: true,
+                command: true,
+                ..egui::Modifiers::NONE
+            };
+            app.compose[3].input.clear();
+            drop_focus(ctx);
+            type_on_screen(app, ctx, egui::Key::V, alt_gr, "@");
+            assert_eq!(app.compose[3].input, "@");
+            assert_eq!(app.active, ActivePane::Channel(3));
+
+            for slot in &mut app.compose {
+                slot.input.clear();
+            }
+            drop_focus(ctx);
+            type_on_screen(app, ctx, egui::Key::F1, none, "a");
+            assert_eq!(app.active, ActivePane::Channel(1));
+            assert!(app.compose.iter().all(|c| c.input.is_empty()));
+            assert_ne!(ctx.memory(|m| m.focused()), Some(compose_id_for(1)));
+
+            app.active = ActivePane::Channel(2);
+            drop_focus(ctx);
+            type_on_screen(app, ctx, egui::Key::M, egui::Modifiers::ALT, "m");
+            assert_eq!(app.active, ActivePane::Monitor);
+            assert!(app.compose.iter().all(|c| c.input.is_empty()));
+            assert_ne!(ctx.memory(|m| m.focused()), Some(compose_id_for(0)));
+
+            app.active = ActivePane::Monitor;
+            drop_focus(ctx);
+            type_on_screen(app, ctx, egui::Key::F8, egui::Modifiers::ALT, "x");
+            assert_eq!(app.active, ActivePane::Monitor);
+            assert!(app.compose[0].input.is_empty());
+            assert!(ctx.memory(|m| m.focused()).is_none());
+
+            for pane in [
+                ActivePane::Editor,
+                ActivePane::Mh,
+                ActivePane::Map,
+                ActivePane::Check,
+                ActivePane::List,
+                ActivePane::Spy(1),
+            ] {
+                app.active = pane;
+                drop_focus(ctx);
+                type_on_screen(app, ctx, egui::Key::Z, none, "z");
+                assert!(
+                    app.compose.iter().all(|c| c.input.is_empty()),
+                    "{pane:?} stole a character"
+                );
+                assert!(
+                    ctx.memory(|m| m.focused()).is_none(),
+                    "{pane:?} focused the compose line"
+                );
+            }
+
+            app.active = ActivePane::Monitor;
+            app.show_setup = true;
+            drop_focus(ctx);
+            type_on_screen(app, ctx, egui::Key::Z, none, "z");
+            assert!(app.compose[0].input.is_empty());
+            assert!(ctx.memory(|m| m.focused()).is_none());
+        });
+    }
+
     #[test]
     fn chat_relay_receives_packets_without_waiting_for_line_endings() {
         for protocol in ["wa8ded", "kiss", "baycom"] {
@@ -18076,6 +18287,52 @@ mod input_tests {
                 job.text[section.byte_range.clone()].contains("Grr and Stuff")
                     && section.format.color == Color32::from_rgb(170, 0, 0)
             }));
+        });
+    }
+
+    fn sent_payloads(rx: &mut mpsc::Receiver<TncCommand>) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Ok(command) = rx.try_recv() {
+            match command {
+                TncCommand::Session(SessionCommand::Send { data, .. })
+                | TncCommand::HostFrame { data, .. } => out.push(data),
+                TncCommand::Session(SessionCommand::Unproto { data, .. }) => out.push(data),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn monitor_sends_slash_lines_and_a_channel_runs_them_only_at_column_zero() {
+        with_offline_app("wa8ded", |app, rx, _| {
+            app.active = ActivePane::Monitor;
+            app.compose[0].input = "//VERSION".into();
+            app.submit();
+            assert_eq!(sent_payloads(rx), vec![b"//VERSION\r".to_vec()]);
+            assert!(!app.status.starts_with("remote "));
+
+            app.compose[0].input = " //VERSION".into();
+            app.submit();
+            assert_eq!(sent_payloads(rx), vec![b" //VERSION\r".to_vec()]);
+
+            app.active = ActivePane::Channel(1);
+            app.compose[1].input = " //VERSION".into();
+            app.submit();
+            assert_eq!(sent_payloads(rx), vec![b" //VERSION\r".to_vec()]);
+            assert!(!app.status.starts_with("remote "));
+
+            app.compose[1].input = "//VERSION".into();
+            app.submit();
+            let sent = sent_payloads(rx);
+            assert!(
+                sent.iter().any(|data| data.windows(6).any(|w| w == b"<GPNG>")),
+                "channel //VERSION should answer, got {sent:?}"
+            );
+            assert!(
+                sent.iter().all(|data| data != b"//VERSION\r"),
+                "channel //VERSION was sent instead of run: {sent:?}"
+            );
         });
     }
 

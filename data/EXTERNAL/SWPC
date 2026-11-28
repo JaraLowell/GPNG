@@ -1,337 +1,572 @@
 #!/usr/bin/env python3
-"""//RUN SWPC — NOAA Space Weather.
+"""//RUN CONDITIONS — 11 m propagation from Groningen.
 
-Start it from a linked channel with //RUN SWPC, or //SWPC (Remote must
-be on). It prints one report, reads no input, and exits. Bare //RUN is
-different: that sends RUN.GPI and starts nothing.
+Start it from a linked channel with //RUN CONDITIONS, or //CONDITIONS
+(Remote must be on). It prints one report, reads no input, and exits.
 
-The feed is the N0NBH HamQSL solar XML: flux, Kp, solar wind, the HF
-noise floor, and the calculated HF and VHF band conditions.
+Solar flux, Kp, X-ray class, flare odds, and the daily Ap/SFI outlook
+come from NOAA SWPC. Day and night are calculated for Groningen
+(53.22 N, 6.57 E) on the Europe/Amsterdam clock, which is CET in winter
+and CEST in summer. The hour line is the next 12 hours from now.
+
+The band call is an F2 estimate for 27 MHz, not a path forecast and not
+sporadic-E. From May through August the last line says so.
 """
 
 import math
-import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone, tzinfo
+
 import requests
 
-# --- STATION CONFIGURATION (Musselkanaal, NL) ---
-CALLSIGN = "NL0MSK"
-GRID = "JO32SW"
-LAT = 52.93
-LON = 7.01
+LAT = 53.219
+LON = 6.567
+FREQ = 27.2
+# Geometric elevation at sunrise, refraction and the sun's radius included.
+RISE = -0.833
+UA = "GPNG-Conditions/1.0"
 
-HAMQSL_URLS = [
-    "https://www.hamqsl.com/solarxml.php",
-    "http://www.hamqsl.com/solarxml.php",
-]
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/xml,application/xml,text/plain,*/*",
+SOURCES = {
+    "flux": "https://services.swpc.noaa.gov/json/f107_cm_flux.json",
+    "kp": "https://services.swpc.noaa.gov/json/planetary_k_index_1m.json",
+    "xray": "https://services.swpc.noaa.gov/json/goes/primary/xray-flares-latest.json",
+    "scales": "https://services.swpc.noaa.gov/products/noaa-scales.json",
+    "outlook": "https://services.swpc.noaa.gov/json/45-day-forecast.json",
+    "odds": "https://services.swpc.noaa.gov/json/solar_probabilities.json",
 }
 
-def get_solar_elevation(lat, lon, dt_utc):
-    """Calculates approximate solar elevation angle in degrees."""
-    doy = dt_utc.timetuple().tm_yday
-    hour = dt_utc.hour + dt_utc.minute / 60.0
-    decl = 23.44 * math.sin(math.radians((360.0 / 365.0) * (doy - 81)))
-    solar_time = hour + (lon / 15.0)
-    hour_angle = 15.0 * (solar_time - 12.0)
+MONTH = (
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
 
-    lat_r = math.radians(lat)
-    decl_r = math.radians(decl)
-    ha_r = math.radians(hour_angle)
+# Planetary Ap for each Kp third, from the NOAA conversion table.
+AP_TO_KP = (
+    (0, 0.0), (2, 0.33), (3, 0.67), (4, 1.0), (5, 1.33), (6, 1.67),
+    (7, 2.0), (9, 2.33), (12, 2.67), (15, 3.0), (18, 3.33), (22, 3.67),
+    (27, 4.0), (32, 4.33), (39, 4.67), (48, 5.0), (56, 5.33), (67, 5.67),
+    (80, 6.0), (94, 6.33), (111, 6.67), (132, 7.0), (154, 7.33),
+    (179, 7.67), (207, 8.0), (236, 8.33), (300, 8.67), (400, 9.0),
+)
 
-    sin_elev = (
-        math.sin(lat_r) * math.sin(decl_r)
-        + math.cos(lat_r) * math.cos(decl_r) * math.cos(ha_r)
-    )
-    return math.degrees(math.asin(max(-1.0, min(1.0, sin_elev))))
+XRAY_SCALE = {"A": 1e-8, "B": 1e-7, "C": 1e-6, "M": 1e-5, "X": 1e-4}
 
-def text_of(parent, tag, default=""):
-    el = parent.find(tag)
-    if el is None or not el.text or not el.text.strip():
-        return default
-    return el.text.strip()
+VERDICT = {
+    "#": "OPEN",
+    "+": "MAYBE",
+    ".": "CLOSED",
+    "!": "BLACKOUT",
+    "?": "UNKNOWN",
+}
 
 
-def float_of(parent, tag):
+class _FixedOffset(tzinfo):
+    def __init__(self, hours, name):
+        self._offset = timedelta(hours=hours)
+        self._name = name
+
+    def utcoffset(self, dt):
+        return self._offset
+
+    def tzname(self, dt):
+        return self._name
+
+    def dst(self, dt):
+        return timedelta(hours=1) if self._name == "CEST" else timedelta(0)
+
+
+def _last_sunday(year, month):
+    if month == 12:
+        day = datetime(year + 1, 1, 1) - timedelta(days=1)
+    else:
+        day = datetime(year, month + 1, 1) - timedelta(days=1)
+    return day.day - (day.weekday() - 6) % 7
+
+
+def _eu_summer(dt_utc):
+    """True from the last Sunday in March 01:00 UTC until late October."""
+    year = dt_utc.year
+    start = datetime(year, 3, _last_sunday(year, 3), 1, tzinfo=timezone.utc)
+    end = datetime(year, 10, _last_sunday(year, 10), 1, tzinfo=timezone.utc)
+    return start <= dt_utc < end
+
+
+def to_local(dt_utc):
+    """Groningen wall time. CEST in summer, CET otherwise."""
+    dt_utc = dt_utc.astimezone(timezone.utc)
     try:
-        return float(text_of(parent, tag))
+        from zoneinfo import ZoneInfo
+
+        return dt_utc.astimezone(ZoneInfo("Europe/Amsterdam"))
+    except Exception:
+        hours = 2 if _eu_summer(dt_utc) else 1
+        name = "CEST" if hours == 2 else "CET"
+        wall = dt_utc + timedelta(hours=hours)
+        return wall.replace(tzinfo=_FixedOffset(hours, name))
+
+
+def julian_day(dt_utc):
+    dt_utc = dt_utc.astimezone(timezone.utc)
+    year, month = dt_utc.year, dt_utc.month
+    day = dt_utc.day + (
+        dt_utc.hour + (dt_utc.minute + dt_utc.second / 60.0) / 60.0
+    ) / 24.0
+    if month <= 2:
+        year -= 1
+        month += 12
+    century = year // 100
+    gregorian = 2 - century + century // 4
+    return (
+        math.floor(365.25 * (year + 4716))
+        + math.floor(30.6001 * (month + 1))
+        + day
+        + gregorian
+        - 1524.5
+    )
+
+
+def sun_elevation(dt_utc):
+    """Geometric solar elevation at Groningen, degrees."""
+    jd = julian_day(dt_utc)
+    century = (jd - 2451545.0) / 36525.0
+    mean_long = (280.46646 + century * (36000.76983 + century * 0.0003032)) % 360.0
+    anomaly = (357.52911 + century * (35999.05029 - 0.0001537 * century)) % 360.0
+    anomaly_rad = math.radians(anomaly)
+    center = (
+        (1.914602 - century * (0.004817 + 0.000014 * century)) * math.sin(anomaly_rad)
+        + (0.019993 - 0.000101 * century) * math.sin(2 * anomaly_rad)
+        + 0.000289 * math.sin(3 * anomaly_rad)
+    )
+    sun_long = mean_long + center
+    omega = 125.04 - 1934.136 * century
+    apparent = sun_long - 0.00569 - 0.00478 * math.sin(math.radians(omega))
+    obliquity = (
+        23.439291
+        - century * (0.013004167 + century * (1.6667e-7 - century * 5.0278e-7))
+        + 0.00256 * math.cos(math.radians(omega))
+    )
+    decl = math.asin(
+        math.sin(math.radians(obliquity)) * math.sin(math.radians(apparent))
+    )
+    right_asc = math.atan2(
+        math.cos(math.radians(obliquity)) * math.sin(math.radians(apparent)),
+        math.cos(math.radians(apparent)),
+    )
+    days = jd - 2451545.0
+    gmst = (
+        280.46061837
+        + 360.98564736629 * days
+        + 0.000387933 * century * century
+        - century * century * century / 38710000.0
+    ) % 360.0
+    hour_angle = math.radians((gmst + LON) % 360.0) - right_asc
+    lat = math.radians(LAT)
+    sine = math.sin(lat) * math.sin(decl) + math.cos(lat) * math.cos(decl) * math.cos(
+        hour_angle
+    )
+    sine = max(-1.0, min(1.0, sine))
+    return math.degrees(math.asin(sine))
+
+
+def local_midnight_utc(day):
+    probe = datetime(day.year, day.month, day.day, 12, tzinfo=timezone.utc)
+    offset = to_local(probe).utcoffset() or timedelta(0)
+    return datetime(day.year, day.month, day.day, tzinfo=timezone.utc) - offset
+
+
+def sun_events(day):
+    """Sunrise and sunset on a local calendar day, or None in polar cases."""
+    start = local_midnight_utc(day)
+    previous = None
+    rise = set_ = None
+    for minute in range(24 * 60):
+        moment = start + timedelta(minutes=minute)
+        elevation = sun_elevation(moment)
+        if previous is not None:
+            if previous < RISE <= elevation and rise is None:
+                rise = to_local(moment)
+            elif previous >= RISE > elevation and rise is not None and set_ is None:
+                set_ = to_local(moment)
+        previous = elevation
+    return rise, set_
+
+
+def parse_stamp(text):
+    if not isinstance(text, str) or not text.strip():
+        return None
+    text = text.strip().replace("Z", "+00:00")
+    if len(text) >= 19 and text[10] == " ":
+        text = text[:10] + "T" + text[11:]
+    try:
+        stamp = datetime.fromisoformat(text)
     except ValueError:
         return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.astimezone(timezone.utc)
 
 
-def reported(text):
-    """A real reading. HamQSL uses NoRpt and an empty tag for 'no data'."""
-    value = (text or "").strip()
-    if value.lower() in {"", "n/a", "norpt", "no report", "noreport"}:
-        return ""
-    return value
+def as_rows(payload):
+    return payload if isinstance(payload, list) else []
 
 
-def fetch_hamqsl_data():
-    """Fetches and parses the N0NBH HamQSL solar XML."""
-    last_err = None
-    xml_text = None
-
-    for url in HAMQSL_URLS:
-        try:
-            resp = requests.get(url, headers=HEADERS, timeout=15)
-            resp.raise_for_status()
-            xml_text = resp.text
-            break
-        except Exception as e:
-            last_err = f"{url} -> {type(e).__name__}: {e}"
-
-    if not xml_text:
-        raise RuntimeError(last_err)
-
-    root = ET.fromstring(xml_text)
-    sd = root.find("solardata")
-    if sd is None:
-        raise ValueError(f"Unexpected response body: {xml_text[:120]!r}")
-
-    hf = []
-    conditions = sd.find("calculatedconditions")
-    if conditions is not None:
-        for el in conditions.findall("band"):
-            hf.append((
-                (el.get("name") or "").strip(),
-                (el.get("time") or "").strip().lower(),
-                (el.text or "").strip() or "N/A",
-            ))
-
-    vhf = []
-    vhf_conditions = sd.find("calculatedvhfconditions")
-    if vhf_conditions is not None:
-        for el in vhf_conditions.findall("phenomenon"):
-            vhf.append((
-                (el.get("name") or "").strip(),
-                (el.get("location") or "").strip(),
-                (el.text or "").strip() or "N/A",
-            ))
-
-    return {
-        "updated": text_of(sd, "updated", "N/A"),
-        "sfi": float_of(sd, "solarflux"),
-        "aindex": float_of(sd, "aindex"),
-        "kp": float_of(sd, "kindex"),
-        "k_next": text_of(sd, "kindexnt"),
-        "xray": text_of(sd, "xray", "N/A"),
-        "sunspots": text_of(sd, "sunspots", "N/A"),
-        "helium": text_of(sd, "heliumline", "N/A"),
-        "proton": text_of(sd, "protonflux", "N/A"),
-        "electron": text_of(sd, "electonflux", "N/A"),
-        "aurora": text_of(sd, "aurora", "N/A"),
-        "aurora_lat": text_of(sd, "latdegree", "N/A"),
-        "wind_speed": float_of(sd, "solarwind"),
-        "bz": float_of(sd, "magneticfield"),
-        "geomag": text_of(sd, "geomagfield", "N/A"),
-        "noise": text_of(sd, "signalnoise", "N/A"),
-        "muf": text_of(sd, "muf"),
-        "fof2": text_of(sd, "fof2"),
-        "muf_factor": text_of(sd, "muffactor"),
-        "hf": hf,
-        "vhf": vhf,
-    }
-
-def noise_peak(text):
-    """Highest S-unit in a range such as S0-S1 or S5."""
-    peak = 0
-    number = ""
-    for ch in text or "":
-        if ch.isdigit():
-            number += ch
+def newest(rows, stamp_of):
+    best = None
+    best_at = None
+    for row in rows:
+        stamp = stamp_of(row)
+        if stamp is None:
             continue
-        if number:
-            peak = max(peak, int(number))
-            number = ""
-    if number:
-        peak = max(peak, int(number))
-    return peak
+        if best_at is None or stamp > best_at:
+            best, best_at = row, stamp
+    return best
 
 
-def local_period(solar_elev):
-    if solar_elev > 0:
+def observed_flux(payload):
+    def noon_stamp(row):
+        if (row.get("reporting_schedule") or "").strip() != "Noon":
+            return None
+        return parse_stamp(row.get("time_tag"))
+
+    row = newest(as_rows(payload), noon_stamp)
+    if row is None:
+        return None, None, None
+    return row.get("flux"), row.get("ninety_day_mean"), parse_stamp(row.get("time_tag"))
+
+
+def current_kp(payload):
+    def stamped(row):
+        if row.get("estimated_kp") is None:
+            return None
+        return parse_stamp(row.get("time_tag"))
+
+    row = newest(as_rows(payload), stamped)
+    if row is None:
+        return None
+    return float(row["estimated_kp"])
+
+
+def current_xray(payload):
+    row = newest(as_rows(payload), lambda item: parse_stamp(item.get("time_tag")))
+    if row is None:
+        return None, None
+    text = row.get("current_class")
+    return text, xray_watts(text)
+
+
+def xray_watts(text):
+    """GOES class such as B3.2 or X1.0, as watts per square metre."""
+    text = (text or "").strip().upper()
+    if len(text) < 2 or text[0] not in XRAY_SCALE:
+        return None
+    try:
+        magnitude = float(text[1:])
+    except ValueError:
+        return None
+    return XRAY_SCALE[text[0]] * magnitude
+
+
+def scales_now(payload):
+    if not isinstance(payload, dict):
+        return None, None
+    current = payload.get("0") or {}
+    radio = (current.get("R") or {}).get("Scale")
+    geomagnetic = (current.get("G") or {}).get("Scale")
+    return radio, geomagnetic
+
+
+def daily_forecast(payload):
+    days = {}
+    if not isinstance(payload, dict):
+        return days
+    for row in payload.get("data") or []:
+        day = (row.get("time") or "")[:10]
+        metric = row.get("metric")
+        if len(day) == 10 and metric in ("ap", "f107"):
+            days.setdefault(day, {})[metric] = row.get("value")
+    return days
+
+
+def flare_odds(payload):
+    return newest(as_rows(payload), lambda row: parse_stamp(row.get("date")))
+
+
+def ap_to_kp(ap):
+    kp = 0.0
+    for limit, value in AP_TO_KP:
+        if ap < limit:
+            break
+        kp = value
+    return kp
+
+
+def k_factor(kp):
+    """F2 is quieter below Kp 4. Storms pull the MUF down at this latitude."""
+    if kp is None or kp < 4:
+        return 1.0
+    if kp < 5:
+        return 0.92
+    if kp < 6:
+        return 0.85
+    if kp < 7:
+        return 0.75
+    if kp < 8:
+        return 0.65
+    return 0.50
+
+
+def sun_factor(elevation):
+    """1 near a high sun, about 0.25 on a deep night."""
+    if elevation <= 0:
+        return max(0.25, min(0.40, 0.40 * math.exp(elevation / 12.0)))
+    sine = math.sin(math.radians(min(elevation, 90.0)))
+    return 0.40 + 0.60 * math.sqrt(max(0.0, sine))
+
+
+def muf_mhz(sfi, elevation, kp):
+    """Long-hop F2 estimate. Midday value is 8 + 0.15 * SFI."""
+    if sfi is None:
+        return None
+    return (8.0 + 0.15 * float(sfi)) * sun_factor(elevation) * k_factor(kp)
+
+
+def haf_mhz(flux, elevation):
+    """Highest frequency losing 1 dB overhead, from the GOES class."""
+    if flux is None or flux <= 0 or elevation <= 0:
+        return 0.0
+    zenith = 90.0 - elevation
+    if zenith >= 90.0:
+        return 0.0
+    subsolar = 10.0 * math.log10(flux) + 65.0
+    if subsolar <= 0:
+        return 0.0
+    return subsolar * (math.cos(math.radians(zenith)) ** 0.75)
+
+
+def band_mark(muf, elevation, haf):
+    if muf is None:
+        return "?"
+    if haf >= FREQ and elevation > RISE:
+        return "!"
+    if muf >= FREQ and elevation > 6 and haf < 20:
+        return "#"
+    if muf >= 24 or (0 <= elevation <= 6 and muf >= 22):
+        return "+"
+    return "."
+
+
+def phase_name(elevation):
+    if elevation > 6:
         return "day"
-    if solar_elev > -6:
-        return "greyline"
+    if elevation >= RISE:
+        return "rise"
+    if elevation > -6:
+        return "setting"
     return "night"
 
 
-VHF_LABEL = {
-    ("vhf-aurora", "northern_hemi"): "Aurora, N hemisphere",
-    ("E-Skip", "europe"): "E-skip, Europe",
-    ("E-Skip", "europe_6m"): "E-skip, Europe 6m",
-    ("E-Skip", "europe_4m"): "E-skip, Europe 4m",
-    ("E-Skip", "north_america"): "E-skip, N America",
-}
+def sfi_at(moment, today, observed, daily):
+    if moment.date() == today or observed is None:
+        return observed
+    forecast = (daily.get(moment.date().isoformat()) or {}).get("f107")
+    if forecast is None:
+        return observed
+    return forecast
 
 
-def vhf_label(name, location):
-    known = VHF_LABEL.get((name, location))
-    if known:
-        return known
-    parts = [part.replace("_", " ") for part in (name, location) if part]
-    return ", ".join(parts) or "VHF"
+def kp_at(index, moment, kp_now, daily):
+    forecast = None
+    ap = (daily.get(moment.date().isoformat()) or {}).get("ap")
+    if ap is not None:
+        try:
+            forecast = ap_to_kp(float(ap))
+        except (TypeError, ValueError):
+            forecast = None
+    if index < 3 and kp_now is not None:
+        if forecast is None:
+            return kp_now
+        return max(kp_now, forecast)
+    if forecast is not None:
+        return forecast
+    return kp_now
 
 
-def hf_lines(pairs, period):
-    order = []
-    table = {}
-    for name, when, cond in pairs:
-        if name not in table:
-            order.append(name)
-            table[name] = {}
-        table[name][when] = cond
+def coming_hours(now):
+    base = now.replace(second=0, microsecond=0)
+    return [base + timedelta(hours=i) for i in range(12)]
 
-    if period == "day":
-        day_h, night_h = "DAY*", "NIGHT"
-        title = "HF BANDS (now DAY)"
-    elif period == "night":
-        day_h, night_h = "DAY", "NIGHT*"
-        title = "HF BANDS (now NIGHT)"
-    else:
-        day_h, night_h = "DAY", "NIGHT"
-        title = "HF BANDS (now GREYLINE)"
 
-    lines = [
-        f" {title}",
-        f"             {day_h:<8} {night_h}",
+def fmt_int(value):
+    if value is None or value == "":
+        return "n/a"
+    return str(int(round(float(value))))
+
+
+def fmt_kp(value):
+    if value is None:
+        return "n/a"
+    text = f"{float(value):.2f}".rstrip("0").rstrip(".")
+    if "." not in text:
+        text += ".0"
+    return text
+
+
+def fmt_haf(mhz):
+    if mhz < 0.5:
+        return "0"
+    if mhz >= 10:
+        return str(int(round(mhz)))
+    return f"{mhz:.1f}"
+
+
+def day_mon(day):
+    return f"{day.day} {MONTH[day.month - 1]}"
+
+
+def banner():
+    left = ".ooO 11m (27Mhz) Condition Report for Groningen .Ooo"
+    return left + "-" * 10
+
+
+def hour_lines(moments, marks):
+    hours = "".join(f"{moment.hour:02d}".rjust(3) for moment in moments)
+    cells = "".join(mark.center(3) for mark in marks)
+    return [
+        "Up comming 12 hours",
+        "Uur " + hours,
+        "11m " + cells,
+        "# Open   + Maybe   . Closed   ! Blackout",
     ]
-    if not order:
-        lines.append("  (no band report)")
-        return lines
-    for name in order:
+
+
+def outlook_lines(daily, today):
+    lines = []
+    keys = [key for key in sorted(daily) if key >= today.isoformat()][:3]
+    for key in keys:
+        year, month, day = (int(part) for part in key.split("-"))
+        row = daily[key]
+        when = datetime(year, month, day)
         lines.append(
-            f"  {name:<10} {table[name].get('day', '-'):<8} "
-            f"{table[name].get('night', '-')}"
+            f"{day_mon(when):<6}  SFI {fmt_int(row.get('f107')):>3}"
+            f"  Ap {fmt_int(row.get('ap')):>3}"
         )
     return lines
 
 
-def vhf_lines(rows):
-    lines = [" VHF / E-SKIP"]
-    if not rows:
-        lines.append("  (no VHF report)")
-        return lines
-    rank = {key: index for index, key in enumerate(VHF_LABEL)}
-    ordered = sorted(rows, key=lambda row: rank.get((row[0], row[1]), 50))
-    for name, location, cond in ordered:
-        lines.append(f"  {vhf_label(name, location):<26} {cond}")
-    return lines
+def odds_line(row):
+    if not row:
+        return None
+    minor = row.get("m_class_1_day")
+    major = row.get("x_class_1_day")
+    if minor is None and major is None:
+        return None
+    line = f"M-flare {fmt_int(minor)}%   X-flare {fmt_int(major)}%"
+    cap = (row.get("polar_cap_absorption") or "").strip()
+    if cap and cap.lower() != "green":
+        line += f"   PCA {cap}"
+    return line
 
 
-def muf_text(data):
-    muf = reported(data["muf"])
-    fof2 = reported(data["fof2"])
-    factor = reported(data["muf_factor"])
-    if not muf and not fof2 and not factor:
-        return "no report"
-    bits = [muf or "no report"]
-    if fof2:
-        bits.append(f"foF2 {fof2}")
-    if factor:
-        bits.append(f"factor {factor}")
-    return "   ".join(bits)
+def note_line(month):
+    if 5 <= month <= 8:
+        return "F2-schatting for 27 MHz. Posible afternoon opening."
+    return "F2-schatting for 27 MHz from Groningen."
 
 
-def evaluate_local_conditions(data, solar_elev):
-    notes = []
-    kp = data["kp"] if data["kp"] is not None else 0.0
-    bz = data["bz"] if data["bz"] is not None else 0.0
-    xray = data["xray"]
-    noise = data["noise"]
+def bulletin(now, flux, mean, flux_time, kp, xray_class, xray_flux, radio, storm, daily, odds):
+    today = now.date()
+    rise, set_ = sun_events(today)
+    moments = coming_hours(now)
+    marks = []
+    now_muf = None
+    now_haf = 0.0
+    for index, moment in enumerate(moments):
+        utc = moment.astimezone(timezone.utc)
+        elevation = sun_elevation(utc)
+        sfi = sfi_at(moment, today, flux, daily)
+        hour_kp = kp_at(index, moment, kp, daily)
+        muf = muf_mhz(sfi, elevation, hour_kp)
+        haf = haf_mhz(xray_flux, elevation) if index == 0 else 0.0
+        marks.append(band_mark(muf, elevation, haf))
+        if index == 0:
+            now_muf = muf
+            now_haf = haf
+            now_elevation = elevation
 
-    if noise_peak(noise) >= 4:
-        notes.append(f"ELEVATED NOISE FLOOR ({noise}): weak signals will be hard to copy.")
-    elif noise and noise != "N/A":
-        notes.append(f"HF noise floor {noise}.")
-
-    if solar_elev > 0:
-        sun_status = f"DAYLIGHT (Sun +{solar_elev:.1f} deg)"
-        if xray.startswith(("M", "X")):
-            notes.append(f"FLARE ALERT ({xray}): Watch for sudden D-layer HF fades.")
-    elif solar_elev > -6:
-        sun_status = f"GREYLINE / TWILIGHT ({solar_elev:.1f} deg)"
-        notes.append("GREYLINE ENHANCEMENT: Prime window for 30m/40m/80m long-path DX.")
+    zone = now.tzname() or "CET"
+    muf_text = "n/a" if now_muf is None else str(int(round(now_muf)))
+    noon = day_mon(flux_time.date()) if flux_time else "?"
+    if mean is not None and float(mean) > 0:
+        flux_text = f"SFI {fmt_int(flux)} (noon {noon}, 90d {fmt_int(mean)})"
     else:
-        sun_status = f"NIGHTTIME (Sun {solar_elev:.1f} deg)"
-
-    if kp >= 5:
-        notes.append(f"STORM (Kp {kp:.0f}): HF polar/trans-Atlantic paths degraded/fluttery.")
-        notes.append("VHF AURORA ALERT: Point 6m/2m beams NORTH for auroral scatter!")
-    elif kp >= 4 or bz <= -5.0:
-        notes.append("UNSETTLED FIELD: Expect mild QSB (fading) on high-latitude HF paths.")
-    else:
-        notes.append("Geomagnetic field QUIET: Stable low-noise HF conditions.")
-
-    return sun_status, notes
-
-def build_bbs_bulletin():
-    now_utc = datetime.now(timezone.utc)
-    timestamp = now_utc.strftime("%Y-%m-%d %H:%MZ")
-    solar_elev = get_solar_elevation(LAT, LON, now_utc)
-
-    try:
-        data = fetch_hamqsl_data()
-    except Exception as e:
-        return f"ERR: UNABLE TO FETCH TELEMETRY ({e})"
-
-    sun_status, notes = evaluate_local_conditions(data, solar_elev)
-    period = local_period(solar_elev)
-
-    sfi_str = f"{data['sfi']:.0f} sfu" if data["sfi"] is not None else "N/A"
-    if data["kp"] is None:
-        kp_str = "N/A"
-    elif data["aindex"] is None:
-        kp_str = f"{data['kp']:.0f}"
-    else:
-        kp_str = f"{data['kp']:.0f} (A={data['aindex']:.0f})"
-    k_next = reported(data["k_next"])
-    if k_next:
-        kp_str = f"{kp_str}  next {k_next}"
-    wind_str = f"{data['wind_speed']:.0f} km/s" if data["wind_speed"] is not None else "N/A"
-    bz_str = f"{data['bz']:+.1f} nT" if data["bz"] is not None else "N/A"
-    if data["aurora_lat"] and data["aurora_lat"] != "N/A":
-        aurora_str = f"{data['aurora']} at {data['aurora_lat']}N"
-    else:
-        aurora_str = data["aurora"]
+        flux_text = f"SFI {fmt_int(flux)} (noon {noon})"
+    ray = (xray_class or "").strip() or "n/a"
+    ray_text = f"X-ray {ray}"
+    if radio is not None:
+        ray_text += f" R{radio}"
+    if storm not in (None, "0", 0):
+        ray_text += f" G{storm}"
 
     lines = [
-        f"SPACE WEATHER & HF/VHF PROPAGATION REPORT - {CALLSIGN} ({GRID})",
-        f"ISSUED: {timestamp} | LOCAL SOLAR: {sun_status}",
-        "--o-",
-        f" SOLAR FLUX  : {sfi_str:<14} | SUNSPOTS     : {data['sunspots']}",
-        f" X-RAY       : {data['xray']:<14} | 304A HELIUM  : {data['helium']}",
-        f" GEOMAG FIELD: {data['geomag']:<14} | PLANETARY Kp : {kp_str}",
-        f" SOLAR WIND  : {wind_str:<14} | IMF Bz       : {bz_str}",
-        f" AURORA      : {aurora_str:<14} | P-FLUX / e-  : {data['proton']} / {data['electron']}",
-        f" NOISE FLOOR : {data['noise']:<14} | MUF          : {muf_text(data)}",
-        "--o-",
+        banner(),
+        (
+            f"{now.strftime('%H:%M')} {zone} | {phase_name(now_elevation)}"
+            f" | 11m {VERDICT[marks[0]]} (MUF {muf_text})"
+        ),
+        f"{flux_text} | Kp {fmt_kp(kp)} | {ray_text}",
+        (
+            f"Zon up {rise.strftime('%H:%M') if rise else 'n/a'}"
+            f"  down {set_.strftime('%H:%M') if set_ else 'n/a'}"
+            f" {zone} | HAF {fmt_haf(now_haf)} MHz"
+        ),
     ]
-    lines.extend(hf_lines(data["hf"], period))
-    lines.extend(vhf_lines(data["vhf"]))
-    lines.extend([
-        "--o-",
-        " LOCAL STATION PROPAGATION SUMMARY:",
-    ])
-
-    for note in notes:
-        lines.append(f"  * {note}")
-
-    lines.extend([
-        "--o-",
-        f" DATA: N0NBH HamQSL ({data['updated']}) | 73 DE {CALLSIGN}",
-        ""
-    ])
-
+    lines.extend(hour_lines(moments, marks))
+    lines.extend(outlook_lines(daily, today))
+    extra = odds_line(odds)
+    if extra:
+        lines.append(extra)
+    lines.append(note_line(today.month))
     return "\n".join(lines)
 
+
+def fetch(url):
+    try:
+        response = requests.get(url, timeout=20, headers={"User-Agent": UA})
+        response.raise_for_status()
+        if not response.text.strip():
+            return None
+        return response.json()
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def load():
+    with ThreadPoolExecutor(max_workers=len(SOURCES)) as pool:
+        jobs = {key: pool.submit(fetch, url) for key, url in SOURCES.items()}
+        return {key: job.result() for key, job in jobs.items()}
+
+
+def main():
+    data = load()
+    flux, mean, flux_time = observed_flux(data.get("flux"))
+    if flux is None:
+        print("[!] No SFI from NOAA.")
+        return 1
+    now = to_local(datetime.now(timezone.utc))
+    text = bulletin(
+        now,
+        flux,
+        mean,
+        flux_time,
+        current_kp(data.get("kp")),
+        *current_xray(data.get("xray")),
+        *scales_now(data.get("scales")),
+        daily_forecast(data.get("outlook")),
+        flare_odds(data.get("odds")),
+    )
+    print(text)
+    return 0
+
+
 if __name__ == "__main__":
-    print(build_bbs_bulletin())
+    raise SystemExit(main())
