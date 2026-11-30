@@ -18,18 +18,18 @@ locator = "JO32MW49"
 # Legacy: SERNR / SERPORT / SERIRQ / SERBAUD
 # Prefer a modern device path (USB-serial). SERPORT/SERIRQ remain optional
 # for documentation / migration from DOS IO-port based setups.
-port = "COM9" # Linux/macOS examples: "/dev/ttyUSB0", "/dev/tty.usbserial-*"
+port = "COM6" # Linux/macOS examples: "/dev/ttyUSB0", "/dev/tty.usbserial-*"
 # TM-D710 KISS: Kenwood docs use 9600 here — must match radio Menu PC PORT SPEED
 # (9600/19200/38400/57600). Only set 19200 if the radio menu is also 19200.
 baud = 9600 # SERBAUD
-com_number = 9 # SERNR (informational when `port` is set)
+com_number = 6 # SERNR (informational when `port` is set)
 # Optional DOS legacy fields (omit when unused — TOML has no null):
 # io_port = 0x3F8      # SERPORT — unused on modern USB-serial
 # irq = 4              # SERIRQ — unused on modern USB-serial
 fast_poll = "auto"     # FASTPOLL: "auto" | "on" | "off"
 multiport = "auto"     # MULTIPORT: "auto" | "on" | "off"
 
-port_detail = "USB Serial Device"
+port_detail = "USB-K5G Radio Cable"
 [session]
 # Legacy: CHANNELS, MAXSPY, buffers, bells, remote, spy, …
 channels = 10
@@ -89,7 +89,7 @@ channel_ctext = ["", "", "", "", "", "", "", "", "", "", ""]
 umlaut = 0
 softscroll = 0
 echo = 2047
-bell = 0
+bell = 2046
 seven_plus = 0
 remote = 2046
 scr_lock = false
@@ -153,7 +153,7 @@ wa8ded_line_delay_ms = 300
 
 # Modem driver (only one is loaded): "wa8ded" (aliases: jhost, hostmode),
 # "tfpcx" (soft-TNC), or "kiss" (TAPR KISS over serial or TCP).
-protocol = "tfpcx"
+protocol = "kiss"
 
 # Monitor flags at connect — expanded as %M in WA8DED.INI / KISS.INI (e.g. M %M → M IUSC).
 monitor_mode = "IUSC"
@@ -238,10 +238,10 @@ password = "hobbyradio"
 mount = "GPng"
 country = "NL"
 local_only = true
-enabled = true
+enabled = false
 [window]
-x = 1298
-y = 68
+x = 2629
+y = 69
 width = 1161
 height = 857
 maximized = false

@@ -227,10 +227,10 @@ fn paint_bevel_colors(painter: &egui::Painter, rect: Rect, hi: Color32, lo: Colo
     let tr = Pos2::new(x1, y0);
     let bl = Pos2::new(x0, y1);
     let br = Pos2::new(x1, y1);
-    painter.line_segment([tl, tr], Stroke::new(1.0, hi));
-    painter.line_segment([tl, bl], Stroke::new(1.0, hi));
-    painter.line_segment([bl, br], Stroke::new(1.0, lo));
-    painter.line_segment([tr, br], Stroke::new(1.0, lo));
+    painter.line_segment([tl, tr], Stroke::new(1.0_f32, hi));
+    painter.line_segment([tl, bl], Stroke::new(1.0_f32, hi));
+    painter.line_segment([bl, br], Stroke::new(1.0_f32, lo));
+    painter.line_segment([tr, br], Stroke::new(1.0_f32, lo));
 }
 
 fn egui_color(name: &str) -> Color32 {
@@ -9531,7 +9531,7 @@ fn popup_visuals() -> egui::Visuals {
     let mut v = egui::Visuals::light();
     v.window_fill = VGA_GRAY;
     v.panel_fill = VGA_GRAY;
-    v.window_stroke = Stroke::new(1.0, Color32::BLACK);
+    v.window_stroke = Stroke::new(1.0_f32, Color32::BLACK);
     v.window_rounding = egui::Rounding::ZERO;
     v.menu_rounding = egui::Rounding::same(retro::TOP_ROUND);
     v.window_shadow = popup_shadow();
@@ -9553,21 +9553,21 @@ fn popup_visuals() -> egui::Visuals {
     }
     v.widgets.noninteractive.bg_fill = VGA_GRAY;
     v.widgets.noninteractive.weak_bg_fill = VGA_GRAY;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, VGA_DARK_GRAY);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::BLACK);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, VGA_DARK_GRAY);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::BLACK);
     // Raised button faces — same family as the QRG session strip.
     v.widgets.inactive.bg_fill = Color32::from_rgb(200, 200, 200);
     v.widgets.inactive.weak_bg_fill = Color32::from_rgb(200, 200, 200);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::BLACK);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::BLACK);
     v.widgets.hovered.bg_fill = Color32::from_rgb(210, 210, 210);
     v.widgets.hovered.weak_bg_fill = Color32::from_rgb(210, 210, 210);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::BLACK);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::BLACK);
     v.widgets.active.bg_fill = Color32::from_rgb(150, 150, 150);
     v.widgets.active.weak_bg_fill = Color32::from_rgb(150, 150, 150);
     v.widgets.open.bg_fill = Color32::from_rgb(200, 200, 200);
     v.widgets.open.weak_bg_fill = Color32::from_rgb(200, 200, 200);
     v.selection.bg_fill = VGA_BLUE;
-    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
     v
 }
 
@@ -9838,12 +9838,7 @@ impl eframe::App for GpGuiApp {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        if self.inet_restore {
-            self.inet_restore = false;
-            if self.cfg.mqtt.enabled && self.mqtt_phase == MqttPhase::Off {
-                self.start_mqtt();
-            }
-        }
+        self.mqtt_after_modem_setup();
         self.touch_sysop_activity(ctx);
         self.sync_console_font(ctx);
         self.track_window(ctx);
@@ -10654,18 +10649,62 @@ impl GpGuiApp {
 
     /// Copy the card into `cfg` and rewrite Config.toml. Invalid fields are left unsaved.
     fn store_radio_form(&mut self) -> Result<(), String> {
-        let call = normalize_mycall(self.radio_call.trim())?;
+        // The callsign is the global mycall even when the port is not chosen yet.
+        // iNET reads that call, and it must not keep the one from the last run.
+        self.commit_radio_call()?;
         self.sync_radio_locator()?;
         self.apply_radio_form_to_cfg()?;
-        let call_changed = !call.eq_ignore_ascii_case(self.cfg.primary_mycall());
-        if call_changed {
-            self.cfg.set_mycall_for_slot(0, &call)?;
-            for slot in self.cfg.station.mycall.iter_mut().skip(1) {
-                slot.clear();
-            }
-            self.cfg.persist_mycall(&self.config_path)?;
-        }
         self.cfg.persist_radio(&self.config_path)
+    }
+
+    /// Write the modem-setup call into `mycall[0]` and drop channel overrides.
+    fn commit_radio_call(&mut self) -> Result<(), String> {
+        let call = normalize_mycall(self.radio_call.trim())?;
+        if call.eq_ignore_ascii_case(self.cfg.primary_mycall()) {
+            return Ok(());
+        }
+        self.cfg.set_mycall_for_slot(0, &call)?;
+        for slot in self.cfg.station.mycall.iter_mut().skip(1) {
+            slot.clear();
+        }
+        self.cfg.capture_own_calls();
+        self.cfg.persist_mycall(&self.config_path)?;
+        self.radio_call = call;
+        if self.serial_open && !self.any_channel_busy() {
+            self.restore_global_identities();
+        }
+        self.restart_mqtt_for_new_call();
+        Ok(())
+    }
+
+    /// iNET stays down while the modem card is up, then uses the call just saved.
+    fn mqtt_after_modem_setup(&mut self) {
+        if !self.inet_restore || self.show_radio_gate {
+            return;
+        }
+        self.inet_restore = false;
+        if self.cfg.mqtt.enabled && self.mqtt_phase == MqttPhase::Off {
+            self.start_mqtt();
+        }
+    }
+
+    /// The broker session keeps the call it connected with. A new global call
+    /// has to connect again, and not before modem setup has closed.
+    fn restart_mqtt_for_new_call(&mut self) {
+        if !self.cfg.mqtt.enabled {
+            return;
+        }
+        if self.show_radio_gate {
+            self.inet_restore = true;
+            if matches!(self.mqtt_phase, MqttPhase::On | MqttPhase::Connecting) {
+                self.stop_mqtt();
+            }
+            return;
+        }
+        if matches!(self.mqtt_phase, MqttPhase::On | MqttPhase::Connecting) {
+            self.stop_mqtt();
+            self.start_mqtt();
+        }
     }
 
     fn apply_radio_form_to_cfg(&mut self) -> Result<(), String> {
@@ -11087,7 +11126,7 @@ impl GpGuiApp {
             };
             Frame::none()
                 .fill(fill)
-                .stroke(Stroke::new(1.0, ink))
+                .stroke(Stroke::new(1.0_f32, ink))
                 // Thin bottom margin so the compose strip can sit on the purple floor.
                 .inner_margin(egui::Margin {
                     left: 4.0,
@@ -11215,7 +11254,7 @@ impl GpGuiApp {
                         place_compose_caret(ui.ctx(), focus_id, len);
                     }
                     // Hide egui's tall bar caret; we paint a DOS `_` after show().
-                    ui.visuals_mut().text_cursor.stroke = Stroke::new(0.0, Color32::TRANSPARENT);
+                    ui.visuals_mut().text_cursor.stroke = Stroke::new(0.0_f32, Color32::TRANSPARENT);
                     // Exact rows×row_h flush to the purple floor (history fills above).
                     let before_ime = self.compose[slot].input.clone();
                     let output = {
@@ -11419,7 +11458,7 @@ impl GpGuiApp {
         let fields_w = (rect.width() - title_w).max(1.0);
         let fg = self.state_fg;
         let font = FontId::monospace(14.0);
-        let hair = Stroke::new(1.0, Color32::WHITE);
+        let hair = Stroke::new(1.0_f32, Color32::WHITE);
 
         {
             let title = self.pane_title();
@@ -11488,7 +11527,7 @@ impl GpGuiApp {
         painter.rect_filled(rect, 0.0, self.state_bg);
         let fg = self.state_fg;
         let font = FontId::monospace(13.0);
-        let hair = Stroke::new(1.0, Color32::WHITE);
+        let hair = Stroke::new(1.0_f32, Color32::WHITE);
         let row_h = rect.height() / 2.0;
         let mid = rect.top() + row_h;
 
@@ -11577,7 +11616,7 @@ impl GpGuiApp {
         painter.rect_filled(rect, 0.0, self.state_bg);
         let fg = self.state_fg;
         let font = FontId::monospace(13.0);
-        let hair = Stroke::new(1.0, Color32::WHITE);
+        let hair = Stroke::new(1.0_f32, Color32::WHITE);
         let path_h = path_h.min(rect.height() * 0.45).max(14.0);
         let bar_top = rect.top() + path_h;
         let r2 = Rect::from_min_max(rect.left_top(), Pos2::new(rect.right(), bar_top));
@@ -12101,7 +12140,7 @@ impl GpGuiApp {
 
         // 1px white surround — same treatment as the clock column.
         ui.painter()
-            .rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0, Color32::WHITE));
+            .rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0_f32, Color32::WHITE));
     }
 
     fn mail_list_pane(&mut self, ui: &mut Ui, width: f32, height: f32, list: bool) {
@@ -12229,7 +12268,7 @@ impl GpGuiApp {
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
             Frame::none()
                 .fill(VGA_DOS)
-                .stroke(Stroke::new(1.0, Color32::WHITE))
+                .stroke(Stroke::new(1.0_f32, Color32::WHITE))
                 .inner_margin(4.0)
                 .show(ui, |ui| {
                     ui.set_min_size(rect.size() - Vec2::splat(2.0));
@@ -12384,8 +12423,8 @@ impl GpGuiApp {
         // Unselected rules use the inverse background. A selected row is
         // already filled with that color, so its rules flip back to the
         // normal background and stay visible.
-        let rule = Stroke::new(1.0, text_inv);
-        let rule_sel = Stroke::new(1.0, bg);
+        let rule = Stroke::new(1.0_f32, text_inv);
+        let rule_sel = Stroke::new(1.0_f32, bg);
 
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
             let avail = ui.available_size();
@@ -12603,7 +12642,7 @@ impl GpGuiApp {
                     |ui| {
                         Frame::none()
                             .fill(bg)
-                            .stroke(Stroke::new(1.0, VGA_GRAY))
+                            .stroke(Stroke::new(1.0_f32, VGA_GRAY))
                             .inner_margin(4.0)
                             .show(ui, |ui| {
                                 ui.set_min_size(Vec2::new(
@@ -12621,7 +12660,7 @@ impl GpGuiApp {
                                 let underscore_w = ui.fonts(|f| f.glyph_width(&font, '_')).max(6.0);
                                 // Hide egui's tall bar; paint a DOS `_` after show().
                                 ui.visuals_mut().text_cursor.stroke =
-                                    Stroke::new(0.0, Color32::TRANSPARENT);
+                                    Stroke::new(0.0_f32, Color32::TRANSPARENT);
                                 let mut output = None;
                                 egui::ScrollArea::vertical()
                                     .id_salt("gp_editor_scroll")
@@ -12727,7 +12766,7 @@ impl GpGuiApp {
                         |ui| {
                             Frame::none()
                                 .fill(help_bg)
-                                .stroke(Stroke::new(1.0, VGA_GRAY))
+                                .stroke(Stroke::new(1.0_f32, VGA_GRAY))
                                 .inner_margin(egui::Margin::symmetric(8.0, 6.0))
                                 .show(ui, |ui| {
                                     // Fixed cheat-sheet: no scroll — only the blue editor scrolls.
@@ -12786,12 +12825,12 @@ impl GpGuiApp {
         painter.hline(
             rect.x_range(),
             rect.top() + 0.5,
-            Stroke::new(1.0, Color32::WHITE),
+            Stroke::new(1.0_f32, Color32::WHITE),
         );
         painter.hline(
             rect.x_range(),
             rect.bottom() - 0.5,
-            Stroke::new(1.0, Color32::BLACK),
+            Stroke::new(1.0_f32, Color32::BLACK),
         );
 
         // Behind the buttons. A still press still clicks; a move resizes.
@@ -12940,18 +12979,18 @@ impl GpGuiApp {
                     // Drawn key. The session font has no reliable 🗝 glyph.
                     let c = cell.center();
                     let bow = Pos2::new(c.x - 4.5, c.y);
-                    painter.circle_stroke(bow, 3.2, Stroke::new(1.5, mark));
+                    painter.circle_stroke(bow, 3.2, Stroke::new(1.5_f32, mark));
                     painter.line_segment(
                         [Pos2::new(bow.x + 3.0, c.y), Pos2::new(c.x + 6.5, c.y)],
-                        Stroke::new(1.5, mark),
+                        Stroke::new(1.5_f32, mark),
                     );
                     painter.line_segment(
                         [Pos2::new(c.x + 3.5, c.y), Pos2::new(c.x + 3.5, c.y + 3.2)],
-                        Stroke::new(1.5, mark),
+                        Stroke::new(1.5_f32, mark),
                     );
                     painter.line_segment(
                         [Pos2::new(c.x + 6.5, c.y), Pos2::new(c.x + 6.5, c.y + 3.2)],
-                        Stroke::new(1.5, mark),
+                        Stroke::new(1.5_f32, mark),
                     );
                 }
             }
@@ -13229,7 +13268,7 @@ impl GpGuiApp {
             }
             if self.split_on {
                 ui.painter()
-                    .hline(rect.x_range(), rect.top(), Stroke::new(2.0, Color32::WHITE));
+                    .hline(rect.x_range(), rect.top(), Stroke::new(2.0_f32, Color32::WHITE));
             }
             self.note_split_right_click(ui, rect);
         }
@@ -13516,6 +13555,7 @@ impl GpGuiApp {
             if !self.any_channel_busy() {
                 self.restore_global_identities();
             }
+            self.restart_mqtt_for_new_call();
             "Monitor / global".into()
         } else if joined_global {
             format!("channel {slot}, global pool")
@@ -13788,6 +13828,11 @@ impl GpGuiApp {
         }
         self.stop_mqtt();
         self.store_inet_enabled(true);
+        if self.show_radio_gate {
+            self.inet_restore = true;
+            self.inet_note("waits until modem setup is done");
+            return;
+        }
         self.start_mqtt();
     }
 
@@ -15138,8 +15183,8 @@ fn paint_dos_progress_bar(painter: &egui::Painter, area: Rect, pct: f32, fg: Col
     );
     let border = Color32::from_rgb(160, 160, 160);
     let empty = Color32::from_rgb(64, 64, 64);
-    painter.rect_stroke(bar, 0.0, Stroke::new(1.0, border));
-    painter.rect_stroke(pct_box, 0.0, Stroke::new(1.0, border));
+    painter.rect_stroke(bar, 0.0, Stroke::new(1.0_f32, border));
+    painter.rect_stroke(pct_box, 0.0, Stroke::new(1.0_f32, border));
     painter.rect_filled(
         Rect::from_min_max(
             Pos2::new(pct_box.left() + 1.0, pct_box.top() + 1.0),
@@ -16418,7 +16463,7 @@ fn paint_icon_grid(ui: &mut Ui, edit: &mut IconEdit) {
     }
     blit_pixels(ui.painter(), rect, &pixels, w, h);
     ui.painter()
-        .rect_stroke(rect.expand(1.0), 0.0, Stroke::new(2.0, Color32::BLACK));
+        .rect_stroke(rect.expand(1.0), 0.0, Stroke::new(2.0_f32, Color32::BLACK));
     if let Some(pos) = resp.hover_pos() {
         if let Some((x, y)) = icon_cell(rect, pos, w, h) {
             let cw = rect.width() / w as f32;
@@ -16428,7 +16473,7 @@ fn paint_icon_grid(ui: &mut Ui, edit: &mut IconEdit) {
                 Vec2::new(cw, ch),
             );
             ui.painter()
-                .rect_stroke(cell_rect, 0.0, Stroke::new(1.0, Color32::WHITE));
+                .rect_stroke(cell_rect, 0.0, Stroke::new(1.0_f32, Color32::WHITE));
         }
     }
     if resp.hovered() {
@@ -16458,7 +16503,7 @@ fn icon_editor_side(
                 blit_pixels(ui.painter(), rect, &icon.pixels, icon.width, icon.height);
             }
             ui.painter()
-                .rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::BLACK));
+                .rect_stroke(rect, 0.0, Stroke::new(1.0_f32, Color32::BLACK));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 if retro::button(ui, "Up", 52.0, 28.0, menu_font(15.0)) {
@@ -16499,7 +16544,7 @@ fn icon_editor_side(
                 ui.painter()
                     .rect_filled(swatch, 0.0, Color32::from_rgb(r, g, b));
                 ui.painter()
-                    .rect_stroke(swatch, 0.0, Stroke::new(1.0, Color32::BLACK));
+                    .rect_stroke(swatch, 0.0, Stroke::new(1.0_f32, Color32::BLACK));
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     if retro::button(ui, "Up", 52.0, 28.0, menu_font(15.0)) {
@@ -16532,9 +16577,9 @@ fn icon_editor_side(
             ui.painter()
                 .rect_filled(cell, 0.0, Color32::from_rgb(r, g, b));
             let stroke = if i == pen {
-                Stroke::new(2.0, Color32::WHITE)
+                Stroke::new(2.0_f32, Color32::WHITE)
             } else {
-                Stroke::new(1.0, Color32::BLACK)
+                Stroke::new(1.0_f32, Color32::BLACK)
             };
             ui.painter().rect_stroke(cell, 0.0, stroke);
         }
@@ -16805,7 +16850,7 @@ fn draw_analog_clock(ui: &mut Ui, rect: Rect, gong_on: bool, column: Color32) ->
         let a = (i as f32) / 60.0 * TAU - TAU / 4.0;
         let hour = i % 5 == 0;
         let len = if hour { hour_len } else { minute_len };
-        let width = if hour { 2.0 } else { 1.0 };
+        let width = if hour { 2.0 } else { 1.0_f32 };
         let outer = dial_center + Vec2::angled(a) * (radius - 2.0);
         let inner = dial_center + Vec2::angled(a) * (radius - 2.0 - len);
         painter.line_segment([inner, outer], Stroke::new(width, tick_yellow));
@@ -16821,12 +16866,12 @@ fn draw_analog_clock(ui: &mut Ui, rect: Rect, gong_on: bool, column: Color32) ->
         let tip = dial_center + Vec2::angled(a) * len;
         painter.line_segment([dial_center, tip], stroke);
     };
-    hand(h / 12.0, radius * 0.55, Stroke::new(3.0, Color32::WHITE));
-    hand(m / 60.0, radius * 0.75, Stroke::new(2.0, Color32::WHITE));
+    hand(h / 12.0, radius * 0.55, Stroke::new(3.0_f32, Color32::WHITE));
+    hand(m / 60.0, radius * 0.75, Stroke::new(2.0_f32, Color32::WHITE));
     hand(
         s / 60.0,
         radius * 0.85,
-        Stroke::new(1.5, Color32::from_rgb(220, 40, 40)),
+        Stroke::new(1.5_f32, Color32::from_rgb(220, 40, 40)),
     );
     painter.circle_filled(dial_center, 3.0, Color32::from_rgb(220, 40, 40));
 
@@ -16906,7 +16951,7 @@ fn draw_analog_clock(ui: &mut Ui, rect: Rect, gong_on: bool, column: Color32) ->
     // 1px white surround — inset so painter clip does not eat the stroke.
     // Drawn last (and with the unclipped painter) so it sits on top of the fill.
     ui.painter()
-        .rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0, Color32::WHITE));
+        .rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(1.0_f32, Color32::WHITE));
 
     resp.clicked()
 }
@@ -17273,10 +17318,10 @@ fn paint_dos_scrollbar(painter: &egui::Painter, bar: Rect, parts: &DosBarParts, 
     }
     painter.rect_filled(shaft, 0.0, VGA_GRAY);
     let y = shaft.y_range();
-    painter.vline(shaft.left() + 0.5, y, Stroke::new(1.0, Color32::WHITE));
-    painter.vline(shaft.left() + 2.5, y, Stroke::new(1.0, Color32::BLACK));
-    painter.vline(shaft.right() - 2.5, y, Stroke::new(1.0, Color32::WHITE));
-    painter.vline(shaft.right() - 0.5, y, Stroke::new(1.0, Color32::BLACK));
+    painter.vline(shaft.left() + 0.5, y, Stroke::new(1.0_f32, Color32::WHITE));
+    painter.vline(shaft.left() + 2.5, y, Stroke::new(1.0_f32, Color32::BLACK));
+    painter.vline(shaft.right() - 2.5, y, Stroke::new(1.0_f32, Color32::WHITE));
+    painter.vline(shaft.right() - 0.5, y, Stroke::new(1.0_f32, Color32::BLACK));
     if parts.track.width() > 1.0 && parts.track.height() > 1.0 {
         painter.rect_filled(parts.track, 0.0, VGA_CYAN);
     }
@@ -17574,7 +17619,7 @@ fn click_text_link(
         }
     }
     let painter = ui.painter();
-    let stroke = Stroke::new(1.0, Color32::from_rgb(140, 190, 255));
+    let stroke = Stroke::new(1.0_f32, Color32::from_rgb(140, 190, 255));
     for link in links {
         let start = galley.pos_from_ccursor(egui::text::CCursor {
             index: link.start,
@@ -17677,7 +17722,7 @@ fn paint_dos_caret(
     let x1 = x0 + char_w;
     ui.painter().line_segment(
         [Pos2::new(x0, y), Pos2::new(x1, y)],
-        Stroke::new(2.0, color),
+        Stroke::new(2.0_f32, color),
     );
 }
 
@@ -18752,6 +18797,32 @@ mod input_tests {
         with_offline_app("baycom", |app, _, _| {
             assert_eq!(app.radio_protocol, HostProtocol::Baycom);
             assert_eq!(app.radio_baud, 1200);
+        });
+    }
+
+    #[test]
+    fn modem_setup_call_is_global_and_inet_waits_for_it() {
+        with_offline_app("wa8ded", |app, _, _| {
+            std::fs::write(&app.config_path, toml::to_string(&app.cfg).unwrap()).unwrap();
+            app.cfg.mqtt.enabled = true;
+            app.cfg.mqtt.host.clear();
+            app.inet_restore = true;
+            app.show_radio_gate = true;
+            app.radio_call = "pa0abc".into();
+            app.radio_port.clear();
+            let err = app.store_radio_form().unwrap_err();
+            assert!(err.contains("serial port"), "{err}");
+            assert_eq!(app.cfg.primary_mycall(), "PA0ABC");
+            assert_eq!(app.radio_call, "PA0ABC");
+
+            app.mqtt_after_modem_setup();
+            assert!(app.inet_restore);
+            assert_eq!(app.mqtt_phase, MqttPhase::Off);
+
+            app.show_radio_gate = false;
+            app.mqtt_after_modem_setup();
+            assert!(!app.inet_restore);
+            assert_eq!(app.mqtt_phase, MqttPhase::Connecting);
         });
     }
 

@@ -274,9 +274,9 @@ pub fn apply(ui: &mut Ui, hot: bool, font: FontId) -> bool {
         let (rule, _) = ui.allocate_exact_size(Vec2::new(w, 8.0), Sense::hover());
         let y = rule.center().y;
         ui.painter()
-            .hline(rule.x_range(), y, Stroke::new(1.0, Color32::BLACK));
+            .hline(rule.x_range(), y, Stroke::new(1.0_f32, Color32::BLACK));
         ui.painter()
-            .hline(rule.x_range(), y + 1.0, Stroke::new(1.0, Color32::WHITE));
+            .hline(rule.x_range(), y + 1.0, Stroke::new(1.0_f32, Color32::WHITE));
         ui.add_space(6.0);
         push_button(ui, "Apply", w, 30.0, hot, font)
     })

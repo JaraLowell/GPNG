@@ -199,7 +199,7 @@ pub fn paint_map(
     let half_lon = view.span_lon * 0.5 + 2.0;
     let aspect = rect.width() / rect.height().max(1.0);
     let half_lat = view.span_lat(aspect as f64) * 0.5 + 2.0;
-    let coast = Stroke::new(1.0, Color32::from_rgb(0, 60, 0));
+    let coast = Stroke::new(1.0_f32, Color32::from_rgb(0, 60, 0));
     let label_fg = Color32::from_rgb(220, 220, 180);
     let mut label_cands: Vec<CountryLabel> = Vec::new();
     for c in &geo.countries {
@@ -257,13 +257,13 @@ pub fn paint_map(
         if m.is_qth {
             let r = 5.0;
             painter.circle_filled(pos, r, QTH_RED);
-            painter.circle_stroke(pos, r, Stroke::new(1.0, Color32::BLACK));
+            painter.circle_stroke(pos, r, Stroke::new(1.0_f32, Color32::BLACK));
             continue;
         }
         let col = colors.heard;
         let r = 3.5;
         painter.circle_filled(pos, r, col);
-        painter.circle_stroke(pos, r, Stroke::new(1.0, Color32::BLACK));
+        painter.circle_stroke(pos, r, Stroke::new(1.0_f32, Color32::BLACK));
         if view.span_lon < 40.0 {
             painter.text(
                 pos + Vec2::new(0.0, -(r + 2.0)),

@@ -7,10 +7,25 @@ fn main() {
     let src = std::path::Path::new("assets").join("GPNG.ico");
     println!("cargo:rerun-if-changed={}", src.display());
     println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_FEATURE");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
         return;
+    }
+
+    // FTDI's static ftd2xx.lib was built against the static C runtime (LIBCMT).
+    // A normal Rust build uses the dynamic runtime, so both heaps get linked
+    // and the linker warns LNK4098. Drop LIBCMT in that case.
+    // `+crt-static` already links LIBCMT. Dropping it there leaves the C
+    // runtime unresolved (link.exe exit 1120).
+    let static_crt = std::env::var("CARGO_CFG_TARGET_FEATURE")
+        .unwrap_or_default()
+        .split(',')
+        .any(|feature| feature == "crt-static");
+    if std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default() == "msvc" && !static_crt {
+        println!("cargo:rustc-link-arg=/NODEFAULTLIB:LIBCMT");
     }
 
     let mut res = winresource::WindowsResource::new();
