@@ -7,12 +7,12 @@
 
 [station]
 # Legacy: MYCALL — monitor call first, then per-channel overrides (comma-separated).
-mycall = ["NL2MVV", "", "", "", "", "", "", "", "", "", ""]
+mycall = ["NOCALL", "", "", "", "", "", "", "", "", "", ""]
 
 # Legacy: ZONE / TIME — display timezone offset and PC-clock skew (minutes).
 zone = "UTC"
 time_offset_minutes = 0
-locator = "JO22OQ"
+locator = ""
 
 [serial]
 # Legacy: SERNR / SERPORT / SERIRQ / SERBAUD
@@ -32,7 +32,7 @@ multiport = "auto"     # MULTIPORT: "auto" | "on" | "off"
 port_detail = "Prolific USB-to-Serial Comm Port"
 [session]
 # Legacy: CHANNELS, MAXSPY, buffers, bells, remote, spy, …
-channels = 4
+channels = 10
 max_spy = 1
 connect_bell = 1
 rx_click = 1
@@ -218,10 +218,10 @@ map_qth = "Yellow"
 map_heard = "LightGreen"
 [beacon]
 address = "CQ"
-source = "text"
-text = "* NL0MSK Listening on 27.235 Mhz Local time now %t %z JO32MW49 *"
+source = "file"
+text = ""
 file = "D:\\MyPython\\GPNG\\data\\BEACON.GPI"
-period_minutes = 60
+period_minutes = 0
 [print]
 # Legacy ESC/P printer attribute byte sequences.
 default_print = [27, 53, 27, 70]
