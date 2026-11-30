@@ -560,27 +560,6 @@ fn publish_callsign(client: &AsyncClient, topic: &str, call: &str, waiting: &mut
     }
 }
 
-/// Drop a retained callsign topic left by the old path. An empty retained
-/// payload deletes it, so the broker does not keep that callsign offline.
-fn retire_callsign(client: &AsyncClient, mount: &str, country: &str, call: &str, waiting: &mut u8) {
-    let call = topic_call(call);
-    if call.is_empty() {
-        return;
-    }
-    let topic = format!(
-        "{}/{}/{}/status",
-        mount_root(mount),
-        crate::config::normalize_mqtt_country(country),
-        call
-    );
-    if client
-        .try_publish(topic, QoS::AtLeastOnce, true, Vec::<u8>::new())
-        .is_ok()
-    {
-        *waiting = waiting.saturating_add(1);
-    }
-}
-
 /// Grey-button reason. A timeout stays a timeout after the link was up.
 /// Anything else after ConnAck is a lost link. A refused connect is a fail.
 fn fail_kind(err: &rumqttc::ConnectionError, was_up: bool) -> InetFail {
@@ -720,25 +699,11 @@ async fn run(
                         our_calls = calls;
                         if let Some(next) = next {
                             if next != status_call {
-                                let previous = std::mem::replace(&mut status_call, next);
+                                status_call = next;
                                 if was_up {
                                     publish_callsign(
                                         &client,
                                         &callsign_topic,
-                                        &status_call,
-                                        &mut status_waiting,
-                                    );
-                                    retire_callsign(
-                                        &client,
-                                        &mount,
-                                        &country,
-                                        &previous,
-                                        &mut status_waiting,
-                                    );
-                                    retire_callsign(
-                                        &client,
-                                        &mount,
-                                        &country,
                                         &status_call,
                                         &mut status_waiting,
                                     );
@@ -788,13 +753,6 @@ async fn run(
                         publish_callsign(
                             &client,
                             &callsign_topic,
-                            &status_call,
-                            &mut status_waiting,
-                        );
-                        retire_callsign(
-                            &client,
-                            &mount,
-                            &country,
                             &status_call,
                             &mut status_waiting,
                         );
