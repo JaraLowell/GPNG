@@ -7,32 +7,32 @@
 
 [station]
 # Legacy: MYCALL — monitor call first, then per-channel overrides (comma-separated).
-mycall = ["NL0MSK", "", "", "", "", "", "", "", "", "", ""]
+mycall = ["NL2MVV", "", "", "", "", "", "", "", "", "", ""]
 
 # Legacy: ZONE / TIME — display timezone offset and PC-clock skew (minutes).
 zone = "UTC"
 time_offset_minutes = 0
-locator = "JO32MW49"
+locator = "JO22OQ"
 
 [serial]
 # Legacy: SERNR / SERPORT / SERIRQ / SERBAUD
 # Prefer a modern device path (USB-serial). SERPORT/SERIRQ remain optional
 # for documentation / migration from DOS IO-port based setups.
-port = "COM6" # Linux/macOS examples: "/dev/ttyUSB0", "/dev/tty.usbserial-*"
+port = "COM4" # Linux/macOS examples: "/dev/ttyUSB0", "/dev/tty.usbserial-*"
 # TM-D710 KISS: Kenwood docs use 9600 here — must match radio Menu PC PORT SPEED
 # (9600/19200/38400/57600). Only set 19200 if the radio menu is also 19200.
-baud = 9600 # SERBAUD
-com_number = 6 # SERNR (informational when `port` is set)
+baud = 4800 # SERBAUD
+com_number = 4 # SERNR (informational when `port` is set)
 # Optional DOS legacy fields (omit when unused — TOML has no null):
 # io_port = 0x3F8      # SERPORT — unused on modern USB-serial
 # irq = 4              # SERIRQ — unused on modern USB-serial
 fast_poll = "auto"     # FASTPOLL: "auto" | "on" | "off"
 multiport = "auto"     # MULTIPORT: "auto" | "on" | "off"
 
-port_detail = "USB-K5G Radio Cable"
+port_detail = "Prolific USB-to-Serial Comm Port"
 [session]
 # Legacy: CHANNELS, MAXSPY, buffers, bells, remote, spy, …
-channels = 10
+channels = 4
 max_spy = 1
 connect_bell = 1
 rx_click = 1
@@ -153,7 +153,7 @@ wa8ded_line_delay_ms = 300
 
 # Modem driver (only one is loaded): "wa8ded" (aliases: jhost, hostmode),
 # "tfpcx" (soft-TNC), or "kiss" (TAPR KISS over serial or TCP).
-protocol = "kiss"
+protocol = "wa8ded"
 
 # Monitor flags at connect — expanded as %M in WA8DED.INI / KISS.INI (e.g. M %M → M IUSC).
 monitor_mode = "IUSC"
@@ -239,9 +239,10 @@ mount = "GPng"
 country = "NL"
 local_only = true
 enabled = false
+
 [window]
-x = 2629
-y = 69
-width = 1161
-height = 857
+x = 221
+y = 21
+width = 1155
+height = 820
 maximized = false
