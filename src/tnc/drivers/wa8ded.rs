@@ -479,24 +479,36 @@ impl Poller {
         events: &mpsc::Sender<TncEvent>,
     ) -> Result<(), TncError> {
         if self.extended != Some(false) && self.pending.is_empty() {
-            let reply = exchange(link, stream, 255, true, b"G", Some(events))?;
-            if reply.code == HostCode::Error {
-                self.extended = Some(false);
-                let _ = events.blocking_send(TncEvent::Status(format!(
-                    "TNC2 extended poll unavailable; polling channels 0..10: {}",
-                    String::from_utf8_lossy(&reply.payload)
-                )));
-            } else {
-                require_success(&reply, "extended G")?;
-                for channel in reply.payload {
-                    if !(1..=CHANNELS + 1).contains(&channel) {
-                        return Err(TncError::Protocol(format!(
-                            "invalid TNC2 extended poll channel byte {channel:#04x}"
-                        )));
-                    }
-                    self.pending.push_back(channel - 1);
+            let reply = match exchange(link, stream, 255, true, b"G", Some(events)) {
+                Ok(reply) => Some(reply),
+                Err(TncError::HostmodeTimeout { channel: 255 }) if stream.is_empty() => {
+                    self.extended = Some(false);
+                    let _ = events.blocking_send(TncEvent::Status(
+                        "TNC2 extended poll timed out; falling back to channels 0..10".into(),
+                    ));
+                    None
                 }
-                self.extended = Some(true);
+                Err(err) => return Err(err),
+            };
+            if let Some(reply) = reply {
+                if reply.code == HostCode::Error {
+                    self.extended = Some(false);
+                    let _ = events.blocking_send(TncEvent::Status(format!(
+                        "TNC2 extended poll unavailable; polling channels 0..10: {}",
+                        String::from_utf8_lossy(&reply.payload)
+                    )));
+                } else {
+                    require_success(&reply, "extended G")?;
+                    for channel in reply.payload {
+                        if !(1..=CHANNELS + 1).contains(&channel) {
+                            return Err(TncError::Protocol(format!(
+                                "invalid TNC2 extended poll channel byte {channel:#04x}"
+                            )));
+                        }
+                        self.pending.push_back(channel - 1);
+                    }
+                    self.extended = Some(true);
+                }
             }
         }
         let channel = if self.extended == Some(true) {
@@ -529,6 +541,8 @@ mod tests {
         rx: VecDeque<u8>,
         queued: BTreeMap<u8, VecDeque<(u8, Vec<u8>)>>,
         writes: Vec<Vec<u8>>,
+        timeout_channels: Vec<u8>,
+        pending_timeout: Option<u8>,
     }
 
     impl Modem {
@@ -541,6 +555,8 @@ mod tests {
                 rx: VecDeque::new(),
                 writes: Vec::new(),
                 queued: BTreeMap::new(),
+                timeout_channels: Vec::new(),
+                pending_timeout: None,
             }
         }
         fn response(&mut self, channel: u8, code: u8, payload: &[u8]) {
@@ -585,6 +601,10 @@ mod tests {
                 return Ok(());
             }
             assert_eq!(command, 1);
+            if payload == b"G" && self.timeout_channels.contains(&channel) {
+                self.pending_timeout = Some(channel);
+                return Ok(());
+            }
             if payload.starts_with(b"C ") {
                 let remote = String::from_utf8_lossy(&payload[2..]);
                 self.queued.entry(channel).or_default().extend([
@@ -643,6 +663,9 @@ mod tests {
             Ok(())
         }
         fn try_read(&mut self, buf: &mut [u8]) -> Result<usize, TncError> {
+            if let Some(channel) = self.pending_timeout.take() {
+                return Err(TncError::HostmodeTimeout { channel });
+            }
             let len = buf.len().min(3).min(self.rx.len());
             for byte in &mut buf[..len] {
                 *byte = self.rx.pop_front().unwrap();
@@ -661,6 +684,7 @@ mod tests {
         for _ in 0..11 {
             poller.poll(&mut modem, &mut Vec::new(), &events).unwrap();
         }
+
         assert_eq!(modem.writes[0], b"\xff\x01\x00G");
         for channel in 0..=10 {
             assert_eq!(modem.writes[channel + 1], [channel as u8, 1, 0, b'G']);
@@ -675,6 +699,41 @@ mod tests {
         while let Ok(event) = rx.try_recv() {
             assert!(!matches!(event, TncEvent::Status(ref s) if s == "WA8DED TNC2 hostmode ready"));
         }
+    }
+
+    #[test]
+    fn silent_extended_poll_falls_back_to_channel_zero() {
+        let (events, _rx) = mpsc::channel(16);
+        let mut modem = Modem::new();
+        modem.stage = 2;
+        modem.timeout_channels.push(255);
+        let mut poller = Poller::default();
+
+        poller.poll(&mut modem, &mut Vec::new(), &events).unwrap();
+
+        assert_eq!(
+            modem.writes,
+            [b"\xff\x01\x00G".to_vec(), b"\x00\x01\x00G".to_vec()]
+        );
+    }
+
+    #[test]
+    fn silent_extended_poll_and_channel_zero_fail_the_link() {
+        let (events, _rx) = mpsc::channel(16);
+        let mut modem = Modem::new();
+        modem.stage = 2;
+        modem.timeout_channels.extend([255, 0]);
+        let mut poller = Poller::default();
+
+        let error = poller
+            .poll(&mut modem, &mut Vec::new(), &events)
+            .unwrap_err();
+
+        assert!(matches!(error, TncError::HostmodeTimeout { channel: 0 }));
+        assert_eq!(
+            modem.writes,
+            [b"\xff\x01\x00G".to_vec(), b"\x00\x01\x00G".to_vec()]
+        );
     }
 
     #[tokio::test]

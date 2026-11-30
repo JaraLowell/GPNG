@@ -255,6 +255,8 @@ pub enum TncError {
     Serial(#[from] serialport::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("hostmode ch{channel} reply timed out; acceptance unknown, block not replayed")]
+    HostmodeTimeout { channel: u8 },
     #[error("{0}")]
     Protocol(String),
 }

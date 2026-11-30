@@ -302,9 +302,7 @@ pub fn exchange(
             return Ok(frame);
         }
         if Instant::now() >= deadline {
-            return Err(TncError::Protocol(format!(
-                "hostmode ch{channel} reply timed out; acceptance unknown, block not replayed"
-            )));
+            return Err(TncError::HostmodeTimeout { channel });
         }
         let n = link.try_read(&mut buf)?;
         if n == 0 {
