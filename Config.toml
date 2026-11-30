@@ -182,7 +182,7 @@ input_foreground = "White"
 input_background = "LightBlue"
 input_invers_attr = "White"
 monitor_foreground = "LightGreen"
-monitor_background = "Black"
+monitor_background = "Blue"
 monitor_infoerror = "Orange"
 connect_foreground = "White"
 connect_background = "Black"
@@ -230,7 +230,7 @@ invers_print = [27, 52, 27, 69]
 [mqtt]
 # Plain TCP to the broker. No TLS and no websocket.
 # This station is mounted at topic GPng/{callsign}.
-# AX.25 frames: GPng/{country code}/{callsign}/ax25. Presence: GPng/{callsign}/status.
+# AX.25 frames: GPng/{callsign}/ax25. Presence: GPng/{callsign}/status.
 host = "mivabe.org"
 port = 1883
 username = "gpngdev"

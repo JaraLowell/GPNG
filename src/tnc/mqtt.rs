@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS, Transport};
+use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, Outgoing, QoS, Transport};
 use tokio::sync::mpsc;
 
 use crate::config::MqttConfig;
@@ -307,6 +307,9 @@ async fn run(
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut was_up = false;
+    // QoS 1 status publishes still waiting for PubAck. Shutdown waits this out
+    // before a clean disconnect, which would otherwise cancel the offline will.
+    let mut status_waiting: u8 = 0;
     let _ = events.send(MqttEvt::Phase(MqttPhase::Connecting)).await;
 
     // Poll on its own task. Sharing it with the 20 ms session tick cancels the
@@ -328,12 +331,6 @@ async fn run(
                 let Some(command) = command else { break; };
                 match command {
                     MqttCmd::Shutdown => {
-                        let _ = client.try_publish(
-                            status_topic.clone(),
-                            QoS::AtLeastOnce,
-                            true,
-                            "offline",
-                        );
                         let actions = sessions.close("iNet Disconnected");
                         dispatch(
                             &client,
@@ -343,7 +340,15 @@ async fn run(
                             &mut sessions,
                             actions,
                         );
-                        let _ = client.disconnect().await;
+                        if was_up {
+                            leave_online(
+                                &client,
+                                &status_topic,
+                                &mut net_rx,
+                                &mut status_waiting,
+                            )
+                            .await;
+                        }
                         break;
                     }
                     MqttCmd::Calls(calls) => our_calls = calls,
@@ -385,13 +390,21 @@ async fn run(
                         let _ = client
                             .subscribe(format!("{mount}/+/status"), QoS::AtLeastOnce)
                             .await;
-                        let _ = client.try_publish(
-                            status_topic.clone(),
-                            QoS::AtLeastOnce,
-                            true,
-                            "online",
-                        );
+                        if client
+                            .try_publish(
+                                status_topic.clone(),
+                                QoS::AtLeastOnce,
+                                true,
+                                "online",
+                            )
+                            .is_ok()
+                        {
+                            status_waiting = status_waiting.saturating_add(1);
+                        }
                         let _ = events.send(MqttEvt::Phase(MqttPhase::On)).await;
+                    }
+                    Ok(Event::Incoming(Incoming::PubAck(_))) => {
+                        status_waiting = status_waiting.saturating_sub(1);
                     }
                     Ok(Event::Incoming(Incoming::Publish(publish))) => {
                         on_publish(
@@ -437,6 +450,60 @@ async fn run(
         }
     }
     poll_task.abort();
+}
+
+/// Retained `offline`, then a clean disconnect. A clean disconnect cancels
+/// the last-will, so the PubAck has to land first or the broker keeps `online`.
+async fn leave_online(
+    client: &AsyncClient,
+    status_topic: &str,
+    net_rx: &mut mpsc::Receiver<Result<Event, rumqttc::ConnectionError>>,
+    status_waiting: &mut u8,
+) {
+    if client
+        .try_publish(status_topic, QoS::AtLeastOnce, true, "offline")
+        .is_ok()
+    {
+        *status_waiting = status_waiting.saturating_add(1);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while *status_waiting > 0 && tokio::time::Instant::now() < deadline {
+        if !note_status_ack(net_rx, status_waiting).await {
+            break;
+        }
+    }
+    if client.try_disconnect().is_err() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), net_rx.recv()).await {
+            Ok(Some(Ok(Event::Outgoing(Outgoing::Disconnect)))) => break,
+            Ok(Some(Ok(Event::Incoming(Incoming::PubAck(_))))) => {
+                *status_waiting = status_waiting.saturating_sub(1);
+            }
+            Ok(Some(Ok(_))) => {}
+            Err(_) => {}
+            Ok(Some(Err(_))) | Ok(None) => break,
+        }
+    }
+}
+
+/// `true` while the poll task is still delivering events.
+async fn note_status_ack(
+    net_rx: &mut mpsc::Receiver<Result<Event, rumqttc::ConnectionError>>,
+    status_waiting: &mut u8,
+) -> bool {
+    match tokio::time::timeout(Duration::from_millis(200), net_rx.recv()).await {
+        Ok(Some(Ok(Event::Incoming(Incoming::PubAck(_))))) => {
+            *status_waiting = status_waiting.saturating_sub(1);
+            true
+        }
+        Ok(Some(Ok(_))) => true,
+        // The broker has not answered yet. The caller keeps the deadline.
+        Err(_) => true,
+        Ok(Some(Err(_))) | Ok(None) => false,
+    }
 }
 
 fn on_publish(

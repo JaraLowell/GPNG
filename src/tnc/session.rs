@@ -1449,10 +1449,9 @@ mod tests {
             .any(|event| matches!(event, SessionEvent::Connected { .. })));
         send(&mut e, 1, 2, now);
         let out = e.receive(12, &ax25::build_rr("NL0MSK", "NL5AS", 1, false, false), now);
-        assert!(events(&out).iter().any(|event| matches!(
-            event,
-            SessionEvent::Acknowledged { channel: 1, id: 2 }
-        )));
+        assert!(events(&out)
+            .iter()
+            .any(|event| matches!(event, SessionEvent::Acknowledged { channel: 1, id: 2 })));
         assert!(!events(&out)
             .iter()
             .any(|event| matches!(event, SessionEvent::Reset { .. })));

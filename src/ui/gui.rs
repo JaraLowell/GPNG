@@ -13455,7 +13455,8 @@ impl GpGuiApp {
                             .await;
                 }
                 if let Some(join) = join {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+                    // Covers the retained offline publish and the disconnect after it.
+                    let _ = tokio::time::timeout(Duration::from_secs(4), join).await;
                 }
             });
         }
