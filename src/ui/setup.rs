@@ -54,6 +54,8 @@ pub enum RowId {
     Beacon,
     /// Monitor only. Repeat a heard beacon onto the other TFPCX radios.
     Digipeater,
+    /// Monitor only. Broker, login, and country for the iNET radio.
+    Inet,
     Language,
     /// DOS `Zoom`. Off is JetBrains Mono Regular, on is Bold.
     Zoom,
@@ -162,6 +164,7 @@ impl RowId {
             Self::Softscroll => "setup.softscroll",
             Self::Beacon => "setup.beacon",
             Self::Digipeater => "setup.digipeater",
+            Self::Inet => "setup.inet",
             Self::Language => "setup.language",
             Self::Zoom => "setup.zoom",
             Self::FontSize => "setup.font_size",
@@ -253,6 +256,14 @@ pub enum View {
         kind: EditKind,
         text: String,
         parent_beacon: bool,
+    },
+    /// Broker host, port, username, password, and country. Applied on Use.
+    Inet {
+        host: String,
+        port: String,
+        username: String,
+        password: String,
+        country: String,
     },
 }
 
@@ -362,6 +373,7 @@ pub fn rows_for(pane: ActivePane) -> Vec<Row> {
             (RowId::Softscroll, RowKind::Toggle),
             (RowId::Beacon, RowKind::Submenu),
             (RowId::Digipeater, RowKind::Toggle),
+            (RowId::Inet, RowKind::Submenu),
             (RowId::Language, RowKind::Number),
             (RowId::Use, RowKind::Exit),
         ]),

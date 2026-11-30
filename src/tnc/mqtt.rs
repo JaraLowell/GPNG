@@ -1,8 +1,9 @@
 //! MQTT radio, port 12.
 //!
 //! The broker socket is plain TCP. There is no TLS and no websocket.
-//! This station publishes on `{mount}/{callsign}/ax25` and subscribes to
-//! `{mount}/+/ax25`. The default mount topic is `GPng`.
+//! This station publishes on `{mount}/{country}/{callsign}/ax25` and subscribes
+//! to `{mount}/+/+/ax25`. The default mount is `GPng` and the default country
+//! is `NL`.
 //!
 //! A connect on this port is an ordinary AX.25 link: the callsign is enough.
 //! A station heard on a local radio is reached when an MQTT frame is addressed
@@ -107,16 +108,27 @@ pub fn base_call(call: &str) -> String {
     topic_call(call).split('-').next().unwrap_or("").to_string()
 }
 
-/// `GPng/NL0MSK`.
-pub fn station_topic(mount: &str, call: &str) -> String {
-    format!("{}/{}", mount_root(mount), topic_call(call))
+/// `GPng/NL/NL0MSK`.
+pub fn station_topic(mount: &str, country: &str, call: &str) -> String {
+    format!(
+        "{}/{}/{}",
+        mount_root(mount),
+        crate::config::normalize_mqtt_country(country),
+        topic_call(call)
+    )
 }
 
 fn split_topic(mount: &str, topic: &str) -> Option<(String, TopicLeaf)> {
     let prefix = format!("{}/", mount_root(mount));
     let rest = topic.strip_prefix(&prefix)?;
-    let (call, leaf) = rest.split_once('/')?;
-    if call.is_empty() || leaf.contains('/') {
+    let mut parts = rest.split('/');
+    let country = parts.next()?;
+    let call = parts.next()?;
+    let leaf = parts.next()?;
+    if parts.next().is_some()
+        || country.len() != 2
+        || !country.chars().all(|c| c.is_ascii_alphabetic())
+    {
         return None;
     }
     let leaf = match leaf {
@@ -281,7 +293,8 @@ async fn run(
         return;
     }
     let mount = mount_root(&cfg.mount);
-    let root = format!("{mount}/{mount_call}");
+    let country = crate::config::normalize_mqtt_country(&cfg.country);
+    let root = format!("{mount}/{country}/{mount_call}");
     let ax25_topic = format!("{root}/ax25");
     let status_topic = format!("{root}/status");
     let client_id = format!("GPng-{mount_call}-{}", std::process::id());
@@ -385,10 +398,10 @@ async fn run(
                     Ok(Event::Incoming(Incoming::ConnAck(_))) => {
                         was_up = true;
                         let _ = client
-                            .subscribe(format!("{mount}/+/ax25"), QoS::AtMostOnce)
+                            .subscribe(format!("{mount}/+/+/ax25"), QoS::AtMostOnce)
                             .await;
                         let _ = client
-                            .subscribe(format!("{mount}/+/status"), QoS::AtLeastOnce)
+                            .subscribe(format!("{mount}/+/+/status"), QoS::AtLeastOnce)
                             .await;
                         if client
                             .try_publish(
@@ -622,11 +635,15 @@ mod tests {
     fn mount_topic_is_gpng_then_the_callsign() {
         assert_eq!(mount_root("GPng"), "GPng");
         assert_eq!(mount_root("  "), "GPng");
-        assert_eq!(station_topic("GPng", "nl0msk"), "GPng/NL0MSK");
-        assert_eq!(station_topic("GPng", "NL0MSK-2"), "GPng/NL0MSK-2");
-        assert_eq!(split_topic("GPng", "GPng/DL0ABC/ax25").unwrap().0, "DL0ABC");
-        assert!(split_topic("GPng", "GPng/DL0ABC/status").is_some());
-        assert!(split_topic("GPng", "other/DL0ABC/ax25").is_none());
+        assert_eq!(station_topic("GPng", "nl", "nl0msk"), "GPng/NL/NL0MSK");
+        assert_eq!(station_topic("GPng", "", "NL0MSK-2"), "GPng/NL/NL0MSK-2");
+        assert_eq!(
+            split_topic("GPng", "GPng/DE/DL0ABC/ax25").unwrap().0,
+            "DL0ABC"
+        );
+        assert!(split_topic("GPng", "GPng/NL/DL0ABC/status").is_some());
+        assert!(split_topic("GPng", "GPng/DL0ABC/ax25").is_none());
+        assert!(split_topic("GPng", "other/NL/DL0ABC/ax25").is_none());
         assert!(status_online("online"));
         assert!(!status_online("offline"));
     }

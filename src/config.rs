@@ -104,7 +104,7 @@ pub struct Config {
     pub buffers: BufferConfig,
     pub paths: PathConfig,
     pub tnc: TncConfig,
-    /// Extra radio on MQTT topic `GPng/{callsign}`. Plain TCP, no TLS.
+    /// Extra radio on MQTT topic `GPng/{country}/{callsign}`. Plain TCP, no TLS.
     pub mqtt: MqttConfig,
     pub colors: ColorConfig,
     pub beacon: BeaconConfig,
@@ -788,7 +788,31 @@ impl Config {
             toml_string(&b.file),
             b.period_minutes,
         );
-        upsert_toml_section(path, "beacon", &body)
+        upsert_toml_section(path, "beacon", &body)?;
+        self.persist_mqtt(path)
+    }
+
+    /// iNET broker, login, and country. Written under `[mqtt]`.
+    pub fn persist_mqtt(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let path = path.as_ref();
+        let m = &self.mqtt;
+        let country = normalize_mqtt_country(&m.country);
+        let body = format!(
+            "# Plain TCP to the broker. No TLS and no websocket.\n\
+             # This station is mounted at topic GPng/{{country}}/{{callsign}}.\n\
+             host = {}\nport = {}\nusername = {}\npassword = {}\nmount = {}\ncountry = {}\n",
+            toml_string(m.host.trim()),
+            m.port,
+            toml_string(m.username.trim()),
+            toml_string(&m.password),
+            toml_string(if m.mount.trim().is_empty() {
+                "GPng"
+            } else {
+                m.mount.trim()
+            }),
+            toml_string(&country),
+        );
+        upsert_toml_section(path, "mqtt", &body)
     }
 
     /// Startup radio card: protocol, KISS serial/TCP, COM port, baud, and modem names.
@@ -2182,8 +2206,8 @@ pub struct WindowConfig {
 
 /// MQTT broker for radio port 12. The socket is plain TCP: no TLS and no websocket.
 ///
-/// The station occupies topic `{mount}/{callsign}`. Other GPNG stations subscribe
-/// to `{mount}/+/ax25` and can connect here by callsign.
+/// The station occupies topic `{mount}/{country}/{callsign}`. Other GPNG stations
+/// subscribe to `{mount}/+/+/ax25` and can connect here by callsign.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MqttConfig {
@@ -2191,8 +2215,30 @@ pub struct MqttConfig {
     pub port: u16,
     pub username: String,
     pub password: String,
-    /// Topic root. The live mount is `{mount}/{callsign}`, default `GPng`.
+    /// Topic root. The live mount is `{mount}/{country}/{callsign}`, default `GPng`.
     pub mount: String,
+    /// Two-letter country, stored in capitals. Default `NL`.
+    #[serde(default = "default_mqtt_country")]
+    pub country: String,
+}
+
+fn default_mqtt_country() -> String {
+    "NL".into()
+}
+
+/// Two capital letters. Anything else is `NL`.
+pub fn normalize_mqtt_country(raw: &str) -> String {
+    let code: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .take(2)
+        .flat_map(|c| c.to_uppercase())
+        .collect();
+    if code.len() == 2 {
+        code
+    } else {
+        default_mqtt_country()
+    }
 }
 
 impl Default for MqttConfig {
@@ -2203,6 +2249,7 @@ impl Default for MqttConfig {
             username: "gpngdev".into(),
             password: "hobbyradio".into(),
             mount: "GPng".into(),
+            country: default_mqtt_country(),
         }
     }
 }
@@ -2992,6 +3039,8 @@ monitor_foreground = "LightGreen"
         assert_eq!(cfg.serial.port, "COM4");
         assert_eq!(cfg.beacon.text, "hello beacon");
         assert_eq!(cfg.colors.monitor_foreground, "LightGreen");
+        assert_eq!(cfg.mqtt.country, "NL");
+        assert_eq!(cfg.mqtt.host, "mivabe.org");
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(
             written.contains("[session.chrome]"),
@@ -3047,6 +3096,12 @@ monitor_foreground = "LightGreen"
         assert_eq!(again.station.locator, "JO32KX");
         assert_eq!(again.session.channels, 4);
         assert_eq!(again.session.language, "de");
+        assert_eq!(again.mqtt.country, "NL", "country did not stick:\n{after}");
+        assert_eq!(again.mqtt.host, "mivabe.org");
+        assert!(
+            after.contains("country = \"NL\""),
+            "country was not written:\n{after}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

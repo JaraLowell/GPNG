@@ -229,14 +229,13 @@ invers_print = [27, 52, 27, 69]
 
 [mqtt]
 # Plain TCP to the broker. No TLS and no websocket.
-# This station is mounted at topic GPng/{callsign}.
-# AX.25 frames: GPng/{callsign}/ax25. Presence: GPng/{callsign}/status.
+# This station is mounted at topic GPng/{country}/{callsign}.
 host = "mivabe.org"
 port = 1883
 username = "gpngdev"
 password = "hobbyradio"
 mount = "GPng"
-
+country = "NL"
 [window]
 x = 1298
 y = 68

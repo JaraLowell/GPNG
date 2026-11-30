@@ -6335,6 +6335,10 @@ impl GpGuiApp {
             RowId::InputColumns => s.input_columns.to_string(),
             RowId::InsertMon => on_off(s.insert_mon_line).into(),
             RowId::Digipeater => on_off(s.digipeater).into(),
+            RowId::Inet => format!(
+                "GPng/{}",
+                crate::config::normalize_mqtt_country(&self.cfg.mqtt.country)
+            ),
             RowId::Softscroll => on_off(self.session.softscroll_lit(pane)).into(),
             RowId::Language => s.language.clone(),
             RowId::Zoom => on_off(zoom_bold(s.zoom)).into(),
@@ -6485,6 +6489,16 @@ impl GpGuiApp {
                     self.setup_view = SetupView::Theme { cursor: 0 };
                 }
                 RowId::Beacon => self.setup_view = self.beacon_view(),
+                RowId::Inet => {
+                    let m = &self.cfg.mqtt;
+                    self.setup_view = SetupView::Inet {
+                        host: m.host.clone(),
+                        port: m.port.to_string(),
+                        username: m.username.clone(),
+                        password: m.password.clone(),
+                        country: crate::config::normalize_mqtt_country(&m.country),
+                    };
+                }
                 RowId::Icons => self.setup_icon_pick = !self.setup_icon_pick,
                 RowId::Prompt => {
                     self.setup_view = SetupView::Edit {
@@ -7208,6 +7222,41 @@ impl GpGuiApp {
         };
     }
 
+    fn commit_inet(
+        &mut self,
+        host: String,
+        port: String,
+        username: String,
+        password: String,
+        country: String,
+    ) {
+        let host = host.trim();
+        self.cfg.mqtt.host = if host.is_empty() {
+            "mivabe.org".into()
+        } else {
+            host.to_string()
+        };
+        let parsed = port.trim().parse::<u16>().unwrap_or(0);
+        self.cfg.mqtt.port = if parsed == 0 { 1883 } else { parsed };
+        self.cfg.mqtt.username = username.trim().to_string();
+        self.cfg.mqtt.password = password;
+        self.cfg.mqtt.country = crate::config::normalize_mqtt_country(&country);
+        if self.cfg.mqtt.mount.trim().is_empty() {
+            self.cfg.mqtt.mount = "GPng".into();
+        }
+        let call = topic_call(&self.cfg.primary_mycall());
+        let topic = format!("GPng/{}/{}", self.cfg.mqtt.country, call);
+        if let Err(e) = self.cfg.persist_mqtt(&self.config_path) {
+            self.status = format!("iNET setup: {e}");
+        } else {
+            self.status = format!("iNET saved — {topic}");
+        }
+        if matches!(self.mqtt_phase, MqttPhase::On | MqttPhase::Connecting) {
+            self.stop_mqtt();
+            self.start_mqtt();
+        }
+    }
+
     fn beacon_view(&self) -> SetupView {
         SetupView::Beacon {
             cursor: 0,
@@ -7219,7 +7268,7 @@ impl GpGuiApp {
         let none = egui::Modifiers::NONE;
         if !matches!(
             self.setup_view,
-            SetupView::Edit { .. } | SetupView::Beacon { .. }
+            SetupView::Edit { .. } | SetupView::Beacon { .. } | SetupView::Inet { .. }
         ) {
             ctx.memory_mut(|m| m.stop_text_input());
         }
@@ -7269,7 +7318,10 @@ impl GpGuiApp {
             self.step_setup_cursor(1, n);
         }
         // The beacon box types its period and its text, so the caret keeps the arrows.
-        if !matches!(self.setup_view, SetupView::Beacon { .. }) {
+        if !matches!(
+            self.setup_view,
+            SetupView::Beacon { .. } | SetupView::Inet { .. }
+        ) {
             if eat_key(ctx, none, egui::Key::ArrowLeft) {
                 self.nudge_open_value(-1);
             }
@@ -7301,7 +7353,7 @@ impl GpGuiApp {
                 self.setup_cursor =
                     (self.setup_cursor as i32 + step).rem_euclid(len as i32) as usize;
             }
-            SetupView::Edit { .. } => {}
+            SetupView::Edit { .. } | SetupView::Inet { .. } => {}
         }
     }
 
@@ -7361,6 +7413,7 @@ impl GpGuiApp {
             }
             SetupView::Beacon { .. } => {}
             SetupView::Edit { .. } => {}
+            SetupView::Inet { .. } => {}
         }
     }
 
@@ -7650,6 +7703,90 @@ impl GpGuiApp {
                     self.setup_view = SetupView::Main;
                 } else if let SetupView::Beacon { period: slot, .. } = &mut self.setup_view {
                     *slot = period;
+                }
+            }
+            SetupView::Inet {
+                mut host,
+                mut port,
+                mut username,
+                mut password,
+                mut country,
+            } => {
+                let mut open = true;
+                let mut applied = false;
+                centered_popup("iNET", egui::Id::new("gp_setup_inet"), &mut open).show(ctx, |ui| {
+                    ui.set_min_width(retro::ROW_W);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    let font = menu_font(17.0);
+                    let label = |ui: &mut egui::Ui, text: &str| {
+                        ui.label(
+                            RichText::new(text)
+                                .font(menu_font(16.0))
+                                .color(Color32::BLACK),
+                        );
+                    };
+                    label(ui, "Broker host");
+                    retro::field(ui, &mut host, retro::ROW_W, "mivabe.org", font.clone());
+                    label(ui, "Broker port");
+                    port.retain(|c| c.is_ascii_digit());
+                    port.truncate(5);
+                    retro::field(ui, &mut port, retro::ROW_W, "1883", font.clone());
+                    label(ui, "Username");
+                    retro::field(ui, &mut username, retro::ROW_W, "gpngdev", font.clone());
+                    label(ui, "Password");
+                    retro::field(ui, &mut password, retro::ROW_W, "password", font.clone());
+                    label(ui, "Country");
+                    country = country
+                        .chars()
+                        .filter(|c| c.is_ascii_alphabetic())
+                        .take(2)
+                        .flat_map(|c| c.to_uppercase())
+                        .collect();
+                    retro::field(ui, &mut country, retro::ROW_W, "NL", font);
+                    country = country
+                        .chars()
+                        .filter(|c| c.is_ascii_alphabetic())
+                        .take(2)
+                        .flat_map(|c| c.to_uppercase())
+                        .collect();
+                    let cc = if country.len() == 2 {
+                        country.clone()
+                    } else {
+                        "NL".into()
+                    };
+                    let call = topic_call(&self.cfg.primary_mycall());
+                    let call = if call.is_empty() {
+                        "CALL".to_string()
+                    } else {
+                        call
+                    };
+                    ui.label(
+                        RichText::new(format!("Topic  GPng/{cc}/{call}"))
+                            .font(menu_font(16.0))
+                            .color(Color32::BLACK),
+                    );
+                    if retro::apply(ui, false, menu_font(20.0)) {
+                        applied = true;
+                    }
+                });
+                if applied {
+                    self.commit_inet(host, port, username, password, country);
+                    self.setup_view = SetupView::Main;
+                } else if !open {
+                    self.setup_view = SetupView::Main;
+                } else if let SetupView::Inet {
+                    host: slot_host,
+                    port: slot_port,
+                    username: slot_user,
+                    password: slot_password,
+                    country: slot_country,
+                } = &mut self.setup_view
+                {
+                    *slot_host = host;
+                    *slot_port = port;
+                    *slot_user = username;
+                    *slot_password = password;
+                    *slot_country = country;
                 }
             }
             SetupView::Main => {
