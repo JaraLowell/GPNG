@@ -99,8 +99,12 @@ pub fn monitor_ctl_line(
     format!("fm {src} to {dest}{via} ctl {ctl}")
 }
 
-/// `fm CALL…`, `fm2 CALL…`, a radio name such as `Lora CALL…`, or `*    `
-/// when the packet left on every radio.
+/// Radio column when one UI frame left on every modem, including iNET.
+/// Four columns, so `CON* 14:30` lines up with `Lora 14:30` and `cb   14:30`.
+const ALL_RADIOS_MARK: &str = "CON*";
+
+/// `fm CALL…`, `fm2 CALL…`, a radio name such as `Lora CALL…`, or `CON* `
+/// when the packet left on every radio. Older logs used `*    `.
 /// The head includes the separator space.
 ///
 /// Digits glued to `fm` are the KISS port. Port 0 is written `fm` plus one
@@ -139,22 +143,26 @@ fn split_fm_port_tag(line: &str) -> Option<(&str, &str)> {
     Some((&line[..head_end], &line[head_end..]))
 }
 
-/// `Lora 14:30 SRC to DEST ctl …`, `cb   SRC to DEST ctl …`, or `*    14:30 …`.
+/// `Lora 14:30 SRC to DEST ctl …`, `cb   SRC to DEST ctl …`, or `CON* 14:30 …`.
+/// A leading `*` is the older every-radio mark (`*    14:30 …`).
 fn split_alias_tag(line: &str) -> Option<(&str, &str)> {
     let rest = line.trim_start();
     let b = rest.as_bytes();
     if b.is_empty() {
         return None;
     }
-    let star = b[0] == b'*';
-    if !star && !b[0].is_ascii_alphanumeric() {
+    let all = b.len() >= 4 && b.starts_with(ALL_RADIOS_MARK.as_bytes());
+    let star = !all && b[0] == b'*';
+    if !all && !star && !b[0].is_ascii_alphanumeric() {
         return None;
     }
-    if !star && b.len() >= 2 && b[..2].eq_ignore_ascii_case(b"fm") {
+    if !all && !star && b.len() >= 2 && b[..2].eq_ignore_ascii_case(b"fm") {
         return None;
     }
     let mut i = 0;
-    if star {
+    if all {
+        i = 4;
+    } else if star {
         i = 1;
     } else {
         while i < b.len() && i < 4 && b[i].is_ascii_alphanumeric() {
@@ -260,7 +268,7 @@ pub fn apply_monitor_alias(line: &str, alias: &str) -> String {
     format!("{lead}{alias:<4} {tail}")
 }
 
-/// `*` in the radio column: this copy went out on every radio, including iNET.
+/// `CON*` in the radio column: this copy went out on every radio, including iNET.
 pub fn mark_monitor_all(line: &str) -> String {
     let Some((head, tail)) = split_monitor_fm(line) else {
         return line.to_string();
@@ -275,7 +283,7 @@ pub fn mark_monitor_all(line: &str) -> String {
     }
     let lead_len = head.len() - head.trim_start().len();
     let lead = &head[..lead_len];
-    format!("{lead}{: <4} {tail}", "*")
+    format!("{lead}{ALL_RADIOS_MARK:<4} {tail}")
 }
 
 fn clip_monitor_alias(alias: &str) -> String {
@@ -1056,9 +1064,10 @@ mod tests {
         assert_eq!(lora.find("14:30"), band.find("14:30"));
         assert_eq!(lora.find("14:30"), cb.find("14:30"));
         let all = mark_monitor_all(&port1);
-        assert_eq!(all, "*    14:30 NL1MSK to NL1AS ctl RR1v");
+        assert_eq!(all, "CON* 14:30 NL1MSK to NL1AS ctl RR1v");
         assert_eq!(all.find("14:30"), lora.find("14:30"));
         assert!(split_monitor_fm(&all).is_some());
+        assert!(split_monitor_fm("*    14:30 NL1MSK to NL1AS ctl RR1v").is_some());
         assert!(split_monitor_fm("   * NL0MSK Listening").is_none());
         assert!(split_monitor_fm(&lora).is_some());
         assert!(split_monitor_fm(&cb).is_some());

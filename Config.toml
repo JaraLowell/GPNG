@@ -239,10 +239,3 @@ mount = "GPng"
 country = "NL"
 local_only = true
 enabled = false
-
-[window]
-x = 221
-y = 21
-width = 1155
-height = 820
-maximized = false
