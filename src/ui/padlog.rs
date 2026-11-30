@@ -1148,7 +1148,7 @@ mod tests {
         pad.push_monitor(PadKind::Incoming, "   heard");
         pad.push_monitor(PadKind::Own, "fm1 14:30 ME to CQ ctl UI");
         pad.push_monitor(PadKind::Own, "   sent");
-        pad.push_monitor(PadKind::Own, "*    14:30 ALL to CQ ctl UI");
+        pad.push_monitor(PadKind::Own, "CON* 14:30 ALL to CQ ctl UI");
         pad.push_monitor(PadKind::Own, "   * beacon");
         let header = Color32::from_rgb(10, 20, 30);
         let payload = Color32::from_rgb(40, 50, 60);

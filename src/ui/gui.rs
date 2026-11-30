@@ -436,7 +436,7 @@ pub struct GpGuiApp {
     radio_heard: HashMap<String, u8>,
     /// Frames just handed between MQTT and a radio, so the echo is not looped.
     mqtt_recent: VecDeque<(u64, Instant)>,
-    /// Outgoing copies still being gathered. One line marked `*` once every radio has it.
+    /// Outgoing copies still being gathered. One line marked `CON*` once every radio has it.
     own_tx: Vec<OwnTx>,
     /// `update` gathers radio and iNET copies before listing them.
     own_tx_hold: bool,
@@ -2443,7 +2443,7 @@ impl GpGuiApp {
     ///
     /// UI copies are kept together. TFPCX keys the modems one after another,
     /// and iNET publishes at once, so the lines arrive seconds apart. One
-    /// packet that leaves on more than one radio is shown once, with `*`.
+    /// packet that leaves on more than one radio is shown once, with `CON*`.
     fn note_kiss_tx(&mut self, port: u8, raw: &[u8]) {
         let Some(frame) = ax25::parse_frame(raw) else {
             self.push_mon_line(
@@ -19250,7 +19250,7 @@ mod input_tests {
                 .map(|line| line.text.clone())
                 .collect();
             assert_eq!(headers.len(), 1, "{headers:?}");
-            assert!(headers[0].starts_with("*"), "{headers:?}");
+            assert!(headers[0].starts_with("CON*"), "{headers:?}");
         });
     }
 
@@ -19285,7 +19285,7 @@ mod input_tests {
                 .collect();
             assert_eq!(headers.len(), 1, "{headers:?}");
             assert!(
-                headers[0].starts_with("*"),
+                headers[0].starts_with("CON*"),
                 "expected every-radio mark, got {headers:?}"
             );
         });
