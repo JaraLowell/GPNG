@@ -237,7 +237,7 @@ port = 1883
 username = "gpngdev"
 password = "hobbyradio"
 mount = "GPng"
-country = "EU"
+country = "XX"
 local_only = true
 enabled = false
 

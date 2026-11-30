@@ -444,6 +444,9 @@ pub struct GpGuiApp {
     own_tx_hold: bool,
     /// iNET was connected when the program last closed. Start it once.
     inet_restore: bool,
+    /// The status-bar button opened the iNET panel because the country is `XX`.
+    /// Closing that panel leaves setup, instead of returning to the main menu.
+    inet_from_bar: bool,
     /// Global call (`mycall[0]`) shown first on the startup card.
     radio_call: String,
     /// Own Maidenhead QTH (`station.locator`) on the startup card.
@@ -904,6 +907,7 @@ impl GpGuiApp {
             own_tx: Vec::new(),
             own_tx_hold: false,
             inet_restore,
+            inet_from_bar: false,
             radio_call,
             radio_locator,
             radio_call_loaded,
@@ -6339,6 +6343,7 @@ impl GpGuiApp {
         self.show_setup = false;
         self.setup_color_pick = None;
         self.setup_icon_pick = false;
+        self.inet_from_bar = false;
         self.setup_view = SetupView::Main;
         if let Err(e) = self.cfg.persist_setup(&self.config_path) {
             self.status = format!("setup: {e}");
@@ -6696,17 +6701,7 @@ impl GpGuiApp {
                     self.setup_view = SetupView::Theme { cursor: 0 };
                 }
                 RowId::Beacon => self.setup_view = self.beacon_view(),
-                RowId::Inet => {
-                    let m = &self.cfg.mqtt;
-                    self.setup_view = SetupView::Inet {
-                        host: m.host.clone(),
-                        port: m.port.to_string(),
-                        username: m.username.clone(),
-                        password: m.password.clone(),
-                        country: crate::config::normalize_mqtt_country(&m.country),
-                        local_only: m.local_only,
-                    };
-                }
+                RowId::Inet => self.open_inet_setup(false),
                 RowId::Icons => self.setup_icon_pick = !self.setup_icon_pick,
                 RowId::Prompt => {
                     self.setup_view = SetupView::Edit {
@@ -7514,6 +7509,7 @@ impl GpGuiApp {
                     let cursor = *theme_cursor;
                     self.show_theme(cursor);
                 }
+                SetupView::Inet { .. } => self.finish_inet_panel(),
                 _ => self.setup_view = SetupView::Main,
             }
             return;
@@ -8009,9 +8005,9 @@ impl GpGuiApp {
                 });
                 if applied {
                     self.commit_inet(host, port, username, password, country, local_only);
-                    self.setup_view = SetupView::Main;
+                    self.finish_inet_panel();
                 } else if !open {
-                    self.setup_view = SetupView::Main;
+                    self.finish_inet_panel();
                 } else if let SetupView::Inet {
                     host: slot_host,
                     port: slot_port,
@@ -13431,7 +13427,7 @@ impl GpGuiApp {
         let mqtt_cell = Rect::from_min_size(Pos2::new(mx, y), Vec2::new(mqtt_w, h));
         controls.push(mqtt_cell);
         if paint_mqtt_badge(ui, mqtt_cell, self.mqtt_phase == MqttPhase::On) {
-            self.toggle_mqtt();
+            self.on_inet_badge();
         }
 
         if let Some(resp) = split_bar.filter(|_| ui.is_enabled()) {
@@ -14019,6 +14015,48 @@ impl GpGuiApp {
             }
             MqttPhase::Off => self.mqtt_phase = MqttPhase::Off,
         }
+    }
+
+    /// Country `XX` is unset. The button opens the iNET panel instead of connecting.
+    fn inet_country_unset(&self) -> bool {
+        crate::config::normalize_mqtt_country(&self.cfg.mqtt.country) == "XX"
+    }
+
+    fn on_inet_badge(&mut self) {
+        if self.inet_country_unset() {
+            self.open_inet_setup(true);
+        } else {
+            self.toggle_mqtt();
+        }
+    }
+
+    fn open_inet_setup(&mut self, from_bar: bool) {
+        let m = &self.cfg.mqtt;
+        self.inet_from_bar = from_bar;
+        if from_bar {
+            self.show_setup = true;
+            self.setup_pane = self.active;
+            self.show_tnc = false;
+        }
+        self.setup_view = SetupView::Inet {
+            host: m.host.clone(),
+            port: m.port.to_string(),
+            username: m.username.clone(),
+            password: m.password.clone(),
+            country: crate::config::normalize_mqtt_country(&m.country),
+            local_only: m.local_only,
+        };
+    }
+
+    /// Leave the iNET panel. Opened from the status bar, the panel closes on its own.
+    fn finish_inet_panel(&mut self) {
+        if self.inet_from_bar {
+            self.inet_from_bar = false;
+            self.show_setup = false;
+            self.setup_color_pick = None;
+            self.setup_icon_pick = false;
+        }
+        self.setup_view = SetupView::Main;
     }
 
     fn toggle_mqtt(&mut self) {
@@ -19184,6 +19222,33 @@ mod input_tests {
             app.mqtt_after_modem_setup();
             assert!(!app.inet_restore);
             assert_eq!(app.mqtt_phase, MqttPhase::Connecting);
+        });
+    }
+
+    #[test]
+    fn inet_badge_opens_config_when_country_is_xx() {
+        with_offline_app("wa8ded", |app, _, _| {
+            app.cfg.mqtt.country = "xx".into();
+            app.on_inet_badge();
+            assert!(app.show_setup);
+            assert!(app.inet_from_bar);
+            assert!(matches!(
+                app.setup_view,
+                SetupView::Inet { ref country, .. } if country == "XX"
+            ));
+            assert_eq!(app.mqtt_phase, MqttPhase::Off);
+
+            app.finish_inet_panel();
+            assert!(!app.show_setup);
+            assert!(!app.inet_from_bar);
+            assert!(matches!(app.setup_view, SetupView::Main));
+
+            app.cfg.mqtt.country = "NL".into();
+            app.show_radio_gate = false;
+            app.on_inet_badge();
+            assert!(!app.show_setup);
+            assert_eq!(app.mqtt_phase, MqttPhase::Connecting);
+            app.stop_mqtt();
         });
     }
 
