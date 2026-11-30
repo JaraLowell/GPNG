@@ -855,6 +855,28 @@ impl Config {
             &self.serial.com_number.to_string(),
         )?;
         put_key(path, "tnc", "links", &links_toml(&self.tnc.links))?;
+        for slot in 0..3 {
+            put_key(
+                path,
+                "tnc",
+                &format!("kiss_ini_modem_{slot}"),
+                &toml_string(self.tnc.kiss_ini_modem(slot)),
+            )?;
+            put_key(
+                path,
+                "tnc",
+                &format!("kiss_close_modem_{slot}"),
+                &toml_string(self.tnc.kiss_close_modem(slot)),
+            )?;
+            if let Some(on) = self.tnc.kiss_dtr_modem_saved(slot) {
+                put_key(
+                    path,
+                    "tnc",
+                    &format!("kiss_dtr_pulse_modem_{slot}"),
+                    if on { "true" } else { "false" },
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -1546,9 +1568,10 @@ pub struct TncConfig {
     pub dos_shell: Vec<String>,
     /// `"wa8ded"` / `"jhost"` (TNC2 TheFirmware), `"tfpcx"`, `"kiss"`, or `"baycom"` (hardware unavailable).
     pub protocol: String,
-    /// KISSINIT-style file (default `KISS.INI`) — used when `protocol = "kiss"`.
+    /// KISSINIT-style file (default `KISS.INI`). `[params]` still lives here.
+    /// Open and close command scripts are per modem (`kiss_ini_modem_N`).
     pub kiss_ini: String,
-    /// Section name inside `kiss_ini` (e.g. `TM-D700`, `TS2000_9600`).
+    /// Section used when a modem has no saved open script yet.
     pub kiss_section: String,
     /// Delay after each character when sending KISS.INI (ms). Classic default 30.
     pub kiss_char_delay_ms: u64,
@@ -1557,14 +1580,48 @@ pub struct TncConfig {
     /// Settle delay after the section (ms). Classic `-D` exit time; Kenwood often 5000.
     pub kiss_exit_delay_ms: u64,
     /// Pulse DTR low/high before the KISS exit. Many TNCs and USB-serial cables reset on it.
+    /// A modem uses this until its own `kiss_dtr_pulse_modem_N` is saved.
     pub kiss_dtr_pulse: bool,
+    /// Open commands for modem 0 (the single KISS radio, or TFPCX modem 1).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kiss_ini_modem_0: String,
+    /// Open commands for TFPCX modem 2.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kiss_ini_modem_1: String,
+    /// Open commands for TFPCX modem 3.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kiss_ini_modem_2: String,
+    /// Close commands for modem 0.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kiss_close_modem_0: String,
+    /// Close commands for TFPCX modem 2.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kiss_close_modem_1: String,
+    /// Close commands for TFPCX modem 3.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kiss_close_modem_2: String,
+    /// DTR pulse for modem 0. Absent keeps [`Self::kiss_dtr_pulse`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiss_dtr_pulse_modem_0: Option<bool>,
+    /// DTR pulse for TFPCX modem 2. Absent keeps [`Self::kiss_dtr_pulse`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiss_dtr_pulse_modem_1: Option<bool>,
+    /// DTR pulse for TFPCX modem 3. Absent keeps [`Self::kiss_dtr_pulse`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiss_dtr_pulse_modem_2: Option<bool>,
+    /// Open script the driver that is about to run should send. Not stored.
+    #[serde(skip)]
+    pub kiss_open_script: String,
+    /// Close script the driver that is about to run should send. Not stored.
+    #[serde(skip)]
+    pub kiss_close_script: String,
     /// WA8DED open/close INI (`[open]` / `[status]` / `[close]`). Empty → use `init`/`deinit` vectors.
     pub wa8ded_ini: String,
     /// Pause after each WA8DED.INI hostmode command while waiting for a reply (ms).
     pub wa8ded_line_delay_ms: u64,
     /// Monitor flags sent at connect (`M IUSC` / `%M` in INI). Classic default IUSC.
     pub monitor_mode: String,
-    /// KISS.INI section used on shutdown (default `close`).
+    /// Section used when a modem has no saved close script yet (default `close`).
     pub kiss_close_section: String,
     /// KISS wire: `"serial"` (Kenwood COM) or `"tcp"` (Soundmodem / Direwolf).
     pub kiss_transport: String,
@@ -1620,6 +1677,17 @@ impl Default for TncConfig {
             kiss_line_delay_ms: 300,
             kiss_exit_delay_ms: 5000,
             kiss_dtr_pulse: false,
+            kiss_ini_modem_0: String::new(),
+            kiss_ini_modem_1: String::new(),
+            kiss_ini_modem_2: String::new(),
+            kiss_close_modem_0: String::new(),
+            kiss_close_modem_1: String::new(),
+            kiss_close_modem_2: String::new(),
+            kiss_dtr_pulse_modem_0: None,
+            kiss_dtr_pulse_modem_1: None,
+            kiss_dtr_pulse_modem_2: None,
+            kiss_open_script: String::new(),
+            kiss_close_script: String::new(),
             wa8ded_ini: "data/WA8DED.INI".into(),
             wa8ded_line_delay_ms: 300,
             monitor_mode: "IUSC".into(),
@@ -1708,6 +1776,70 @@ impl TncConfig {
             // `wa8ded`, `jhost`, `hostmode`, or anything else → WA8DED.
             _ => HostProtocol::Wa8ded,
         }
+    }
+
+    /// Saved open commands for this modem slot. Empty means not saved yet.
+    pub fn kiss_ini_modem(&self, slot: usize) -> &str {
+        match slot {
+            0 => self.kiss_ini_modem_0.as_str(),
+            1 => self.kiss_ini_modem_1.as_str(),
+            2 => self.kiss_ini_modem_2.as_str(),
+            _ => "",
+        }
+    }
+
+    pub fn set_kiss_ini_modem(&mut self, slot: usize, value: String) {
+        match slot {
+            0 => self.kiss_ini_modem_0 = value,
+            1 => self.kiss_ini_modem_1 = value,
+            2 => self.kiss_ini_modem_2 = value,
+            _ => {}
+        }
+    }
+
+    /// Saved close commands for this modem slot. Empty means not saved yet.
+    pub fn kiss_close_modem(&self, slot: usize) -> &str {
+        match slot {
+            0 => self.kiss_close_modem_0.as_str(),
+            1 => self.kiss_close_modem_1.as_str(),
+            2 => self.kiss_close_modem_2.as_str(),
+            _ => "",
+        }
+    }
+
+    pub fn set_kiss_close_modem(&mut self, slot: usize, value: String) {
+        match slot {
+            0 => self.kiss_close_modem_0 = value,
+            1 => self.kiss_close_modem_1 = value,
+            2 => self.kiss_close_modem_2 = value,
+            _ => {}
+        }
+    }
+
+    /// `Some` once this modem's DTR pulse has been saved. `None` keeps the global pulse.
+    pub fn kiss_dtr_modem_saved(&self, slot: usize) -> Option<bool> {
+        match slot {
+            0 => self.kiss_dtr_pulse_modem_0,
+            1 => self.kiss_dtr_pulse_modem_1,
+            2 => self.kiss_dtr_pulse_modem_2,
+            _ => None,
+        }
+    }
+
+    pub fn set_kiss_dtr_modem(&mut self, slot: usize, on: bool) {
+        let saved = Some(on);
+        match slot {
+            0 => self.kiss_dtr_pulse_modem_0 = saved,
+            1 => self.kiss_dtr_pulse_modem_1 = saved,
+            2 => self.kiss_dtr_pulse_modem_2 = saved,
+            _ => {}
+        }
+    }
+
+    /// DTR pulse for this modem: its own switch, or the global one until that is saved.
+    pub fn kiss_dtr_for(&self, slot: usize) -> bool {
+        self.kiss_dtr_modem_saved(slot)
+            .unwrap_or(self.kiss_dtr_pulse)
     }
 
     /// True when KISS should use a TCP socket (Soundmodem, Direwolf, …).
@@ -3339,6 +3471,54 @@ links = [{ protocol = "kiss", ports = [0], transport = "serial", serial_port = "
         assert_eq!(saved.tnc.links[0].alias, "Lora");
         assert_eq!(saved.tnc.links[1].alias, "70cm");
         assert_eq!(saved.tnc.links[2].alias, "cb27");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn kiss_scripts_round_trip_and_missing_keys_are_not_invented() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpng-kiss-script-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Config.toml");
+        std::fs::write(
+            &path,
+            "[tnc]\nprotocol = \"kiss\"\nkiss_section = \"KAM\"\nkiss_dtr_pulse = true\n",
+        )
+        .unwrap();
+        let loaded = Config::load(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("kiss_ini_modem_0"),
+            "an empty script must not be written on load:\n{text}"
+        );
+        assert!(
+            !text.contains("kiss_dtr_pulse_modem_0"),
+            "a missing DTR switch must stay missing:\n{text}"
+        );
+        assert!(loaded.tnc.kiss_ini_modem_0.is_empty());
+        assert!(loaded.tnc.kiss_dtr_for(0));
+
+        let mut cfg = loaded;
+        cfg.tnc.set_kiss_ini_modem(0, "KISS ON\nRESTART".into());
+        cfg.tnc.set_kiss_close_modem(0, r"\k\d\d\".into());
+        cfg.tnc.set_kiss_dtr_modem(0, false);
+        cfg.tnc
+            .set_kiss_ini_modem(1, "PORT 1\nINT KISS\nRESET".into());
+        cfg.persist_radio(&path).unwrap();
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.tnc.kiss_ini_modem_0, "KISS ON\nRESTART");
+        assert_eq!(saved.tnc.kiss_close_modem_0, r"\k\d\d\");
+        assert_eq!(saved.tnc.kiss_dtr_pulse_modem_0, Some(false));
+        assert!(!saved.tnc.kiss_dtr_for(0));
+        assert_eq!(saved.tnc.kiss_ini_modem_1, "PORT 1\nINT KISS\nRESET");
+        assert!(saved.tnc.kiss_dtr_pulse_modem_1.is_none());
+        assert!(saved.tnc.kiss_dtr_for(1));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

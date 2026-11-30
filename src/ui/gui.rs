@@ -62,10 +62,11 @@ use crate::tnc::mqtt::{
 use crate::tnc::{
     apply_configured_paclen, detect_serial_ports, kiss_param_lines, kiss_payload_len,
     load_kiss_paclen, load_kiss_params, normalize_call, pack_text_payloads, parse_heard,
-    parse_kiss_esc, payload_lines, resolve_kiss_ini, resolve_wa8ded_ini, store_kiss_paclen,
-    store_kiss_param, take_rx_lines_bytes, timing_banner_fallback, wa8ded_section_lines,
-    BufferReport, ChannelBuffers, DetectedPort, EscKiss, FrameClass, HostCode, LinkPhase,
-    MonitorFilter, MonitorInput, RadioLink, TncCommand, TncEvent, TNC_RAM,
+    parse_kiss_esc, payload_lines, resolve_kiss_ini, resolve_kiss_script, resolve_wa8ded_ini,
+    store_kiss_paclen, store_kiss_param, take_rx_lines_bytes, timing_banner_fallback,
+    wa8ded_section_lines, BufferReport, ChannelBuffers, DetectedPort, EscKiss, FrameClass,
+    HostCode, LinkPhase, MonitorFilter, MonitorInput, RadioLink, TncCommand, TncEvent,
+    DEFAULT_CLOSE as DEFAULT_KISS_CLOSE, DEFAULT_OPEN as DEFAULT_KISS_OPEN, KISS_PRESETS, TNC_RAM,
 };
 use crate::tnc::{ChannelConfig, SessionCommand, SessionEvent};
 use crate::transfer::autobin::{self, AutoBinState, BinReceiveDone, TxReply};
@@ -470,6 +471,14 @@ pub struct GpGuiApp {
     radio_error: String,
     /// Second panel for Protocol, Port, Baud, and the KISS connection.
     radio_pick: Option<RadioPick>,
+    /// Open KISS commands for modem slots 0, 1, and 2.
+    kiss_open_edit: [String; 3],
+    /// Close KISS commands for the same slots.
+    kiss_close_edit: [String; 3],
+    /// DTR pulse for the same slots.
+    kiss_dtr_edit: [bool; 3],
+    /// KISS script window. `Some(slot)` while it is open.
+    kiss_ini_slot: Option<usize>,
     /// WA8DED monitor flags, e.g. `IUSC` (from TNC / local set).
     monitor_mode: String,
     /// KISS / TFPCX monitor listing. WA8DED applies the same rule in the modem.
@@ -734,6 +743,7 @@ impl GpGuiApp {
             &radio_host,
             &radio_tcp_port,
         );
+        let (kiss_open_edit, kiss_close_edit, kiss_dtr_edit) = kiss_script_edits(&cfg.tnc);
 
         let colors = &cfg.colors;
         let modems = modem_faces(&cfg);
@@ -912,6 +922,10 @@ impl GpGuiApp {
             radio_live_ports: 0,
             radio_error: String::new(),
             radio_pick: None,
+            kiss_open_edit,
+            kiss_close_edit,
+            kiss_dtr_edit,
+            kiss_ini_slot: None,
             monitor_mode,
             monitor_filter,
             monitor_follow: None,
@@ -10132,6 +10146,7 @@ impl GpGuiApp {
                 self.start_card_height = shown.response.rect.height();
             }
         }
+        self.paint_kiss_ini(ctx);
         if !open {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -10243,6 +10258,11 @@ impl GpGuiApp {
                     alias_font.clone(),
                 )
                 .on_hover_text("Monitor name, 4 characters. fm keeps the port number.");
+                if self.radio_links[index].protocol == "kiss"
+                    && retro::button(ui, "INI", 42.0, 22.0, menu_font(13.0))
+                {
+                    self.open_kiss_ini(index);
+                }
             });
         });
         clip_link_alias(&mut self.radio_links[index].alias);
@@ -10267,30 +10287,62 @@ impl GpGuiApp {
         }
         let tcp = kiss && self.radio_links[index].tcp;
         if tcp {
-            ui.label(
-                RichText::new("IP address")
-                    .color(Color32::BLACK)
-                    .font(font.clone()),
-            );
-            retro::field(
-                ui,
-                &mut self.radio_links[index].host,
-                row_w,
-                "",
+            // Same height as the serial Port + Baud rows, so the port grid lines up.
+            clip_tcp_port(&mut self.radio_links[index].tcp_port);
+            let gap = 6.0;
+            let port_w = ui.fonts(|fonts| {
+                fonts
+                    .layout_no_wrap("65535".to_string(), font.clone(), Color32::BLACK)
+                    .size()
+                    .x
+            }) + 18.0;
+            let ip_w = (row_w - gap - port_w).max(48.0);
+            let band_h = retro::ROW_H * 2.0 + ui.spacing().item_spacing.y;
+            let (band, _) = ui.allocate_exact_size(Vec2::new(row_w, band_h), Sense::hover());
+            let label_rect = Rect::from_min_size(band.left_top(), Vec2::new(ip_w, retro::ROW_H));
+            ui.painter().text(
+                Pos2::new(label_rect.left(), label_rect.center().y - 3.0),
+                egui::Align2::LEFT_CENTER,
+                "Remote IP",
                 font.clone(),
+                Color32::BLACK,
             );
-            ui.label(
-                RichText::new("TCP port")
-                    .color(Color32::BLACK)
-                    .font(font.clone()),
+            let fields_rect = Rect::from_min_size(
+                Pos2::new(
+                    band.left(),
+                    band.top() + retro::ROW_H + ui.spacing().item_spacing.y,
+                ),
+                Vec2::new(row_w, retro::ROW_H),
             );
-            retro::field(
-                ui,
-                &mut self.radio_links[index].tcp_port,
-                row_w,
-                "",
-                font.clone(),
-            );
+            let field_h = (font.size + 10.0).clamp(18.0, 24.0);
+            let row = Rect::from_center_size(fields_rect.center(), Vec2::new(row_w, field_h));
+            let hint = Color32::from_rgb(168, 168, 168);
+            // new_child keeps the reserved band. allocate_new_ui would shrink the
+            // column back to the fields and drop the port grid out of line.
+            let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(row));
+            row_ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                retro::field_slim(
+                    ui,
+                    &mut self.radio_links[index].host,
+                    ip_w,
+                    "127.0.0.1",
+                    hint,
+                    64,
+                    font.clone(),
+                )
+                .on_hover_text("IP address");
+                retro::field_slim(
+                    ui,
+                    &mut self.radio_links[index].tcp_port,
+                    port_w,
+                    "8200",
+                    hint,
+                    5,
+                    font.clone(),
+                )
+                .on_hover_text("TCP port, up to 5 digits");
+            });
         } else {
             let selected = self.radio_links[index].port_name.clone();
             let port_value = if ports.is_empty() {
@@ -10448,6 +10500,11 @@ impl GpGuiApp {
         if menu_open(ui, "Protocol", &protocol, row_w) {
             self.toggle_radio_pick(RadioPick::Protocol);
         }
+        if self.radio_protocol == HostProtocol::Kiss
+            && retro::button(ui, "KISS INI", row_w, 28.0, menu_font(16.0))
+        {
+            self.open_kiss_ini(0);
+        }
 
         if self.radio_protocol == HostProtocol::Tfpcx {
             self.tfpcx_link_rows(ui, form_w);
@@ -10598,6 +10655,7 @@ impl GpGuiApp {
         String,
         String,
         String,
+        String,
     ) {
         (
             self.radio_call.clone(),
@@ -10624,6 +10682,7 @@ impl GpGuiApp {
                     )
                 })
                 .collect(),
+            self.kiss_form_stamp(),
         )
     }
 
@@ -10793,8 +10852,137 @@ impl GpGuiApp {
                 self.cfg.tnc.kiss_transport = "serial".into();
             }
         }
+        self.commit_kiss_scripts();
         self.cfg.tnc.protocol = protocol.into();
         Ok(())
+    }
+
+    /// Keep each modem's open script, close script, and DTR pulse.
+    fn commit_kiss_scripts(&mut self) {
+        for slot in 0..3 {
+            let mut open = self.kiss_open_edit[slot].trim().to_string();
+            if open.is_empty() {
+                open = DEFAULT_KISS_OPEN.to_string();
+            }
+            let mut close = self.kiss_close_edit[slot].trim().to_string();
+            if close.is_empty() {
+                close = DEFAULT_KISS_CLOSE.to_string();
+            }
+            self.kiss_open_edit[slot] = open.clone();
+            self.kiss_close_edit[slot] = close.clone();
+            self.cfg.tnc.set_kiss_ini_modem(slot, open);
+            self.cfg.tnc.set_kiss_close_modem(slot, close);
+            self.cfg
+                .tnc
+                .set_kiss_dtr_modem(slot, self.kiss_dtr_edit[slot]);
+        }
+    }
+
+    fn kiss_form_stamp(&self) -> String {
+        (0..3)
+            .map(|slot| {
+                format!(
+                    "{}\u{1e}{}\u{1e}{}",
+                    self.kiss_open_edit[slot],
+                    self.kiss_close_edit[slot],
+                    u8::from(self.kiss_dtr_edit[slot])
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\u{1f}")
+    }
+
+    fn open_kiss_ini(&mut self, slot: usize) {
+        if slot < 3 {
+            self.radio_pick = None;
+            self.kiss_ini_slot = Some(slot);
+        }
+    }
+
+    fn kiss_ini_allowed(&self, slot: usize) -> bool {
+        match self.radio_protocol {
+            HostProtocol::Kiss => slot == 0,
+            HostProtocol::Tfpcx => self
+                .radio_links
+                .get(slot)
+                .is_some_and(|link| link.protocol == "kiss"),
+            HostProtocol::Wa8ded | HostProtocol::Baycom => false,
+        }
+    }
+
+    /// Open script, close script, and the DTR switch for one modem.
+    fn paint_kiss_ini(&mut self, ctx: &Context) {
+        let Some(slot) = self.kiss_ini_slot else {
+            return;
+        };
+        if !self.kiss_ini_allowed(slot) {
+            self.kiss_ini_slot = None;
+            return;
+        }
+        clip_kiss_script(&mut self.kiss_open_edit[slot]);
+        clip_kiss_script(&mut self.kiss_close_edit[slot]);
+        let title = if self.radio_protocol == HostProtocol::Tfpcx {
+            format!("KISS INI — Modem {}", slot + 1)
+        } else {
+            "KISS INI".to_string()
+        };
+        let tcp = match self.radio_protocol {
+            HostProtocol::Kiss => self.radio_tcp,
+            HostProtocol::Tfpcx => self.radio_links.get(slot).is_some_and(|link| link.tcp),
+            HostProtocol::Wa8ded | HostProtocol::Baycom => false,
+        };
+        let mut open = true;
+        centered_popup(title, egui::Id::new("gp_kiss_ini"), &mut open)
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.set_max_width(420.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let label = menu_font(16.0);
+                ui.label(RichText::new("KISS INI").font(label.clone()));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for preset in KISS_PRESETS {
+                        if retro::button(ui, preset.name, 78.0, 24.0, menu_font(14.0)) {
+                            self.kiss_open_edit[slot] = preset.script.to_string();
+                        }
+                    }
+                });
+                retro::field_block(
+                    ui,
+                    &mut self.kiss_open_edit[slot],
+                    400.0,
+                    118.0,
+                    menu_font(15.0),
+                );
+                ui.label(RichText::new("KISS close").font(label.clone()));
+                retro::field_block(
+                    ui,
+                    &mut self.kiss_close_edit[slot],
+                    400.0,
+                    64.0,
+                    menu_font(15.0),
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(RichText::new("DTR pulse").font(label));
+                    let on = self.kiss_dtr_edit[slot];
+                    let face = if on { "ON" } else { "OFF" };
+                    if retro::button(ui, face, 64.0, 26.0, menu_font(16.0)) {
+                        self.kiss_dtr_edit[slot] = !on;
+                    }
+                });
+                if tcp {
+                    ui.label(
+                        RichText::new("TCP is already in KISS. These commands run on serial.")
+                            .color(Color32::from_rgb(140, 0, 0))
+                            .font(menu_font(14.0)),
+                    );
+                }
+            });
+        if !open {
+            self.kiss_ini_slot = None;
+        }
     }
 
     fn note_modem(&mut self, index: u8, label: String, phase: LinkPhase) {
@@ -11264,7 +11452,8 @@ impl GpGuiApp {
                         place_compose_caret(ui.ctx(), focus_id, len);
                     }
                     // Hide egui's tall bar caret; we paint a DOS `_` after show().
-                    ui.visuals_mut().text_cursor.stroke = Stroke::new(0.0_f32, Color32::TRANSPARENT);
+                    ui.visuals_mut().text_cursor.stroke =
+                        Stroke::new(0.0_f32, Color32::TRANSPARENT);
                     // Exact rows×row_h flush to the purple floor (history fills above).
                     let before_ime = self.compose[slot].input.clone();
                     let output = {
@@ -13277,8 +13466,11 @@ impl GpGuiApp {
                 self.split_drag_dy += delta;
             }
             if self.split_on {
-                ui.painter()
-                    .hline(rect.x_range(), rect.top(), Stroke::new(2.0_f32, Color32::WHITE));
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.top(),
+                    Stroke::new(2.0_f32, Color32::WHITE),
+                );
             }
             self.note_split_right_click(ui, rect);
         }
@@ -16025,6 +16217,18 @@ fn clip_link_alias(text: &mut String) {
     }
 }
 
+/// TCP port on the modem card: digits only, five at most (65535).
+fn clip_tcp_port(text: &mut String) {
+    let next: String = text
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .take(5)
+        .collect();
+    if *text != next {
+        *text = next;
+    }
+}
+
 /// Keep the startup locator to eight Maidenhead characters.
 fn clip_locator_edit(text: &mut String) {
     let next: String = text
@@ -16278,6 +16482,41 @@ fn link_kind_label(protocol: &str) -> &'static str {
         "wa8ded" => "WA8DED",
         _ => "Off",
     }
+}
+
+fn kiss_script_edits(tnc: &crate::config::TncConfig) -> ([String; 3], [String; 3], [bool; 3]) {
+    let path = resolve_kiss_ini(&tnc.kiss_ini);
+    let mut open = std::array::from_fn(|_| String::new());
+    let mut close = std::array::from_fn(|_| String::new());
+    let mut dtr = [false; 3];
+    for slot in 0..3 {
+        open[slot] = resolve_kiss_script(
+            tnc.kiss_ini_modem(slot),
+            &path,
+            &tnc.kiss_section,
+            DEFAULT_KISS_OPEN,
+        );
+        close[slot] = resolve_kiss_script(
+            tnc.kiss_close_modem(slot),
+            &path,
+            &tnc.kiss_close_section,
+            DEFAULT_KISS_CLOSE,
+        );
+        dtr[slot] = tnc.kiss_dtr_for(slot);
+    }
+    (open, close, dtr)
+}
+
+fn clip_kiss_script(text: &mut String) {
+    const MAX: usize = 2000;
+    if text.len() <= MAX {
+        return;
+    }
+    let mut end = MAX;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
 }
 
 fn radio_link_forms(
@@ -16876,8 +17115,16 @@ fn draw_analog_clock(ui: &mut Ui, rect: Rect, gong_on: bool, column: Color32) ->
         let tip = dial_center + Vec2::angled(a) * len;
         painter.line_segment([dial_center, tip], stroke);
     };
-    hand(h / 12.0, radius * 0.55, Stroke::new(3.0_f32, Color32::WHITE));
-    hand(m / 60.0, radius * 0.75, Stroke::new(2.0_f32, Color32::WHITE));
+    hand(
+        h / 12.0,
+        radius * 0.55,
+        Stroke::new(3.0_f32, Color32::WHITE),
+    );
+    hand(
+        m / 60.0,
+        radius * 0.75,
+        Stroke::new(2.0_f32, Color32::WHITE),
+    );
     hand(
         s / 60.0,
         radius * 0.85,
@@ -18701,6 +18948,50 @@ mod input_tests {
     }
 
     #[test]
+    fn tfpcx_tcp_address_sits_in_the_serial_rows() {
+        with_offline_app("tfpcx", |app, _, ctx| {
+            app.radio_links[0].protocol = "kiss".into();
+            app.radio_links[0].tcp = false;
+            app.radio_links[1].protocol = "kiss".into();
+            app.radio_links[1].tcp = true;
+            app.radio_links[1].host = "192.168.1.20".into();
+            app.radio_links[1].tcp_port = "81a00x99".into();
+            let mut heights = [0.0; 2];
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            for index in 0..2 {
+                                let response = ui
+                                    .vertical(|ui| {
+                                        ui.set_width(220.0);
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        app.tfpcx_link_column(ui, index, 220.0);
+                                    })
+                                    .response;
+                                heights[index] = response.rect.height();
+                            }
+                        });
+                    });
+                },
+            );
+            assert!(
+                (heights[0] - heights[1]).abs() < 2.0,
+                "tcp column height {} != serial {}",
+                heights[1],
+                heights[0]
+            );
+            assert_eq!(app.radio_links[1].tcp_port, "81009");
+        });
+    }
+
+    #[test]
     fn tfpcx_start_card_moves_up_clear_of_the_credits() {
         fn paint(app: &mut GpGuiApp, ctx: &Context, size: Vec2) -> Rect {
             let _ = ctx.run(
@@ -18845,6 +19136,28 @@ mod input_tests {
         with_offline_app("baycom", |app, _, _| {
             assert_eq!(app.radio_protocol, HostProtocol::Baycom);
             assert_eq!(app.radio_baud, 1200);
+        });
+    }
+
+    #[test]
+    fn kiss_scripts_are_saved_for_each_modem() {
+        with_offline_app("kiss", |app, _, _| {
+            std::fs::write(&app.config_path, toml::to_string(&app.cfg).unwrap()).unwrap();
+            app.radio_port = "COM3".into();
+            app.radio_baud = 9600;
+            app.kiss_open_edit[0] = "KISS ON\nRESTART".into();
+            app.kiss_close_edit[0] = r"\k\d\d\".into();
+            app.kiss_dtr_edit[0] = true;
+            app.kiss_open_edit[1] = "PORT 1\nINT KISS\nRESET".into();
+            app.kiss_dtr_edit[1] = false;
+            app.store_radio_form().unwrap();
+            let saved = Config::load(&app.config_path).unwrap();
+            assert_eq!(saved.tnc.kiss_ini_modem_0, "KISS ON\nRESTART");
+            assert_eq!(saved.tnc.kiss_close_modem_0, r"\k\d\d\");
+            assert_eq!(saved.tnc.kiss_dtr_pulse_modem_0, Some(true));
+            assert_eq!(saved.tnc.kiss_ini_modem_1, "PORT 1\nINT KISS\nRESET");
+            assert_eq!(saved.tnc.kiss_dtr_pulse_modem_1, Some(false));
+            assert!(!saved.tnc.kiss_dtr_for(1));
         });
     }
 

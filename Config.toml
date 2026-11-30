@@ -7,18 +7,18 @@
 
 [station]
 # Legacy: MYCALL — monitor call first, then per-channel overrides (comma-separated).
-mycall = ["NL0MSK", "", "", "", "", "", "", "", "", "", ""]
+mycall = ["NOCALL", "", "", "", "", "", "", "", "", "", ""]
 
 # Legacy: ZONE / TIME — display timezone offset and PC-clock skew (minutes).
 zone = "UTC"
 time_offset_minutes = 0
-locator = "JO32MW49"
+locator = ""
 
 [serial]
 # Legacy: SERNR / SERPORT / SERIRQ / SERBAUD
 # Prefer a modern device path (USB-serial). SERPORT/SERIRQ remain optional
 # for documentation / migration from DOS IO-port based setups.
-port = "COM6" # Linux/macOS examples: "/dev/ttyUSB0", "/dev/tty.usbserial-*"
+port = "COM1" # Linux/macOS examples: "/dev/ttyUSB0", "/dev/tty.usbserial-*"
 # TM-D710 KISS: Kenwood docs use 9600 here — must match radio Menu PC PORT SPEED
 # (9600/19200/38400/57600). Only set 19200 if the radio menu is also 19200.
 baud = 9600 # SERBAUD
@@ -153,7 +153,7 @@ wa8ded_line_delay_ms = 300
 
 # Modem driver (only one is loaded): "wa8ded" (aliases: jhost, hostmode),
 # "tfpcx" (soft-TNC), or "kiss" (TAPR KISS over serial or TCP).
-protocol = "tfpcx"
+protocol = "kiss"
 
 # Monitor flags at connect — expanded as %M in WA8DED.INI / KISS.INI (e.g. M %M → M IUSC).
 monitor_mode = "IUSC"
@@ -219,10 +219,10 @@ map_qth = "Yellow"
 map_heard = "LightGreen"
 [beacon]
 address = "CQ"
-source = "text"
-text = "* NL0MSK Listening on 27.235 Mhz Local time now %t %z JO32MW49 *"
+source = "file"
+text = ""
 file = "D:\\MyPython\\GPNG\\data\\BEACON.GPI"
-period_minutes = 60
+period_minutes = 0
 [print]
 # Legacy ESC/P printer attribute byte sequences.
 default_print = [27, 53, 27, 70]
@@ -237,12 +237,7 @@ port = 1883
 username = "gpngdev"
 password = "hobbyradio"
 mount = "GPng"
-country = "NL"
+country = "EU"
 local_only = true
-enabled = true
-[window]
-x = 3763
-y = 518
-width = 1166
-height = 857
-maximized = false
+enabled = false
+

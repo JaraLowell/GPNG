@@ -198,6 +198,49 @@ pub fn field_fixed(
     )
 }
 
+/// Sunken multiline box. Extra lines scroll inside the well; they do not paint over it.
+pub fn field_block(
+    ui: &mut Ui,
+    text: &mut String,
+    width: f32,
+    height: f32,
+    font: FontId,
+) -> Response {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(120.0), height), Sense::hover());
+    paint(ui.painter(), rect, FIELD, true, ROW_ROUND);
+    let inner = rect.shrink(6.0);
+    let mut response = None;
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+        ui.set_clip_rect(inner);
+        // A solid bar keeps its width, so a long script does not hide the handle.
+        let mut scroll = egui::style::ScrollStyle::solid();
+        scroll.bar_width = 10.0;
+        ui.style_mut().spacing.scroll = scroll;
+        let scrolled = egui::ScrollArea::vertical()
+            .max_height(inner.height())
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(
+                egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+            )
+            .drag_to_scroll(false)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add(
+                    egui::TextEdit::multiline(text)
+                        .desired_width(ui.available_width())
+                        .min_size(Vec2::new(0.0, (inner.height() - 8.0).max(0.0)))
+                        .font(font.clone())
+                        .frame(false)
+                        .margin(egui::Margin::symmetric(2.0, 2.0))
+                        .char_limit(2000)
+                        .text_color(Color32::BLACK),
+                )
+            });
+        response = Some(scrolled.inner);
+    });
+    response.expect("script field")
+}
+
 /// Short sunken line for a few characters. Sits on a title row without the full field height.
 pub fn field_slim(
     ui: &mut Ui,
@@ -245,25 +288,24 @@ fn field_inner(
         rect.center() + Vec2::new(0.0, lift),
         Vec2::new((rect.width() - inset).max(8.0), text_h),
     );
-    let mut response = None;
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
-        if let Some(color) = hint_color {
-            let visuals = ui.visuals_mut();
-            visuals.override_text_color = Some(color);
-            visuals.widgets.noninteractive.weak_bg_fill = color;
-        }
-        let mut edit = egui::TextEdit::singleline(text)
-            .desired_width(inner.width().max(8.0))
-            .font(font)
-            .frame(false)
-            .char_limit(char_limit)
-            .text_color(Color32::BLACK);
-        if !hint.is_empty() {
-            edit = edit.hint_text(hint);
-        }
-        response = Some(ui.add(edit));
-    });
-    response.expect("text field")
+    // The editor must not resize this slot. allocate_new_ui would hand the
+    // next field a taller row, so a port box beside an address sits lower.
+    let mut edit_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    if let Some(color) = hint_color {
+        let visuals = edit_ui.visuals_mut();
+        visuals.override_text_color = Some(color);
+        visuals.widgets.noninteractive.weak_bg_fill = color;
+    }
+    let mut edit = egui::TextEdit::singleline(text)
+        .desired_width(inner.width().max(8.0))
+        .font(font)
+        .frame(false)
+        .char_limit(char_limit)
+        .text_color(Color32::BLACK);
+    if !hint.is_empty() {
+        edit = edit.hint_text(hint);
+    }
+    edit_ui.add(edit)
 }
 
 /// Bottom button every form uses. `hot` is the keyboard row sitting on it.
@@ -275,8 +317,11 @@ pub fn apply(ui: &mut Ui, hot: bool, font: FontId) -> bool {
         let y = rule.center().y;
         ui.painter()
             .hline(rule.x_range(), y, Stroke::new(1.0_f32, Color32::BLACK));
-        ui.painter()
-            .hline(rule.x_range(), y + 1.0, Stroke::new(1.0_f32, Color32::WHITE));
+        ui.painter().hline(
+            rule.x_range(),
+            y + 1.0,
+            Stroke::new(1.0_f32, Color32::WHITE),
+        );
         ui.add_space(6.0);
         push_button(ui, "Apply", w, 30.0, hot, font)
     })
@@ -373,6 +418,67 @@ fn text_width(ui: &Ui, text: &str, font: &FontId) -> f32 {
             .size()
             .x
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_script_stays_inside_the_field() {
+        let ctx = egui::Context::default();
+        let mut text = "TC 0\n".repeat(30);
+        let mut grown = 0.0;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let before = ui.cursor().min.y;
+                field_block(ui, &mut text, 320.0, 80.0, FontId::proportional(15.0));
+                grown = ui.cursor().min.y - before;
+            });
+        });
+        assert!(
+            grown < 100.0,
+            "the field grew with the script ({grown} px) instead of scrolling"
+        );
+    }
+
+    #[test]
+    fn two_slim_fields_share_a_top_edge() {
+        let ctx = egui::Context::default();
+        let mut host = "192.168.1.20".to_string();
+        let mut port = "8100".to_string();
+        let mut tops = [0.0; 2];
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 120.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let font = FontId::proportional(15.0);
+                        let hint = Color32::from_rgb(168, 168, 168);
+                        tops[0] =
+                            field_slim(ui, &mut host, 140.0, "127.0.0.1", hint, 64, font.clone())
+                                .rect
+                                .top();
+                        tops[1] = field_slim(ui, &mut port, 54.0, "8200", hint, 5, font)
+                            .rect
+                            .top();
+                    });
+                });
+            },
+        );
+        assert!(
+            (tops[0] - tops[1]).abs() < 0.5,
+            "port top {} != address top {}",
+            tops[1],
+            tops[0]
+        );
+    }
 }
 
 fn fit_text(ui: &Ui, text: &str, font: &FontId, max_w: f32) -> String {

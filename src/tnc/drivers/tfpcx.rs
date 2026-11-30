@@ -49,7 +49,15 @@ pub fn run(
         let slot = index + 1;
         let child_events = event_tx.clone();
         let child_serial = child_serial(&serial, link);
-        let child_tnc = child_tnc(&tnc_cfg, link);
+        let modem = tnc_cfg
+            .links
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.is_enabled())
+            .nth(index)
+            .map(|(slot, _)| slot)
+            .unwrap_or(index);
+        let child_tnc = child_tnc(&tnc_cfg, link, modem);
         let wa8ded = link.is_wa8ded();
         let join = thread::Builder::new()
             .name(format!("tfpcx-link-{slot}"))
@@ -597,7 +605,7 @@ fn child_serial(base: &SerialConfig, link: &TncLink) -> SerialConfig {
     serial
 }
 
-fn child_tnc(base: &TncConfig, link: &TncLink) -> TncConfig {
+fn child_tnc(base: &TncConfig, link: &TncLink, modem: usize) -> TncConfig {
     let mut cfg = base.clone();
     if link.is_wa8ded() {
         cfg.protocol = "wa8ded".into();
@@ -615,6 +623,7 @@ fn child_tnc(base: &TncConfig, link: &TncLink) -> TncConfig {
     cfg.kiss_tcp_port = link.tcp_port;
     cfg.kiss_port = 0;
     cfg.channel_ports = (1..link.ports.len() as u8).collect();
+    crate::tnc::kiss_ini::prepare_modem(&mut cfg, modem);
     cfg
 }
 
@@ -915,5 +924,28 @@ mod tests {
         let (wire, data) = take_frame(&mut ahead_rx);
         assert_eq!(wire, 0);
         assert_eq!(data, repeated);
+    }
+
+    #[test]
+    fn each_modem_gets_its_own_kiss_script_and_dtr_pulse() {
+        use crate::config::{TncConfig, TncLink};
+
+        let mut base = TncConfig::default();
+        base.kiss_dtr_pulse = true;
+        base.kiss_ini_modem_0 = "KISS ON\nRESTART".into();
+        base.kiss_ini_modem_1 = "PORT 1\nINT KISS\nRESET".into();
+        base.kiss_close_modem_1 = r"\k\d\d\".into();
+        base.kiss_dtr_pulse_modem_1 = Some(false);
+        let link = TncLink {
+            protocol: "kiss".into(),
+            ..TncLink::default()
+        };
+        let first = super::child_tnc(&base, &link, 0);
+        let second = super::child_tnc(&base, &link, 1);
+        assert_eq!(first.kiss_open_script, "KISS ON\nRESTART");
+        assert!(first.kiss_dtr_pulse);
+        assert_eq!(second.kiss_open_script, "PORT 1\nINT KISS\nRESET");
+        assert_eq!(second.kiss_close_script, r"\k\d\d\");
+        assert!(!second.kiss_dtr_pulse);
     }
 }

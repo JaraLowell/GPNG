@@ -32,7 +32,7 @@ available. Some of the old GP functions are still being worked on. Mail is
 currently a simple “leave a note” service (`*.GPM`), not a full BBS. The
 remaining compatibility work is listed in `docs/GAPS.md`.
 
-![Language](https://img.shields.io/badge/language-RUST-dea584.svg) 
+Build with ![Language](https://img.shields.io/badge/language-RUST-dea584.svg) Rust version 1.100.1
 
 ## Layout
 

@@ -1,9 +1,10 @@
 //! TAPR KISS modem driver — `FEND` / `FESC` framing.
 //!
-//! **Serial** (`kiss_transport = "serial"`): Kenwood etc. — applies `KISS.INI`,
+//! **Serial** (`kiss_transport = "serial"`): Kenwood etc. — sends that modem's
+//! open script (`kiss_ini_modem_N`), or `KISS.INI` when none is saved yet,
 //! DTR pulse, and exit sequence. After 12 quiet hours the session layer asks
 //! for a refresh: leave KISS, drop the COM handle, open it again, and rerun
-//! `KISS.INI`. TCP is left alone.
+//! the open script. TCP is left alone.
 //!
 //! **TCP** (`kiss_transport = "tcp"`): Soundmodem / Direwolf — raw KISS on a
 //! socket; no radio command-mode init (peer is already in KISS).
@@ -287,19 +288,20 @@ fn leave_kiss_and_close(link: &mut KissLink, tnc_cfg: &TncConfig, events: &mpsc:
     let _ = events.blocking_send(TncEvent::LinkDown("shutdown".into()));
 }
 
-/// KISS close section, then drop DTR. Does not tell the UI the link died.
+/// This modem's close script, then drop DTR. Does not tell the UI the link died.
 fn release_serial(link: &mut KissLink, tnc_cfg: &TncConfig) {
-    let path = resolve_kiss_ini(&tnc_cfg.kiss_ini);
-    let close_sec = if tnc_cfg.kiss_close_section.is_empty() {
-        "close"
+    let closed = if !tnc_cfg.kiss_close_script.trim().is_empty() {
+        apply_close_script(link, tnc_cfg).is_ok()
     } else {
-        tnc_cfg.kiss_close_section.as_str()
+        let path = resolve_kiss_ini(&tnc_cfg.kiss_ini);
+        let close_sec = if tnc_cfg.kiss_close_section.is_empty() {
+            "close"
+        } else {
+            tnc_cfg.kiss_close_section.as_str()
+        };
+        path.exists() && apply_kiss_ini_serial(link, tnc_cfg, &path, close_sec).is_ok()
     };
-    if path.exists() {
-        if apply_kiss_ini_serial(link, tnc_cfg, &path, close_sec).is_err() {
-            let _ = link.kiss_exit();
-        }
-    } else {
+    if !closed {
         let _ = link.kiss_exit();
     }
     std::thread::sleep(Duration::from_millis(800));
@@ -380,12 +382,40 @@ fn apply_kiss_ini_serial(
     )
 }
 
+fn apply_close_script(link: &mut KissLink, tnc_cfg: &TncConfig) -> Result<(), TncError> {
+    let KissLink::Serial(serial) = link else {
+        return Ok(());
+    };
+    kiss_ini::apply_script(
+        serial,
+        &tnc_cfg.kiss_close_script,
+        tnc_cfg.kiss_char_delay_ms,
+        tnc_cfg.kiss_line_delay_ms,
+        500,
+        &tnc_cfg.monitor_mode,
+        None,
+        None,
+    )
+}
+
 fn run_kiss_init(link: &mut KissLink, tnc_cfg: &TncConfig) -> Result<(), TncError> {
     let KissLink::Serial(serial) = link else {
         return Ok(());
     };
     let path = resolve_kiss_ini(&tnc_cfg.kiss_ini);
     let paclen = kiss_ini::load_paclen(&path);
+    if !tnc_cfg.kiss_open_script.trim().is_empty() {
+        return kiss_ini::apply_script(
+            serial,
+            &tnc_cfg.kiss_open_script,
+            tnc_cfg.kiss_char_delay_ms,
+            tnc_cfg.kiss_line_delay_ms,
+            tnc_cfg.kiss_exit_delay_ms,
+            &tnc_cfg.monitor_mode,
+            None,
+            paclen,
+        );
+    }
     kiss_ini::apply_section(
         serial,
         &path,

@@ -28,6 +28,54 @@ fn pause(ms: u64) -> Result<(), TncError> {
     }
 }
 
+/// One radio's command-mode script, the lines that used to be a `KISS.INI` section.
+#[derive(Debug, Clone, Copy)]
+pub struct KissPreset {
+    pub name: &'static str,
+    pub script: &'static str,
+}
+
+/// Kenwood TM-D710 open script. Used when a modem has no saved script and no file section.
+pub const DEFAULT_OPEN: &str = r#"\k\d\d\d\d\d\
+\013\
+HB 1200
+KISS ON
+RESTART"#;
+
+/// Leave KISS. The driver also sends the raw `C0 FF C0` exit if this fails.
+pub const DEFAULT_CLOSE: &str = r#"\k\d\d\"#;
+
+/// Starting scripts for the modem card. Each one is edited and saved on its own.
+pub const PRESETS: &[KissPreset] = &[
+    KissPreset {
+        name: "TM-D710",
+        script: DEFAULT_OPEN,
+    },
+    KissPreset {
+        name: "AXLoRa",
+        script: r#"KISS ON"#,
+    },
+    KissPreset {
+        name: "TS2000",
+        script: r#"\d\d\d\d\d
+TC 0
+HB 1200
+KISS ON
+RESTART"#,
+    },
+    KissPreset {
+        name: "KAM",
+        script: r#"PORT 1
+INT KISS
+RESET"#,
+    },
+    KissPreset {
+        name: "MFJ",
+        script: r#"KISS ON
+RESTART"#,
+    },
+];
+
 #[derive(Debug, Clone)]
 enum Action {
     Byte(u8),
@@ -79,8 +127,52 @@ pub fn apply_section(
         lines = lines.len(),
         "applying KISS.INI"
     );
+    send_commands(
+        link,
+        &lines,
+        char_delay_ms,
+        line_delay_ms,
+        exit_delay_ms,
+        monitor_mode,
+        events,
+    )
+}
 
-    for raw in &lines {
+/// Send a modem's own open or close script. Same escapes as a `KISS.INI` section.
+pub fn apply_script(
+    link: &mut SerialLink,
+    script: &str,
+    char_delay_ms: u64,
+    line_delay_ms: u64,
+    exit_delay_ms: u64,
+    monitor_mode: &str,
+    events: Option<&mpsc::Sender<TncEvent>>,
+    paclen: Option<u16>,
+) -> Result<(), TncError> {
+    let lines = script_commands(script);
+    let lines = splice_paclen_command(&lines, paclen);
+    info!(lines = lines.len(), "applying KISS script");
+    send_commands(
+        link,
+        &lines,
+        char_delay_ms,
+        line_delay_ms,
+        exit_delay_ms,
+        monitor_mode,
+        events,
+    )
+}
+
+fn send_commands(
+    link: &mut SerialLink,
+    lines: &[String],
+    char_delay_ms: u64,
+    line_delay_ms: u64,
+    exit_delay_ms: u64,
+    monitor_mode: &str,
+    events: Option<&mpsc::Sender<TncEvent>>,
+) -> Result<(), TncError> {
+    for raw in lines {
         let raw = expand_placeholders(raw, monitor_mode);
         let _ = events.and_then(|e| {
             e.blocking_send(TncEvent::Status(format!("kiss TX › {raw}")))
@@ -213,6 +305,66 @@ fn extract_section(text: &str, section: &str) -> Option<Vec<String>> {
         warn!("kiss ini section empty");
     }
     Some(out)
+}
+
+/// Command lines from a saved modem script. Section headers, blanks, and `;` comments drop out.
+pub fn script_commands(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('[') {
+            continue;
+        }
+        let code = match trimmed.find(';') {
+            Some(i) => trimmed[..i].trim_end(),
+            None => trimmed,
+        };
+        if !code.is_empty() {
+            out.push(code.to_string());
+        }
+    }
+    out
+}
+
+fn section_script(text: &str, section: &str) -> Option<String> {
+    let lines = extract_section(text, section)?;
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+/// Saved script, otherwise the named section in `KISS.INI`, otherwise `fallback`.
+pub fn resolve_script(stored: &str, path: &Path, section: &str, fallback: &str) -> String {
+    let stored = stored.trim();
+    if !stored.is_empty() {
+        return stored.to_string();
+    }
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if let Some(script) = section_script(&text, section) {
+            return script;
+        }
+    }
+    fallback.to_string()
+}
+
+/// Copy this modem's open script, close script, and DTR pulse onto the driver copy.
+pub fn prepare_modem(cfg: &mut crate::config::TncConfig, modem: usize) {
+    let path = resolve_kiss_ini(&cfg.kiss_ini);
+    cfg.kiss_open_script = resolve_script(
+        cfg.kiss_ini_modem(modem),
+        &path,
+        &cfg.kiss_section,
+        DEFAULT_OPEN,
+    );
+    cfg.kiss_close_script = resolve_script(
+        cfg.kiss_close_modem(modem),
+        &path,
+        &cfg.kiss_close_section,
+        DEFAULT_CLOSE,
+    );
+    cfg.kiss_dtr_pulse = cfg.kiss_dtr_for(modem);
 }
 
 /// One row of `KISS.INI` `[params]`: Esc letter, TAPR command, current arg.
@@ -772,4 +924,25 @@ fn expand_line(line: &str) -> (Vec<Action>, bool) {
     }
 
     (actions, !suppress_cr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{script_commands, DEFAULT_CLOSE, DEFAULT_OPEN};
+
+    #[test]
+    fn default_scripts_are_the_kenwood_and_close_commands() {
+        let open = script_commands(DEFAULT_OPEN);
+        assert_eq!(open[0], r"\k\d\d\d\d\d\");
+        assert_eq!(open[1], r"\013\");
+        assert!(open.iter().any(|line| line == "KISS ON"));
+        assert_eq!(open.last().map(String::as_str), Some("RESTART"));
+        assert_eq!(script_commands(DEFAULT_CLOSE), vec![r"\k\d\d\"]);
+    }
+
+    #[test]
+    fn a_saved_script_drops_comments_and_headers() {
+        let lines = script_commands("[TM-D710]\n; wait\nKISS ON\nRESTART ; enter\n\n");
+        assert_eq!(lines, vec!["KISS ON".to_string(), "RESTART".to_string()]);
+    }
 }

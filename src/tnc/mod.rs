@@ -53,7 +53,9 @@ pub use hostmode::{mycall_command, mycall_query, HostCode};
 pub use kiss_ini::{
     apply_configured_paclen, load_paclen as load_kiss_paclen, load_params as load_kiss_params,
     open_lines as kiss_param_lines, parse_esc as parse_kiss_esc, payload_len as kiss_payload_len,
-    resolve_kiss_ini, store_paclen as store_kiss_paclen, store_param as store_kiss_param, EscKiss,
+    prepare_modem as prepare_kiss_modem, resolve_kiss_ini, resolve_script as resolve_kiss_script,
+    store_paclen as store_kiss_paclen, store_param as store_kiss_param, EscKiss, KissPreset,
+    DEFAULT_CLOSE, DEFAULT_OPEN, PRESETS as KISS_PRESETS,
 };
 pub use monitor_filter::{normalize_call, parse_heard, FrameClass, MonitorFilter, MonitorInput};
 pub use payload::{
@@ -314,7 +316,9 @@ pub fn spawn_tnc_task(
                 drivers::tfpcx::run(serial, tnc_cfg, driver_event_tx.clone(), driver_cmd_rx)
             }
             HostProtocol::Kiss => {
-                drivers::kiss::run(serial, tnc_cfg, driver_event_tx.clone(), driver_cmd_rx)
+                let mut driver_cfg = tnc_cfg;
+                kiss_ini::prepare_modem(&mut driver_cfg, 0);
+                drivers::kiss::run(serial, driver_cfg, driver_event_tx.clone(), driver_cmd_rx)
             }
         };
         if let Err(err) = result {
