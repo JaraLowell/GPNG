@@ -159,7 +159,18 @@ pub fn entry(
 
 /// Sunken typing line. Same rim as a menu row, pushed in.
 pub fn field(ui: &mut Ui, text: &mut String, width: f32, hint: &str, font: FontId) -> Response {
-    field_inner(ui, text, width.max(120.0), hint, None, usize::MAX, font)
+    field_inner(
+        ui,
+        text,
+        width.max(120.0),
+        hint,
+        None,
+        usize::MAX,
+        font,
+        28.0,
+        16.0,
+        false,
+    )
 }
 
 /// Narrow sunken line. `hint_color` is the example shown while the line is empty.
@@ -181,6 +192,34 @@ pub fn field_fixed(
         Some(hint_color),
         char_limit,
         font,
+        28.0,
+        16.0,
+        false,
+    )
+}
+
+/// Short sunken line for a few characters. Sits on a title row without the full field height.
+pub fn field_slim(
+    ui: &mut Ui,
+    text: &mut String,
+    width: f32,
+    hint: &str,
+    hint_color: Color32,
+    char_limit: usize,
+    font: FontId,
+) -> Response {
+    let height = (font.size + 10.0).clamp(18.0, 24.0);
+    field_inner(
+        ui,
+        text,
+        width.max(36.0),
+        hint,
+        Some(hint_color),
+        char_limit,
+        font,
+        height,
+        8.0,
+        true,
     )
 }
 
@@ -192,14 +231,19 @@ fn field_inner(
     hint_color: Option<Color32>,
     char_limit: usize,
     font: FontId,
+    height: f32,
+    inset: f32,
+    compact: bool,
 ) -> Response {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     paint(ui.painter(), rect, FIELD, true, ROW_ROUND);
     // Same 3px lift as the buttons, so the typed line sits on the middle.
-    let text_h = (font.size + 4.0).min(rect.height() - 6.0);
+    // A short alias box is centred instead; that lift would push it into the rim.
+    let text_h = (font.size + 4.0).min(rect.height() - 4.0);
+    let lift = if compact { 0.0 } else { 1.0 - 3.0 };
     let inner = Rect::from_center_size(
-        rect.center() + Vec2::new(0.0, 1.0 - 3.0),
-        Vec2::new((rect.width() - 16.0).max(8.0), text_h),
+        rect.center() + Vec2::new(0.0, lift),
+        Vec2::new((rect.width() - inset).max(8.0), text_h),
     );
     let mut response = None;
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {

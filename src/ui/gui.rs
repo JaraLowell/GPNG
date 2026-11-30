@@ -21,7 +21,7 @@
 //! side has Mode/Buffers on row 1 and Packets/Mycall on row 2 (Monitor).
 //! Buffers, Not disp, Not sent, Tries, and Unack come from the modem driver.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,6 +55,10 @@ use crate::remote::macros::{self, MacroContext};
 use crate::remote::mail::{self, MailAsk};
 use crate::remote::userdir;
 use crate::tnc::ax25::{self, Ax25Frame, Ax25FrameType};
+use crate::tnc::mqtt::{
+    self, relay_toward_mqtt, relay_toward_radio, topic_call, InetFail, MqttCmd, MqttEvt, MqttPhase,
+    MQTT_NAME, MQTT_PORT,
+};
 use crate::tnc::{
     apply_configured_paclen, detect_serial_ports, kiss_param_lines, kiss_payload_len,
     load_kiss_paclen, load_kiss_params, normalize_call, pack_text_payloads, parse_heard,
@@ -234,6 +238,8 @@ struct RadioLinkForm {
     baud: u32,
     host: String,
     tcp_port: String,
+    /// Monitor name. `fm` keeps `fm` / `fm1`. At most four letters or digits.
+    alias: String,
 }
 
 /// Text captured by `//Write` until `//END` or Ctrl-Z.
@@ -382,6 +388,17 @@ pub struct GpGuiApp {
     /// Startup gate. The serial or TCP link stays closed until Use this.
     show_radio_gate: bool,
     radio: RadioLink,
+    rt: tokio::runtime::Handle,
+    mqtt_cmd: Option<mpsc::Sender<MqttCmd>>,
+    mqtt_join: Option<tokio::task::JoinHandle<()>>,
+    mqtt_events: mpsc::Receiver<MqttEvt>,
+    mqtt_phase: MqttPhase,
+    /// Callsigns mounted on `GPng`, from their retained status.
+    mqtt_stations: HashSet<String>,
+    /// Last local radio port a callsign was heard on. Port 12 is not stored here.
+    radio_heard: HashMap<String, u8>,
+    /// Frames just handed between MQTT and a radio, so the echo is not looped.
+    mqtt_recent: VecDeque<(u64, Instant)>,
     /// Global call (`mycall[0]`) shown first on the startup card.
     radio_call: String,
     /// Own Maidenhead QTH (`station.locator`) on the startup card.
@@ -701,9 +718,12 @@ impl GpGuiApp {
                 qrg: session.qrg_text(),
                 version: version::APP_VERSION.into(),
                 cmd_tx: cmd_tx.clone(),
+                mqtt: None,
                 mail_dir: mail::mail_dir(),
             },
         );
+        let rt = radio.runtime();
+        let (_mqtt_idle, mqtt_events) = mpsc::channel(8);
         Self {
             monitor_bg: egui_color(&colors.monitor_background),
             monitor_fg: egui_color(&colors.monitor_foreground),
@@ -817,6 +837,14 @@ impl GpGuiApp {
             link_tex,
             show_radio_gate: true,
             radio,
+            rt,
+            mqtt_cmd: None,
+            mqtt_join: None,
+            mqtt_events,
+            mqtt_phase: MqttPhase::Off,
+            mqtt_stations: HashSet::new(),
+            radio_heard: HashMap::new(),
+            mqtt_recent: VecDeque::new(),
             radio_call,
             radio_locator,
             radio_call_loaded,
@@ -1402,7 +1430,9 @@ impl GpGuiApp {
                                     && ax25::parse_frame(&payload).is_some());
                             if kiss_payload {
                                 if let Some(frame) = ax25::parse_frame(&payload) {
+                                    self.note_radio_station(&frame.src, channel);
                                     self.kiss_show_transit(&frame, channel);
+                                    self.bridge_radio_frame(&frame, &payload, channel);
                                 } else {
                                     self.push_mon_line(
                                         PadKind::System,
@@ -1496,7 +1526,9 @@ impl GpGuiApp {
                                 if is_fm_header(part) {
                                     let port = self.heard_text_port_line(part);
                                     let tagged = ax25::tag_kiss_port(part, port);
-                                    self.push_mon_line(kind, stamp_monitor_fm(&tagged));
+                                    let shown =
+                                        self.dress_monitor_line(&stamp_monitor_fm(&tagged), port);
+                                    self.push_mon_line(kind, shown);
                                 } else {
                                     self.push_mon_line_sgr(kind, part);
                                 }
@@ -1562,16 +1594,26 @@ impl GpGuiApp {
 
     fn configure_sessions(&mut self) -> bool {
         let configs = (1..=self.channels)
+            .filter(|channel| !self.channel_on_mqtt(*channel))
             .map(|channel| ChannelConfig {
                 channel,
-                port: self.port_for_channel(channel),
+                port: self.radio_port_for_channel(channel),
                 local: self.effective_mycall(channel),
             })
             .collect();
-        self.send_session_command(SessionCommand::Configure(configs))
+        let ok = self.send_radio_session(SessionCommand::Configure(configs));
+        self.push_mqtt_config();
+        ok
     }
 
     fn send_session_command(&mut self, command: SessionCommand) -> bool {
+        if self.command_on_mqtt(&command) {
+            return self.send_mqtt_session(command);
+        }
+        self.send_radio_session(command)
+    }
+
+    fn send_radio_session(&mut self, command: SessionCommand) -> bool {
         match self.cmd_tx.try_send(TncCommand::Session(command)) {
             Ok(()) => true,
             Err(err) => {
@@ -1590,6 +1632,11 @@ impl GpGuiApp {
                     if !self.channel_linked(ch) {
                         self.channel_connecting[usize::from(ch)] = None;
                         self.disconnecting[usize::from(ch)] = false;
+                        if self.channel_on_mqtt(ch) {
+                            if let Some(port) = self.channel_link_port.get_mut(usize::from(ch)) {
+                                *port = None;
+                            }
+                        }
                     }
                     self.pads[usize::from(ch)].push(PadKind::System, format!("*** {reason}"));
                     if self
@@ -1611,6 +1658,7 @@ impl GpGuiApp {
                 self.status = reason.clone();
                 self.last_error = reason.clone();
                 self.log_event(format!("! {reason}"));
+                self.push_mqtt_config();
             }
             SessionEvent::Connected {
                 channel,
@@ -1641,6 +1689,7 @@ impl GpGuiApp {
                     self.play_connect_bell(channel);
                     self.finish_link_up(channel, !outgoing);
                 }
+                self.push_mqtt_config();
             }
             SessionEvent::Disconnected { channel, reason } => {
                 if !(1..=self.channels).contains(&channel) {
@@ -1772,21 +1821,20 @@ impl GpGuiApp {
             })
     }
 
-    /// Call this station uses for a new link with `peer`.
+    /// Call this station uses for a new link with `peer` on `port`.
     ///
-    /// The bare pool name while this from↔to pair (either direction) is free,
-    /// even when the free channel is 2 or 3. The first extra link of that
-    /// same pair is `NAME-1`, the next free number after that. The number
-    /// stays on that channel until it disconnects.
-    fn air_call_for_peer(&self, pool: &str, peer: &str, except: Option<u8>) -> String {
+    /// The bare pool name while this from↔to pair (either direction) is free
+    /// on that radio, even when the free channel is 2 or 3. The first extra
+    /// link of that same pair on the same radio is `NAME-1`, the next free
+    /// number after that. A link on another radio does not take a number.
+    /// The number stays on that channel until it disconnects.
+    fn air_call_for_peer(&self, pool: &str, peer: &str, except: Option<u8>, port: u8) -> String {
         let mut circuits: Vec<(String, String)> = Vec::new();
         for n in 1..=self.channels {
             if except == Some(n) || !self.pool_name(n).eq_ignore_ascii_case(pool) {
                 continue;
             }
-            if except
-                .is_some_and(|ch| self.cfg.tnc.channel_port(ch) != self.cfg.tnc.channel_port(n))
-            {
+            if self.port_for_channel(n) != port {
                 continue;
             }
             let Some(other) = self.channel_other_call(n) else {
@@ -1969,6 +2017,7 @@ impl GpGuiApp {
         if !self.any_channel_busy() {
             self.restore_global_identities();
         }
+        self.push_mqtt_config();
         self.status = format!("Disconnect ch{channel}");
     }
 
@@ -2329,10 +2378,9 @@ impl GpGuiApp {
             ax25::monitor_ctl_line(&src, &dest, &via, Ax25FrameType::Ui, 0, 0, false, true)
         };
         let port = self.heard_text_port(channel);
-        self.push_mon_line(
-            PadKind::Own,
-            stamp_monitor_fm(&ax25::tag_kiss_port(&header, port)),
-        );
+        let shown =
+            self.dress_monitor_line(&stamp_monitor_fm(&ax25::tag_kiss_port(&header, port)), port);
+        self.push_mon_line(PadKind::Own, shown);
         let payload = if line.starts_with("   ") {
             line.to_string()
         } else {
@@ -2531,10 +2579,13 @@ impl GpGuiApp {
         if !(kind == PadKind::Own && self.frame_is_outgoing_digi(via)) {
             self.note_heard_on_monitor(src, dest, via, heard_info, heard_raw, Some(port));
         }
-        let hdr = stamp_monitor_fm(&ax25::tag_kiss_port(
-            &ax25::monitor_ctl_line(src, dest, via, frame_kind, ns, nr, poll, command),
+        let hdr = self.dress_monitor_line(
+            &stamp_monitor_fm(&ax25::tag_kiss_port(
+                &ax25::monitor_ctl_line(src, dest, via, frame_kind, ns, nr, poll, command),
+                port,
+            )),
             port,
-        ));
+        );
         self.push_mon_line(kind, hdr);
         if let Some(text) = info_text {
             let line = if text.starts_with("   ") {
@@ -2607,27 +2658,36 @@ impl GpGuiApp {
         }
     }
 
-    /// `//MHeard` port cell: `0 Serial-link` or `1 TCP-link`.
+    /// `//MHeard` port cell: `0    Serial-link`, `1    TCP-link`, or `Lora Serial-link`.
     fn mheard_port_label(&self, port: Option<u8>) -> String {
-        let Some(port) = port else {
-            return "-".into();
-        };
-        let tcp = match self.cfg.tnc.protocol_kind() {
-            HostProtocol::Kiss => self.cfg.tnc.kiss_use_tcp(),
-            HostProtocol::Tfpcx => self
-                .cfg
-                .tnc
-                .links
-                .iter()
-                .any(|link| link.is_enabled() && link.uses_tcp() && link.ports.contains(&port)),
-            HostProtocol::Wa8ded | HostProtocol::Baycom => false,
-        };
-        let kind = if tcp { "TCP-link" } else { "Serial-link" };
-        format!("{port} {kind}")
+        if port == Some(MQTT_PORT) {
+            return mheard::remote_port_label(port, Some(MQTT_NAME), false);
+        }
+        let tcp =
+            match self.cfg.tnc.protocol_kind() {
+                HostProtocol::Kiss => self.cfg.tnc.kiss_use_tcp(),
+                HostProtocol::Tfpcx => port.is_some_and(|port| {
+                    self.cfg.tnc.links.iter().any(|link| {
+                        link.is_enabled() && link.uses_tcp() && link.ports.contains(&port)
+                    })
+                }),
+                HostProtocol::Wa8ded | HostProtocol::Baycom => false,
+            };
+        let alias = port.and_then(|port| self.cfg.tnc.monitor_alias(port));
+        mheard::remote_port_label(port, alias, tcp)
     }
 
     /// Port column on MHeard when TFPCX is running more than one radio.
     fn mheard_shows_port(&self) -> bool {
+        if self.mqtt_phase == MqttPhase::On
+            || self
+                .mheard
+                .entries
+                .iter()
+                .any(|entry| entry.port == Some(MQTT_PORT))
+        {
+            return true;
+        }
         if self.cfg.tnc.protocol_kind() != HostProtocol::Tfpcx {
             return false;
         }
@@ -2663,6 +2723,29 @@ impl GpGuiApp {
             }
         }
         self.heard_text_port(0)
+    }
+
+    /// `fm` / `fm1` on the monitor, or the modem name when it is not `fm`.
+    fn dress_monitor_line(&self, line: &str, port: u8) -> String {
+        if port == MQTT_PORT {
+            return ax25::apply_monitor_alias(line, MQTT_NAME);
+        }
+        match self.cfg.tnc.monitor_alias(port) {
+            Some(alias) => ax25::apply_monitor_alias(line, alias),
+            None => line.to_string(),
+        }
+    }
+
+    /// Name of this radio on the connect list. `fm` stays `fm0`, `fm1`, ….
+    fn radio_face(&self, port: u8) -> String {
+        if port == MQTT_PORT {
+            return MQTT_NAME.into();
+        }
+        self.cfg
+            .tnc
+            .monitor_alias(port)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("fm{port}"))
     }
 
     fn push_kiss_mon_frame(
@@ -3947,7 +4030,8 @@ impl GpGuiApp {
         }
         self.push_kiss_mon_frame(PadKind::Incoming, frame, info_for_mon, &info_text, port);
         if matches!(frame.kind, Ax25FrameType::Ui) {
-            let mon = ax25::tag_kiss_port(&frame.monitor_line(), port);
+            let mon =
+                self.dress_monitor_line(&ax25::tag_kiss_port(&frame.monitor_line(), port), port);
             self.feed_spy_pads(&frame.src, PadKind::Incoming, &mon);
             if let Some(text) = info_for_mon {
                 if let Some(line) = ax25::monitor_info_line(text) {
@@ -8110,6 +8194,10 @@ impl GpGuiApp {
             qrg: self.session.qrg_text(),
             version: version::APP_VERSION.into(),
             cmd_tx: self.cmd_tx.clone(),
+            mqtt: self
+                .mqtt_cmd
+                .clone()
+                .filter(|_| self.mqtt_phase == MqttPhase::On),
             mail_dir: mail::mail_dir(),
         });
         if let Some(note) = self.beacon_sched.take_note() {
@@ -9391,6 +9479,7 @@ impl eframe::App for GpGuiApp {
             self.save_pad_logs();
         }
         // Leave JHOST1 before the window drops the radio channels.
+        self.stop_mqtt();
         self.radio.shutdown();
     }
 
@@ -9400,6 +9489,7 @@ impl eframe::App for GpGuiApp {
         self.track_window(ctx);
         self.poll_external();
         self.drain_tnc();
+        self.poll_mqtt();
         self.poll_qrt_disconnects();
         self.maybe_hour_gong();
         self.maybe_clean_mheard();
@@ -9419,6 +9509,8 @@ impl eframe::App for GpGuiApp {
             left.max(Duration::from_millis(50))
         } else if self.external_run.iter().any(|run| run.occupied()) {
             Duration::from_millis(50)
+        } else if self.mqtt_phase == MqttPhase::Connecting {
+            Duration::from_millis(100)
         } else {
             // Half a second so a packet, the COM glass, and a new-chat flash
             // are not held for the clock. The hand still moves on the second.
@@ -9754,11 +9846,36 @@ impl GpGuiApp {
     fn tfpcx_link_column(&mut self, ui: &mut Ui, index: usize, row_w: f32) {
         let font = menu_font(15.0);
         let ports = self.radio_ports.clone();
-        ui.label(
-            RichText::new(format!("Modem {}", index + 1))
-                .color(Color32::BLACK)
-                .font(menu_font(16.0)),
-        );
+        clip_link_alias(&mut self.radio_links[index].alias);
+        let alias_font = menu_font(13.0);
+        let alias_w = ui.fonts(|fonts| {
+            fonts
+                .layout_no_wrap("MMMM".to_string(), alias_font.clone(), Color32::BLACK)
+                .size()
+                .x
+        }) + 14.0;
+        ui.horizontal(|ui| {
+            ui.set_min_width(row_w);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(
+                RichText::new(format!("Modem {}", index + 1))
+                    .color(Color32::BLACK)
+                    .font(menu_font(16.0)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                retro::field_slim(
+                    ui,
+                    &mut self.radio_links[index].alias,
+                    alias_w,
+                    "fm",
+                    Color32::from_rgb(168, 168, 168),
+                    4,
+                    alias_font.clone(),
+                )
+                .on_hover_text("Monitor name, 4 characters. fm keeps the port number.");
+            });
+        });
+        clip_link_alias(&mut self.radio_links[index].alias);
         let kind = link_kind_label(&self.radio_links[index].protocol);
         if menu_open(ui, "Type", kind, row_w) {
             self.cycle_link_kind(index);
@@ -10125,14 +10242,15 @@ impl GpGuiApp {
                 .iter()
                 .map(|link| {
                     format!(
-                        "{}:{:?}:{}:{}:{}:{}:{}",
+                        "{}:{:?}:{}:{}:{}:{}:{}:{}",
                         link.protocol,
                         link.ports,
                         link.tcp,
                         link.port_name,
                         link.baud,
                         link.host,
-                        link.tcp_port
+                        link.tcp_port,
+                        link.alias
                     )
                 })
                 .collect(),
@@ -10207,6 +10325,7 @@ impl GpGuiApp {
                     baud: link.baud,
                     tcp_host: link.host.clone(),
                     tcp_port: link.tcp_port.trim().parse().unwrap_or(0),
+                    alias: crate::config::normalize_link_alias(&link.alias),
                 })
                 .collect();
             self.cfg.tnc.validated_links()?;
@@ -11889,7 +12008,9 @@ impl GpGuiApp {
             .filter(|(_, e)| e.listed())
             .map(|(i, e)| {
                 let geo_line = geo.station_detail_line(e.locator.as_deref(), e.lat, e.lon, qth_ll);
-                (i, HeardSheetRow::from_station(e, geo_line))
+                let mut row = HeardSheetRow::from_station(e, geo_line);
+                row.port = sheet_port_label(&self.cfg.tnc, e.port);
+                (i, row)
             })
             .collect();
         let mut clicked: Option<usize> = None;
@@ -12073,6 +12194,7 @@ impl GpGuiApp {
             if let Some(e) = self.mheard.entries.get(i) {
                 self.status = if show_port {
                     match e.port {
+                        Some(MQTT_PORT) => format!("MHeard: {} on {MQTT_NAME}", e.call),
                         Some(port) => format!("MHeard: {} on port {port}", e.call),
                         None => format!("MHeard: {}", e.call),
                     }
@@ -12511,9 +12633,13 @@ impl GpGuiApp {
             .iter()
             .map(|face| modem_badge_w(&face.label) + gap + lamp_w + gap)
             .sum();
-        let trail_w: f32 = trail.iter().map(|(_, _, _, w, _)| w + gap).sum::<f32>() + modem_span;
+        // MQTT sits between the last modem lamp and ScrLock. It has no lamp.
+        let mqtt_w = modem_badge_w(MQTT_NAME);
+        let mqtt_span = mqtt_w + gap;
+        let trail_w: f32 =
+            trail.iter().map(|(_, _, _, w, _)| w + gap).sum::<f32>() + modem_span + mqtt_span;
         let modem_x = rect.right() - trail_w - 2.0;
-        let mut tx = modem_x + modem_span;
+        let mut tx = modem_x + modem_span + mqtt_span;
         for (label, lit, action, w, glyph) in trail {
             tx += paint_cell(ui, tx, label, lit, action, w, glyph);
         }
@@ -12698,6 +12824,11 @@ impl GpGuiApp {
                 face.rx_until.is_some_and(|t| t > now),
             );
             mx += lamp_w + gap;
+        }
+        let mqtt_cell = Rect::from_min_size(Pos2::new(mx, y), Vec2::new(mqtt_w, h));
+        controls.push(mqtt_cell);
+        if paint_mqtt_badge(ui, mqtt_cell, self.mqtt_phase == MqttPhase::On) {
+            self.toggle_mqtt();
         }
 
         if let Some(resp) = split_bar.filter(|_| ui.is_enabled()) {
@@ -13133,21 +13264,357 @@ impl GpGuiApp {
             return;
         };
         let call = e.call.clone();
+        let heard_port = e.port;
         let Some(ch) = self.first_free_channel() else {
             self.status = "no free channel for Connect".into();
             return;
         };
+        if heard_port == Some(MQTT_PORT) && self.mqtt_phase == MqttPhase::On {
+            self.connect_force_port = Some(MQTT_PORT);
+        }
         match self.resolve_connect_target(&call) {
             Ok((dest, vias, down)) => self.begin_connect(ch, &dest, &vias, down),
             Err(err) => self.status = err,
         }
     }
 
+    /// Radio this channel is using. A live link keeps the port it came up on.
+    /// An idle channel uses the radio picked for it, then its configured port.
     fn port_for_channel(&self, channel: u8) -> u8 {
+        if self.channel_linked(channel) {
+            if let Some(port) = self
+                .channel_link_port
+                .get(usize::from(channel))
+                .and_then(|port| *port)
+            {
+                return port;
+            }
+        }
         self.channel_radio
             .get(usize::from(channel))
             .and_then(|port| *port)
             .unwrap_or_else(|| self.cfg.tnc.channel_port(channel))
+    }
+
+    /// Port the radio driver should keep. MQTT stays on its own session.
+    fn radio_port_for_channel(&self, channel: u8) -> u8 {
+        if self.channel_linked(channel) {
+            if let Some(port) = self
+                .channel_link_port
+                .get(usize::from(channel))
+                .and_then(|port| *port)
+            {
+                if port != MQTT_PORT {
+                    return port;
+                }
+            }
+        }
+        self.channel_radio
+            .get(usize::from(channel))
+            .and_then(|port| *port)
+            .filter(|port| *port != MQTT_PORT)
+            .unwrap_or_else(|| self.cfg.tnc.channel_port(channel))
+    }
+
+    fn channel_on_mqtt(&self, channel: u8) -> bool {
+        self.channel_link_port
+            .get(usize::from(channel))
+            .and_then(|port| *port)
+            == Some(MQTT_PORT)
+    }
+
+    fn channel_radio_busy(&self, channel: u8) -> bool {
+        !self.channel_on_mqtt(channel) && self.channel_connected(channel)
+    }
+
+    fn own_air_calls(&self) -> Vec<String> {
+        (0..=self.channels)
+            .map(|channel| self.effective_mycall(channel))
+            .collect()
+    }
+
+    fn command_on_mqtt(&self, command: &SessionCommand) -> bool {
+        match command {
+            SessionCommand::Connect { port, .. } | SessionCommand::Unproto { port, .. } => {
+                *port == MQTT_PORT
+            }
+            SessionCommand::Disconnect { channel } | SessionCommand::Send { channel, .. } => {
+                self.channel_on_mqtt(*channel)
+            }
+            SessionCommand::Configure(_) | SessionCommand::UnprotoBroadcast { .. } => false,
+        }
+    }
+
+    fn send_mqtt_session(&mut self, command: SessionCommand) -> bool {
+        let Some(tx) = &self.mqtt_cmd else {
+            self.status = "iNet is off".into();
+            return false;
+        };
+        match tx.try_send(MqttCmd::Session(command)) {
+            Ok(()) => true,
+            Err(err) => {
+                self.status = format!("iNet command not queued: {err}");
+                self.last_error = self.status.clone();
+                false
+            }
+        }
+    }
+
+    /// Free channels answer on MQTT. A channel already on a local radio does not.
+    fn push_mqtt_config(&mut self) {
+        let Some(tx) = self.mqtt_cmd.clone() else {
+            return;
+        };
+        let _ = tx.try_send(MqttCmd::Calls(self.own_air_calls()));
+        let configs = (1..=self.channels)
+            .filter(|channel| self.channel_on_mqtt(*channel) || !self.channel_radio_busy(*channel))
+            .map(|channel| ChannelConfig {
+                channel,
+                port: MQTT_PORT,
+                local: self.effective_mycall(channel),
+            })
+            .collect();
+        let _ = tx.try_send(MqttCmd::Session(SessionCommand::Configure(configs)));
+    }
+
+    fn mqtt_up(&self) -> bool {
+        self.mqtt_phase == MqttPhase::On && self.mqtt_cmd.is_some()
+    }
+
+    /// `GPNG HH:MM iNet …` on the monitor. The button is green only while On.
+    fn inet_note(&mut self, what: &str) {
+        let line = format!("iNet {what}");
+        self.status = line.clone();
+        self.log_event(line);
+    }
+
+    fn note_inet_phase(&mut self, phase: MqttPhase) {
+        match phase {
+            MqttPhase::On => {
+                let fresh = self.mqtt_phase != MqttPhase::On;
+                self.mqtt_phase = MqttPhase::On;
+                if fresh {
+                    self.inet_note("Connected");
+                    self.push_mqtt_config();
+                }
+            }
+            MqttPhase::Failed(kind) => {
+                let repeat = matches!(self.mqtt_phase, MqttPhase::Failed(have) if have == kind);
+                self.mqtt_phase = MqttPhase::Failed(kind);
+                if !repeat {
+                    self.inet_note(kind.line());
+                }
+            }
+            MqttPhase::Connecting => {
+                if self.mqtt_phase != MqttPhase::On {
+                    self.mqtt_phase = MqttPhase::Connecting;
+                }
+            }
+            MqttPhase::Off => self.mqtt_phase = MqttPhase::Off,
+        }
+    }
+
+    fn toggle_mqtt(&mut self) {
+        if matches!(self.mqtt_phase, MqttPhase::On | MqttPhase::Connecting) {
+            self.stop_mqtt();
+            self.inet_note("Disconnected");
+            return;
+        }
+        self.stop_mqtt();
+        self.start_mqtt();
+    }
+
+    fn start_mqtt(&mut self) {
+        let call = topic_call(self.cfg.primary_mycall());
+        if call.is_empty() {
+            self.mqtt_phase = MqttPhase::Failed(InetFail::Fail);
+            self.inet_note(InetFail::Fail.line());
+            return;
+        }
+        let (tx, rx, join) = mqtt::start_link(
+            &self.rt,
+            self.cfg.mqtt.clone(),
+            call.clone(),
+            self.own_air_calls(),
+        );
+        self.mqtt_cmd = Some(tx);
+        self.mqtt_events = rx;
+        self.mqtt_join = Some(join);
+        self.mqtt_phase = MqttPhase::Connecting;
+        self.inet_note("connecting to MQTT broker...");
+    }
+
+    fn stop_mqtt(&mut self) {
+        let cmd = self.mqtt_cmd.take();
+        let join = self.mqtt_join.take();
+        if cmd.is_some() || join.is_some() {
+            let _ = self.rt.block_on(async {
+                if let Some(tx) = cmd {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), tx.send(MqttCmd::Shutdown))
+                            .await;
+                }
+                if let Some(join) = join {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+                }
+            });
+        }
+        self.mqtt_phase = MqttPhase::Off;
+        self.mqtt_stations.clear();
+        while let Ok(event) = self.mqtt_events.try_recv() {
+            if let MqttEvt::Session(event) = event {
+                self.handle_session_event(event);
+            }
+        }
+    }
+
+    fn poll_mqtt(&mut self) {
+        loop {
+            match self.mqtt_events.try_recv() {
+                Ok(MqttEvt::Phase(phase)) => self.note_inet_phase(phase),
+                Ok(MqttEvt::Stations(list)) => {
+                    self.mqtt_stations = list.into_iter().collect();
+                }
+                Ok(MqttEvt::Downlink(raw)) => {
+                    if let Some(frame) = ax25::parse_frame(&raw) {
+                        self.kiss_show_transit(&frame, MQTT_PORT);
+                        self.bridge_mqtt_frame(&raw);
+                    }
+                }
+                Ok(MqttEvt::Uplink(raw)) => self.note_kiss_tx(MQTT_PORT, &raw),
+                Ok(MqttEvt::Session(event)) => self.handle_session_event(event),
+                Ok(MqttEvt::Warning(message)) => {
+                    self.status = message.clone();
+                    self.log_event(message);
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    let kind = match self.mqtt_phase {
+                        MqttPhase::On => Some(InetFail::Lost),
+                        MqttPhase::Connecting => Some(InetFail::Fail),
+                        MqttPhase::Off | MqttPhase::Failed(_) => None,
+                    };
+                    if let Some(kind) = kind {
+                        self.mqtt_phase = MqttPhase::Failed(kind);
+                        self.inet_note(kind.line());
+                    }
+                    self.mqtt_cmd = None;
+                    self.mqtt_join = None;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn connect_choice_ports(&self) -> Vec<u8> {
+        let mut ports = self.tfpcx_radio_ports();
+        if !self.mqtt_up() {
+            return ports;
+        }
+        if ports.is_empty() {
+            let radio = self.cfg.tnc.channel_port(1);
+            if radio != MQTT_PORT {
+                ports.push(radio);
+            }
+        }
+        if !ports.contains(&MQTT_PORT) {
+            ports.push(MQTT_PORT);
+        }
+        ports
+    }
+
+    fn note_radio_station(&mut self, call: &str, port: u8) {
+        if port == MQTT_PORT || self.cfg.is_own_call(call) {
+            return;
+        }
+        let full = topic_call(call);
+        if full.is_empty() {
+            return;
+        }
+        let base = topic_call(crate::config::Config::mycall_base(call));
+        self.radio_heard.insert(full, port);
+        if !base.is_empty() {
+            self.radio_heard.insert(base, port);
+        }
+    }
+
+    fn dest_on_mqtt(&self, call: &str) -> bool {
+        let full = topic_call(call);
+        let base = topic_call(crate::config::Config::mycall_base(call));
+        if self.mqtt_stations.contains(&full) || self.mqtt_stations.contains(&base) {
+            return true;
+        }
+        self.mheard.entries.iter().any(|entry| {
+            entry.listed()
+                && entry.port == Some(MQTT_PORT)
+                && (topic_call(&entry.call) == full || mqtt::base_call(&entry.call) == base)
+        })
+    }
+
+    fn radio_port_of(&self, call: &str) -> Option<u8> {
+        let full = topic_call(call);
+        let base = topic_call(crate::config::Config::mycall_base(call));
+        let port = self
+            .radio_heard
+            .get(&full)
+            .or_else(|| self.radio_heard.get(&base))
+            .copied()?;
+        let accepts = match self.cfg.tnc.protocol_kind() {
+            HostProtocol::Kiss | HostProtocol::Baycom => true,
+            HostProtocol::Tfpcx => self.cfg.tnc.kiss_logical_ports().contains(&port),
+            HostProtocol::Wa8ded => false,
+        };
+        accepts.then_some(port)
+    }
+
+    fn remember_frame(&mut self, raw: &[u8]) {
+        let now = Instant::now();
+        self.mqtt_recent
+            .retain(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(8));
+        self.mqtt_recent.push_back((frame_mark(raw), now));
+        while self.mqtt_recent.len() > 64 {
+            self.mqtt_recent.pop_front();
+        }
+    }
+
+    fn saw_frame(&self, raw: &[u8]) -> bool {
+        let mark = frame_mark(raw);
+        self.mqtt_recent.iter().any(|(have, _)| *have == mark)
+    }
+
+    fn bridge_radio_frame(&mut self, frame: &Ax25Frame, raw: &[u8], port: u8) {
+        if port == MQTT_PORT || !self.mqtt_up() || self.saw_frame(raw) {
+            return;
+        }
+        let Some(bytes) =
+            relay_toward_mqtt(raw, &self.own_air_calls(), self.dest_on_mqtt(&frame.dest))
+        else {
+            return;
+        };
+        self.remember_frame(&bytes);
+        if let Some(tx) = &self.mqtt_cmd {
+            let _ = tx.try_send(MqttCmd::Bridge(bytes));
+        }
+    }
+
+    fn bridge_mqtt_frame(&mut self, raw: &[u8]) {
+        if !self.mqtt_up() || self.saw_frame(raw) {
+            return;
+        }
+        let Some(bytes) = relay_toward_radio(raw, &self.own_air_calls()) else {
+            return;
+        };
+        let Some(frame) = ax25::parse_frame(&bytes) else {
+            return;
+        };
+        let Some(port) = self.radio_port_of(&frame.dest) else {
+            return;
+        };
+        self.remember_frame(&bytes);
+        let _ = self.cmd_tx.try_send(TncCommand::HostFrame {
+            channel: port,
+            data: bytes,
+        });
     }
 
     /// Digipeater is on and this via list is one we transmitted.
@@ -13161,8 +13628,15 @@ impl GpGuiApp {
             self.status = format!("connect: channel {channel} is unavailable");
             return;
         }
+        // An idle channel takes the radio chosen for this connect. A live
+        // channel keeps the radio it is already using.
+        let port = forced.unwrap_or_else(|| self.cfg.tnc.channel_port(channel));
+        if port == MQTT_PORT && self.mqtt_phase != MqttPhase::On {
+            self.status = "iNet is off".into();
+            return;
+        }
         let pool = self.pool_name(channel);
-        let mut local = self.air_call_for_peer(&pool, dest, Some(channel));
+        let mut local = self.air_call_for_peer(&pool, dest, Some(channel), port);
         if self.software_ax25() && local.eq_ignore_ascii_case(dest) && vias.is_empty() {
             // A local test still needs two distinct AX.25 endpoints.
             let base = cipher::base_call(&local);
@@ -13180,21 +13654,32 @@ impl GpGuiApp {
             };
             local = call;
         }
-        self.adopt_air_call(channel, &local);
         if let Some(slot) = self.channel_radio.get_mut(usize::from(channel)) {
-            *slot = forced;
+            *slot = if port == MQTT_PORT { None } else { forced };
         }
-        let port = self.port_for_channel(channel);
-        self.pin_connect_radio(&local, dest, forced);
-        if !self.configure_sessions()
-            || !self.send_session_command(SessionCommand::Connect {
-                channel,
-                port,
-                local: local.clone(),
-                remote: dest.into(),
-                via: vias.to_vec(),
-            })
-        {
+        self.adopt_air_call(channel, &local);
+        self.pin_connect_radio(&local, dest, if port == MQTT_PORT { None } else { forced });
+        if port == MQTT_PORT {
+            if let Some(slot) = self.channel_link_port.get_mut(usize::from(channel)) {
+                *slot = Some(MQTT_PORT);
+            }
+        }
+        let configured = self.configure_sessions();
+        let sent = self.send_session_command(SessionCommand::Connect {
+            channel,
+            port,
+            local: local.clone(),
+            remote: dest.into(),
+            via: vias.to_vec(),
+        });
+        if port == MQTT_PORT {
+            if !sent {
+                if let Some(slot) = self.channel_link_port.get_mut(usize::from(channel)) {
+                    *slot = None;
+                }
+                return;
+            }
+        } else if !configured || !sent {
             return;
         }
         let idx = usize::from(channel);
@@ -13206,11 +13691,20 @@ impl GpGuiApp {
         self.clear_lock(channel);
         self.session.spy_slot = None;
         self.active = ActivePane::Channel(channel);
-        let where_ = if self.cfg.tnc.protocol_kind() == HostProtocol::Tfpcx {
+        self.push_mqtt_config();
+        let where_ = if port == MQTT_PORT {
+            let face = self.radio_face(port);
             if vias.is_empty() {
-                format!("fm{port}")
+                face
             } else {
-                format!("fm{port} via {}", vias.join(" "))
+                format!("{face} via {}", vias.join(" "))
+            }
+        } else if self.cfg.tnc.protocol_kind() == HostProtocol::Tfpcx {
+            let face = self.radio_face(port);
+            if vias.is_empty() {
+                face
+            } else {
+                format!("{face} via {}", vias.join(" "))
             }
         } else {
             format!("port {port}")
@@ -13274,7 +13768,7 @@ impl GpGuiApp {
     /// `direct`, once picked, drops every digipeater. A typed path is kept
     /// until that happens. Other protocols leave the port unset.
     fn radio_for_connect(&self, dest: &str, vias: Vec<String>) -> (Option<u8>, Vec<String>) {
-        let radios = self.tfpcx_radio_ports();
+        let radios = self.connect_choice_ports();
         if radios.is_empty() {
             return (None, vias);
         }
@@ -13284,6 +13778,7 @@ impl GpGuiApp {
             heard_port,
             &heard_via,
             Some(self.cfg.tnc.kiss_tx_port()),
+            |port| self.radio_face(port),
         );
         let picked = self
             .connect_radio_pick
@@ -13597,7 +14092,7 @@ impl GpGuiApp {
             }
             let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.add_space(6.0);
-            let radios = self.tfpcx_radio_ports();
+            let radios = self.connect_choice_ports();
             let call_key = connect_call_key(&self.session.connect_edit);
             let (heard_port, heard_via) = self.heard_path(&call_key);
             let (choices, default_index) = connect_radio_choices(
@@ -13605,6 +14100,7 @@ impl GpGuiApp {
                 heard_port,
                 &heard_via,
                 Some(self.cfg.tnc.kiss_tx_port()),
+                |port| self.radio_face(port),
             );
             let mut picked = None;
             if !choices.is_empty() {
@@ -14891,7 +15387,7 @@ fn mheard_sheet_cols(total: f32, show_port: bool, cell_w: f32) -> Vec<HeardSheet
         &[
             ("date", "Date", 10.0),
             ("time", "Time", 5.0),
-            ("port", "fm", 2.0),
+            ("port", "fm", 4.0),
             ("from", "From", 9.0),
             ("to", "To", 9.0),
             ("packets", "Pckts", 5.0),
@@ -14972,12 +15468,12 @@ fn paint_mheard_sheet_row(
         } else {
             raw.to_string()
         };
-        let align = if col.key == "packets" || col.key == "port" {
+        let align = if col.key == "packets" {
             egui::Align2::RIGHT_CENTER
         } else {
             egui::Align2::LEFT_CENTER
         };
-        let pos = if col.key == "packets" || col.key == "port" {
+        let pos = if col.key == "packets" {
             Pos2::new(cell.right() - 4.0, cell.center().y)
         } else {
             Pos2::new(cell.left() + 4.0, cell.center().y)
@@ -15065,6 +15561,36 @@ fn clip_sheet_cell(text: &str, width: f32, font: &FontId, painter: &egui::Painte
     }
 }
 
+/// MHeard sheet cell. A custom name replaces the port number. Port 0 stays blank.
+fn sheet_port_label(tnc: &crate::config::TncConfig, port: Option<u8>) -> String {
+    let Some(port) = port else {
+        return String::new();
+    };
+    if port == MQTT_PORT {
+        return MQTT_NAME.into();
+    }
+    if let Some(alias) = tnc.monitor_alias(port) {
+        return alias.to_string();
+    }
+    if port > 0 {
+        port.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Modem name: letters and digits, four at most. Empty stays empty so the hint can show `fm`.
+fn clip_link_alias(text: &mut String) {
+    let next: String = text
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(4)
+        .collect();
+    if *text != next {
+        *text = next;
+    }
+}
+
 /// Keep the startup locator to eight Maidenhead characters.
 fn clip_locator_edit(text: &mut String) {
     let next: String = text
@@ -15130,6 +15656,40 @@ fn modem_faces(cfg: &Config) -> Vec<ModemFace> {
 
 fn modem_badge_w(label: &str) -> f32 {
     (label.len() as f32 * 8.0 + 16.0).clamp(52.0, 88.0)
+}
+
+fn paint_mqtt_badge(ui: &mut Ui, cell: Rect, connected: bool) -> bool {
+    let resp = ui.interact(
+        cell,
+        ui.id().with("sess-mqtt"),
+        Sense {
+            click: true,
+            drag: false,
+            focusable: false,
+        },
+    );
+    let fill = if connected { VGA_GREEN } else { VGA_GRAY };
+    let painter = ui.painter();
+    painter.rect_filled(cell, 0.0, fill);
+    // Grey stays raised, including while the broker is still answering.
+    // Sunken only after ConnAck, same as a lit session button.
+    paint_bevel(painter, cell, connected);
+    painter.text(
+        cell.center() - Vec2::new(0.0, 1.0),
+        egui::Align2::CENTER_CENTER,
+        MQTT_NAME,
+        FontId::proportional(11.0),
+        Color32::BLACK,
+    );
+    resp.clicked()
+}
+
+fn frame_mark(raw: &[u8]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    raw.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn paint_modem_badge(
@@ -15321,6 +15881,14 @@ fn radio_link_forms(
             } else {
                 link.tcp_port.to_string()
             },
+            alias: {
+                let alias = crate::config::normalize_link_alias(&link.alias);
+                if crate::config::link_alias_is_default(&alias) {
+                    "fm".into()
+                } else {
+                    alias
+                }
+            },
         })
         .collect();
     if forms.is_empty() {
@@ -15332,6 +15900,7 @@ fn radio_link_forms(
             baud,
             host: host.to_string(),
             tcp_port: tcp_port.to_string(),
+            alias: "fm".into(),
         });
     }
     while forms.len() < 3 {
@@ -15343,6 +15912,7 @@ fn radio_link_forms(
             baud,
             host: host.to_string(),
             tcp_port: tcp_port.to_string(),
+            alias: "fm".into(),
         });
     }
     forms
@@ -16875,17 +17445,19 @@ struct ConnectRadio {
     direct: bool,
 }
 
-/// Radios `fm0` … `fmN`, plus `direct`.
+/// Radios `fm0` … `fmN` (or the modem name), plus `direct`.
 ///
 /// The default is the radio (and digipeater path) we last heard `call` on.
 /// `direct` stays available so a station heard via a digipeater can still be
 /// called with an empty path. `prefer` is the radio used for `direct` when
-/// the station has not been heard.
+/// the station has not been heard. `name` is `fm{port}` unless that modem
+/// has a monitor name.
 fn connect_radio_choices(
     ports: &[u8],
     heard_port: Option<u8>,
     heard_via: &[String],
     prefer: Option<u8>,
+    mut name: impl FnMut(u8) -> String,
 ) -> (Vec<ConnectRadio>, usize) {
     if ports.is_empty() {
         return (Vec::new(), 0);
@@ -16907,10 +17479,11 @@ fn connect_radio_choices(
         } else {
             Vec::new()
         };
+        let face = name(port);
         let label = if via.is_empty() {
-            format!("fm{port}")
+            face
         } else {
-            format!("fm{port} via {}", via.join(" "))
+            format!("{face} via {}", via.join(" "))
         };
         choices.push(ConnectRadio {
             label,
@@ -16973,7 +17546,9 @@ mod input_tests {
     #[test]
     fn connect_radio_defaults_to_the_last_heard_path_and_keeps_direct() {
         let (choices, default) =
-            connect_radio_choices(&[0, 2], Some(2), &["DB0FN".into()], Some(0));
+            connect_radio_choices(&[0, 2], Some(2), &["DB0FN".into()], Some(0), |port| {
+                format!("fm{port}")
+            });
         assert_eq!(choices[0].label, "direct");
         assert_eq!(choices[0].port, 2);
         assert!(choices[0].via.is_empty());
@@ -16983,12 +17558,14 @@ mod input_tests {
         assert_eq!(choices[2].via, vec!["DB0FN".to_string()]);
         assert_eq!(default, 2);
 
-        let (direct, default) = connect_radio_choices(&[0, 1], Some(0), &[], Some(1));
+        let (direct, default) =
+            connect_radio_choices(&[0, 1], Some(0), &[], Some(1), |port| format!("fm{port}"));
         assert_eq!(default, 1);
         assert_eq!(direct[default].label, "fm0");
         assert!(direct[0].direct);
 
-        let (unheard, default) = connect_radio_choices(&[1, 3], None, &[], Some(3));
+        let (unheard, default) =
+            connect_radio_choices(&[1, 3], None, &[], Some(3), |port| format!("fm{port}"));
         assert_eq!(default, 0);
         assert_eq!(unheard[0].port, 3);
         assert_eq!(
@@ -17016,6 +17593,74 @@ mod input_tests {
         assert!(!outgoing_digipeat(false, "NL0MSK", &["NL0MSK".into()]));
         assert!(!outgoing_digipeat(true, "NL0MSK", &["DB0FN".into()]));
         assert_eq!(connect_call_key("n1you via db0fn"), "N1YOU");
+    }
+
+    #[test]
+    fn connect_on_another_radio_keeps_the_live_link_and_the_same_call() {
+        with_offline_app("kiss", |app, rx, _| {
+            app.cfg.station.mycall[0] = "NL0MSK".into();
+            app.channel_peer[1] = Some("NL0AS".into());
+            app.channel_link_port[1] = Some(1);
+            app.connect_force_port = Some(2);
+            app.begin_connect(2, "NL0AS", &[], Vec::new());
+
+            let mut configured = None;
+            let mut connect = None;
+            while let Ok(command) = rx.try_recv() {
+                match command {
+                    TncCommand::Session(SessionCommand::Configure(configs)) => {
+                        configured = Some(configs);
+                    }
+                    TncCommand::Session(SessionCommand::Connect {
+                        channel,
+                        port,
+                        local,
+                        remote,
+                        via,
+                    }) => {
+                        connect = Some((channel, port, local, remote, via));
+                    }
+                    _ => {}
+                }
+            }
+            let configs = configured.expect("session configure");
+            let ch1 = configs.iter().find(|c| c.channel == 1).unwrap();
+            let ch2 = configs.iter().find(|c| c.channel == 2).unwrap();
+            assert_eq!((ch1.port, ch1.local.as_str()), (1, "NL0MSK"));
+            assert_eq!((ch2.port, ch2.local.as_str()), (2, "NL0MSK"));
+            assert_eq!(
+                connect,
+                Some((2, 2, "NL0MSK".into(), "NL0AS".into(), Vec::new()))
+            );
+        });
+    }
+
+    #[test]
+    fn connect_on_the_same_radio_still_takes_the_next_ssid() {
+        with_offline_app("kiss", |app, rx, _| {
+            app.cfg.station.mycall[0] = "NL0MSK".into();
+            app.channel_peer[1] = Some("NL0AS".into());
+            app.channel_link_port[1] = Some(1);
+            app.connect_force_port = Some(1);
+            app.begin_connect(2, "NL0AS", &[], Vec::new());
+
+            let mut ch1_ports = Vec::new();
+            let mut connect_local = None;
+            while let Ok(command) = rx.try_recv() {
+                match command {
+                    TncCommand::Session(SessionCommand::Configure(configs)) => {
+                        let ch1 = configs.iter().find(|c| c.channel == 1).unwrap();
+                        ch1_ports.push((ch1.port, ch1.local.clone()));
+                    }
+                    TncCommand::Session(SessionCommand::Connect { local, port, .. }) => {
+                        connect_local = Some((port, local));
+                    }
+                    _ => {}
+                }
+            }
+            assert!(ch1_ports.iter().all(|row| row == &(1, "NL0MSK".into())));
+            assert_eq!(connect_local, Some((1, "NL0MSK-1".into())));
+        });
     }
 
     #[test]
@@ -18117,7 +18762,7 @@ mod input_tests {
                 assert!(app.pads[0]
                     .lines
                     .iter()
-                    .any(|line| line.text.starts_with("fm12 ")));
+                    .any(|line| line.text.starts_with("iNET ")));
                 assert_eq!(app.pads[1].lines.len(), channel_rows);
                 assert!(commands.try_recv().is_err());
 
@@ -18326,7 +18971,8 @@ mod input_tests {
             app.submit();
             let sent = sent_payloads(rx);
             assert!(
-                sent.iter().any(|data| data.windows(6).any(|w| w == b"<GPNG>")),
+                sent.iter()
+                    .any(|data| data.windows(6).any(|w| w == b"<GPNG>")),
                 "channel //VERSION should answer, got {sent:?}"
             );
             assert!(

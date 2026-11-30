@@ -23,6 +23,7 @@ use crate::config::{clip_beacon, BeaconConfig, BEACON_FILE_MAX, BEACON_TEXT_MAX}
 use crate::remote::gpi;
 use crate::remote::macros::{self, MacroContext};
 use crate::tnc::ax25;
+use crate::tnc::mqtt::{self, MqttCmd, MQTT_NAME, MQTT_PORT};
 use crate::tnc::{SessionCommand, TncCommand};
 
 /// Values the paint loop copies in. The thread reads a clone and does not
@@ -42,6 +43,8 @@ pub struct BeaconSnap {
     pub qrg: String,
     pub version: String,
     pub cmd_tx: mpsc::Sender<TncCommand>,
+    /// MQTT radio, when the session-bar button is on. Beacons go out there too.
+    pub mqtt: Option<mpsc::Sender<MqttCmd>>,
     /// `data/MAIL`. Read when a beacon goes out, so a closed window still
     /// sees mail that arrived since the last paint.
     pub mail_dir: PathBuf,
@@ -188,8 +191,8 @@ enum Attempt {
 
 /// Send once even when the periodic beacon is disabled.
 pub fn send_now(snap: &BeaconSnap) -> String {
-    if !snap.kiss && !snap.wa8ded {
-        return "Manual beacon requires KISS or WA8DED".into();
+    if !snap.kiss && !snap.wa8ded && snap.mqtt.is_none() {
+        return format!("Manual beacon requires KISS, WA8DED, or {MQTT_NAME}");
     }
     match transmit(snap) {
         Attempt::Sent(note) | Attempt::Skip(note) => note,
@@ -218,7 +221,7 @@ fn transmit(snap: &BeaconSnap) -> Attempt {
     let mut failed = false;
     if snap.kiss {
         if snap.ports.is_empty() {
-            if !snap.wa8ded {
+            if !snap.wa8ded && snap.mqtt.is_none() {
                 return Attempt::Skip("Beacon has no KISS port".into());
             }
             failed = true;
@@ -237,6 +240,12 @@ fn transmit(snap: &BeaconSnap) -> Attempt {
             Err(()) => failed = true,
         }
     }
+    if snap.mqtt.is_some() {
+        match queue_mqtt(snap, &dest, &vias, bytes.clone()) {
+            Ok(()) => queued = true,
+            Err(()) => failed = true,
+        }
+    }
     if !queued {
         return if failed {
             Attempt::Retry
@@ -244,18 +253,19 @@ fn transmit(snap: &BeaconSnap) -> Attempt {
             Attempt::Skip("Beacon is empty".into())
         };
     }
-    let where_to = ax25::unproto_to(&dest, &vias);
-    let where_to = if snap.ports.len() > 1 {
+    let mut where_to = ax25::unproto_to(&dest, &vias);
+    if snap.ports.len() > 1 {
         let list = snap
             .ports
             .iter()
             .map(u8::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        format!("{where_to} ports {list}")
-    } else {
-        where_to
-    };
+        where_to = format!("{where_to} ports {list}");
+    }
+    if snap.mqtt.is_some() {
+        where_to = format!("{where_to} {MQTT_NAME}");
+    }
     let note = match queue_mail_beacon(snap, &dest, &vias) {
         MailSend::None => format!("beacon {} {}", snap.my_call, where_to),
         MailSend::Sent(line) => format!("beacon {} {}; {line}", snap.my_call, where_to),
@@ -278,6 +288,20 @@ fn transmit(snap: &BeaconSnap) -> Attempt {
 
 /// One UI frame, queued for every KISS port on this station. A single serial
 /// or TCP modem has one port. TFPCX names each serial port and each TCP port.
+fn queue_mqtt(snap: &BeaconSnap, dest: &str, vias: &[String], data: Vec<u8>) -> Result<(), ()> {
+    let Some(tx) = &snap.mqtt else {
+        return Ok(());
+    };
+    tx.try_send(mqtt::MqttCmd::Session(SessionCommand::Unproto {
+        port: MQTT_PORT,
+        local: snap.my_call.clone(),
+        remote: dest.to_string(),
+        via: vias.to_vec(),
+        data,
+    }))
+    .map_err(|_| ())
+}
+
 fn queue_broadcast(
     snap: &BeaconSnap,
     dest: &str,
@@ -346,6 +370,12 @@ fn queue_mail_beacon(snap: &BeaconSnap, dest: &str, via: &[String]) -> MailSend 
         }) {
             Ok(()) => sent = true,
             Err(_) => failed = true,
+        }
+    }
+    if snap.mqtt.is_some() {
+        match queue_mqtt(snap, dest, via, bytes.to_vec()) {
+            Ok(()) => sent = true,
+            Err(()) => failed = true,
         }
     }
     if sent && !failed {
@@ -437,6 +467,7 @@ mod tests {
                 qrg: "145.500".into(),
                 version: "test".into(),
                 cmd_tx,
+                mqtt: None,
                 mail_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
             },
             rx,
@@ -482,7 +513,10 @@ mod tests {
         let (mut snap, mut rx) = snapshot();
         snap.kiss = false;
         snap.wa8ded = false;
-        assert_eq!(send_now(&snap), "Manual beacon requires KISS or WA8DED");
+        assert_eq!(
+            send_now(&snap),
+            "Manual beacon requires KISS, WA8DED, or iNET"
+        );
         assert!(rx.try_recv().is_err());
         snap.kiss = true;
         snap.beacon.text.clear();

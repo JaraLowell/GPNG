@@ -104,6 +104,8 @@ pub struct Config {
     pub buffers: BufferConfig,
     pub paths: PathConfig,
     pub tnc: TncConfig,
+    /// Extra radio on MQTT topic `GPng/{callsign}`. Plain TCP, no TLS.
+    pub mqtt: MqttConfig,
     pub colors: ColorConfig,
     pub beacon: BeaconConfig,
     pub print: PrintConfig,
@@ -120,6 +122,7 @@ impl Default for Config {
             buffers: BufferConfig::default(),
             paths: PathConfig::default(),
             tnc: TncConfig::default(),
+            mqtt: MqttConfig::default(),
             colors: ColorConfig::default(),
             beacon: BeaconConfig::default(),
             print: PrintConfig::default(),
@@ -170,6 +173,16 @@ impl Config {
                 tracing::warn!(
                     "config {key} cannot be read by this version — using the built-in default"
                 );
+            }
+            let store_aliases = links_missing_alias(&opened);
+            if store_aliases {
+                if let Err(err) =
+                    put_key(path, "tnc", "links", &links_toml(&upgraded.cfg.tnc.links))
+                {
+                    tracing::warn!("could not store modem names in {}: {err}", path.display());
+                } else {
+                    tracing::info!("stored modem names in {}", path.display());
+                }
             }
             upgraded.cfg
         } else {
@@ -778,7 +791,7 @@ impl Config {
         upsert_toml_section(path, "beacon", &body)
     }
 
-    /// Startup radio card: protocol, KISS serial/TCP, COM port, and baud.
+    /// Startup radio card: protocol, KISS serial/TCP, COM port, baud, and modem names.
     pub fn persist_radio(&self, path: impl AsRef<Path>) -> Result<(), String> {
         let path = path.as_ref();
         put_key(path, "tnc", "protocol", &toml_string(&self.tnc.protocol))?;
@@ -902,6 +915,29 @@ fn trailing_hash_comment(line: &str) -> &str {
     ""
 }
 
+/// A saved modem with no `alias` still means `fm`, and that default is written back.
+fn links_missing_alias(text: &str) -> bool {
+    let Ok(doc) = toml::from_str::<toml::Value>(text) else {
+        return false;
+    };
+    let Some(links) = doc
+        .get("tnc")
+        .and_then(|tnc| tnc.get("links"))
+        .and_then(|links| links.as_array())
+    else {
+        return false;
+    };
+    links.iter().any(|link| {
+        let Some(table) = link.as_table() else {
+            return false;
+        };
+        match table.get("alias").and_then(|value| value.as_str()) {
+            Some(raw) if !raw.trim().is_empty() => false,
+            _ => true,
+        }
+    })
+}
+
 fn links_toml(links: &[TncLink]) -> String {
     let body = links
         .iter()
@@ -913,13 +949,14 @@ fn links_toml(links: &[TncLink]) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "{{ protocol = {}, ports = [{ports}], transport = {}, serial_port = {}, baud = {}, tcp_host = {}, tcp_port = {} }}",
+                "{{ protocol = {}, ports = [{ports}], transport = {}, serial_port = {}, baud = {}, tcp_host = {}, tcp_port = {}, alias = {} }}",
                 toml_string(&link.protocol),
                 toml_string(&link.transport),
                 toml_string(&link.serial_port),
                 link.baud,
                 toml_string(&link.tcp_host),
                 link.tcp_port,
+                toml_string(&normalize_link_alias(&link.alias)),
             )
         })
         .collect::<Vec<_>>()
@@ -1536,6 +1573,9 @@ pub struct TncLink {
     pub baud: u32,
     pub tcp_host: String,
     pub tcp_port: u16,
+    /// Name shown on the monitor and in `//MHeard`. `fm` keeps `fm` / `fm1`.
+    /// At most four letters or digits (`Lora`, `70cm`, `cb27`).
+    pub alias: String,
 }
 
 impl Default for TncConfig {
@@ -1576,8 +1616,29 @@ impl Default for TncLink {
             baud: 9600,
             tcp_host: "127.0.0.1".into(),
             tcp_port: 8100,
+            alias: "fm".into(),
         }
     }
+}
+
+/// Letters and digits only, at most four. An empty name is the default `fm`.
+pub fn normalize_link_alias(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(4)
+        .collect();
+    if cleaned.is_empty() {
+        "fm".into()
+    } else {
+        cleaned
+    }
+}
+
+/// `fm` in any case still prints the port number. Any other name replaces it.
+pub fn link_alias_is_default(alias: &str) -> bool {
+    let alias = alias.trim();
+    alias.is_empty() || alias.eq_ignore_ascii_case("fm")
 }
 
 impl TncLink {
@@ -1697,6 +1758,27 @@ impl TncConfig {
     /// that heard it.
     pub fn digipeat_to_wa8ded(&self, heard: u8) -> bool {
         self.multi_modem() && self.wa8ded_logical_port().is_some_and(|port| port != heard)
+    }
+
+    /// Monitor name for this radio port, when the modem is not left on `fm`.
+    ///
+    /// The port number itself is unchanged. `None` means the monitor and the
+    /// heard report keep showing that port.
+    pub fn monitor_alias(&self, port: u8) -> Option<&str> {
+        if self.protocol_kind() != HostProtocol::Tfpcx {
+            return None;
+        }
+        let alias = self
+            .links
+            .iter()
+            .find(|link| link.is_enabled() && link.ports.contains(&port))?
+            .alias
+            .as_str();
+        if link_alias_is_default(alias) {
+            None
+        } else {
+            Some(alias)
+        }
     }
 
     /// The single WA8DED logical port, when that link is enabled.
@@ -2096,6 +2178,33 @@ pub struct WindowConfig {
     #[serde(default = "default_window_height")]
     pub height: f32,
     pub maximized: bool,
+}
+
+/// MQTT broker for radio port 12. The socket is plain TCP: no TLS and no websocket.
+///
+/// The station occupies topic `{mount}/{callsign}`. Other GPNG stations subscribe
+/// to `{mount}/+/ax25` and can connect here by callsign.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MqttConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    /// Topic root. The live mount is `{mount}/{callsign}`, default `GPng`.
+    pub mount: String,
+}
+
+impl Default for MqttConfig {
+    fn default() -> Self {
+        Self {
+            host: "mivabe.org".into(),
+            port: 1883,
+            username: "gpngdev".into(),
+            password: "hobbyradio".into(),
+            mount: "GPng".into(),
+        }
+    }
 }
 
 fn default_window_width() -> f32 {
@@ -3078,8 +3187,13 @@ echo = 3
         assert_eq!(cfg.tnc.links[0].serial_port, "COM9");
         assert_eq!(cfg.tnc.links[0].baud, TncLink::default().baud);
         assert_eq!(cfg.tnc.links[0].ports, vec![0]);
+        assert_eq!(cfg.tnc.links[0].alias, "fm");
 
         let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains("alias = \"fm\""),
+            "a modem without a name must gain fm:\n{written}"
+        );
         assert!(written.contains("# keep this comment"));
         assert!(written.contains("remote_language = \"DE\""));
         assert!(written.contains("mycall = [\"DL0ABC\"]"));
@@ -3107,6 +3221,50 @@ echo = 3
         let kept_text = std::fs::read_to_string(&kept).unwrap();
         assert!(kept_text.contains("digipeater = true"));
         assert!(!kept_text.contains("digipeater = false"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn three_modem_names_stay_in_the_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpng-alias-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[tnc]
+protocol = "tfpcx"
+links = [{ protocol = "kiss", ports = [0], transport = "serial", serial_port = "COM7", baud = 19200, tcp_host = "127.0.0.1", tcp_port = 8200, alias = "Lora" }, { protocol = "kiss", ports = [1], transport = "serial", serial_port = "COM6", baud = 9600, tcp_host = "127.0.0.1", tcp_port = 8200 }, { protocol = "kiss", ports = [2], transport = "tcp", serial_port = "COM8", baud = 9600, tcp_host = "192.168.178.193", tcp_port = 8100 }]
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.tnc.links[0].alias, "Lora");
+        assert_eq!(cfg.tnc.links[1].alias, "fm");
+        assert_eq!(cfg.tnc.links[2].alias, "fm");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("alias = \"Lora\""));
+        assert_eq!(written.matches("alias = \"fm\"").count(), 2, "{written}");
+
+        Config::load(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+
+        let mut cfg = Config::load(&path).unwrap();
+        cfg.tnc.links[1].alias = "70cm".into();
+        cfg.tnc.links[2].alias = "cb27".into();
+        cfg.persist_radio(&path).unwrap();
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.tnc.links[0].alias, "Lora");
+        assert_eq!(saved.tnc.links[1].alias, "70cm");
+        assert_eq!(saved.tnc.links[2].alias, "cb27");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -3200,5 +3358,39 @@ mod tfpcx_link_tests {
         cfg.links.pop();
         assert!(!cfg.multi_modem());
         assert!(cfg.digipeat_kiss_ports(0).is_empty());
+    }
+
+    #[test]
+    fn monitor_alias_names_the_modem_and_fm_keeps_the_port() {
+        let mut cfg = TncConfig::default();
+        cfg.protocol = "tfpcx".into();
+        cfg.links = vec![
+            TncLink {
+                protocol: "kiss".into(),
+                ports: vec![0, 1],
+                alias: "Lora".into(),
+                ..TncLink::default()
+            },
+            TncLink {
+                protocol: "kiss".into(),
+                ports: vec![2],
+                alias: "FM".into(),
+                ..TncLink::default()
+            },
+            TncLink {
+                protocol: "off".into(),
+                ports: vec![3],
+                alias: "cb27".into(),
+                ..TncLink::default()
+            },
+        ];
+        assert_eq!(cfg.monitor_alias(0), Some("Lora"));
+        assert_eq!(cfg.monitor_alias(1), Some("Lora"));
+        assert_eq!(cfg.monitor_alias(2), None);
+        assert_eq!(cfg.monitor_alias(3), None);
+        assert_eq!(normalize_link_alias(" 70 cm!"), "70cm");
+        assert_eq!(normalize_link_alias(""), "fm");
+        assert!(link_alias_is_default("FM"));
+        assert!(!link_alias_is_default("70cm"));
     }
 }

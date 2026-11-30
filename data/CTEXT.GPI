@@ -1,6 +1,3 @@
-GPNG V%v: %c logon %d at %t %z
-
-Welcome to %Y Packet Terminal, Channel %k
-
+GPNG V%v: Welcome to %Y Packet Terminal, Channel %k
 Hello %n, for help type //H or //RUN for remote programs.
 %>

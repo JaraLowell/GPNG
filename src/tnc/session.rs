@@ -1424,6 +1424,41 @@ mod tests {
     }
 
     #[test]
+    fn acknowledgement_before_the_write_resets_and_after_it_stands() {
+        let now = Instant::now();
+        let mut e = setup(&[(1, 12, "NL0MSK")]);
+        connect(&mut e, 1, 12, "NL5AS", now);
+        let out = e.command(
+            SessionCommand::Send {
+                channel: 1,
+                data: b"rawr".to_vec(),
+                id: Some(1),
+            },
+            now,
+        );
+        assert_eq!(frames(&out)[0].1.kind, Ax25FrameType::Info);
+        let early = e.receive(12, &ax25::build_rr("NL0MSK", "NL5AS", 1, false, false), now);
+        assert!(events(&early).iter().any(|event| matches!(
+            event,
+            SessionEvent::Reset { reason, .. } if reason == "invalid acknowledgement sequence"
+        )));
+        written(&mut e, &early, now);
+        let joined = e.receive(12, &ax25::build_ua("NL0MSK", "NL5AS", true), now);
+        assert!(events(&joined)
+            .iter()
+            .any(|event| matches!(event, SessionEvent::Connected { .. })));
+        send(&mut e, 1, 2, now);
+        let out = e.receive(12, &ax25::build_rr("NL0MSK", "NL5AS", 1, false, false), now);
+        assert!(events(&out).iter().any(|event| matches!(
+            event,
+            SessionEvent::Acknowledged { channel: 1, id: 2 }
+        )));
+        assert!(!events(&out)
+            .iter()
+            .any(|event| matches!(event, SessionEvent::Reset { .. })));
+    }
+
+    #[test]
     fn session_retry_clock_and_unack_start_after_the_modem_write() {
         let now = Instant::now();
         let mut e = setup(&[(1, 0, "N0ME")]);
@@ -1504,6 +1539,80 @@ mod tests {
             .iter()
             .all(|event| !matches!(event, SessionEvent::Connected { channel: 2, .. })));
         assert!(!engine.links.contains_key(&2));
+    }
+
+    #[test]
+    fn second_radio_to_the_same_station_keeps_the_live_port() {
+        let now = Instant::now();
+        let mut engine = setup(&[(1, 0, "NL0MSK"), (2, 0, "NL0MSK")]);
+        engine.listen_on_every_kiss_port();
+        let sabm = ax25::build_sabm("NL0MSK", "NL0AS");
+        let out = engine.receive(1, &sabm, now);
+        assert!(matches!(
+            events(&out).as_slice(),
+            [SessionEvent::Connected {
+                channel: 1,
+                port: 1,
+                ..
+            }]
+        ));
+
+        // The channel is still configured for radio 0. Rewriting that while
+        // the link is up on radio 1 is the first of the two refusals.
+        let moved = engine.command(
+            SessionCommand::Configure(vec![
+                ChannelConfig {
+                    channel: 1,
+                    port: 0,
+                    local: "NL0MSK".into(),
+                },
+                ChannelConfig {
+                    channel: 2,
+                    port: 2,
+                    local: "NL0MSK".into(),
+                },
+            ]),
+            now,
+        );
+        assert!(matches!(
+            events(&moved).as_slice(),
+            [SessionEvent::Error { reason, .. }]
+                if reason.contains("disconnect before changing its callsign or radio port")
+        ));
+
+        let kept = engine.command(
+            SessionCommand::Configure(vec![
+                ChannelConfig {
+                    channel: 1,
+                    port: 1,
+                    local: "NL0MSK".into(),
+                },
+                ChannelConfig {
+                    channel: 2,
+                    port: 2,
+                    local: "NL0MSK".into(),
+                },
+            ]),
+            now,
+        );
+        assert!(events(&kept).is_empty());
+        let out = engine.command(
+            SessionCommand::Connect {
+                channel: 2,
+                port: 2,
+                local: "NL0MSK".into(),
+                remote: "NL0AS".into(),
+                via: Vec::new(),
+            },
+            now,
+        );
+        assert!(events(&out)
+            .iter()
+            .all(|event| !matches!(event, SessionEvent::Error { .. })));
+        assert_eq!(frames(&out)[0].0, 2);
+        assert_eq!(frames(&out)[0].1.kind, Ax25FrameType::Sabm);
+        assert_eq!(frames(&out)[0].1.src, "NL0MSK");
+        assert_eq!(frames(&out)[0].1.dest, "NL0AS");
     }
 
     #[test]

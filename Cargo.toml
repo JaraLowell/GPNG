@@ -1,6 +1,6 @@
 [package]
 name = "graphic-packet"
-version = "2.0.3"
+version = "2.0.4"
 edition = "2021"
 description = "Graphic Packet NG — modern rewrite of Graphic Packet (GP), the classic AX.25 terminal by Ulf Saran (DH1DAE)"
 license = "MIT OR Apache-2.0"
@@ -71,6 +71,8 @@ crossterm = "0.28"
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 ax25 = "0.4.0"
 socket2 = { version = "0.6", features = ["all"] }
+# Plain TCP MQTT. Default features pull in rustls; this broker has no TLS.
+rumqttc = { version = "0.24", default-features = false }
 
 [patch.crates-io]
 # Preserve Windows character messages generated when an Alt code is released.

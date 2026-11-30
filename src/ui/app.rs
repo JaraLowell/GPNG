@@ -278,6 +278,7 @@ impl UiApp {
                         qrg,
                         version: crate::version::APP_VERSION.into(),
                         cmd_tx: cmd_tx.clone(),
+                        mqtt: None,
                         mail_dir: crate::remote::mail::mail_dir(),
                     });
                 }

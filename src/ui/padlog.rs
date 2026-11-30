@@ -4,11 +4,12 @@
 //! `monitor.txt`, `ch01.txt`…, `spy01.txt`…, `bbs.txt`, `box.txt`.
 //!
 //! Channel, BBS, and Box-List rows: green is what we sent, white is what
-//! we received. The monitor paints every `fm … to …` header in the output
-//! window's foreground and the payload in its inverse colour, send and
-//! receive alike. Those two colours are applied when the pad is drawn, so
-//! a setup change recolours the lines already on screen. Orange System
-//! lines are never written.
+//! we received. On the monitor, every payload uses the inverse colour.
+//! A received `fm … to …` header uses the foreground colour. A header we
+//! sent uses Info / Error, so a transmission stands apart from what
+//! arrived. Those colours are applied when the pad is drawn, so a setup
+//! change recolours the lines already on screen. Orange System lines are
+//! never written.
 //!
 //! Record format: `W|text` (own) or `G|text` (incoming).
 
@@ -295,8 +296,8 @@ impl TextPad {
     }
 
     /// Monitor pad drawn with the output-window colours.
-    /// `header` is Foreground (`fm … to …`). `payload` is Inverse.
-    /// `info` is Info / Error (TNC, COM, warnings, "Local call set to").
+    /// `header` is Foreground for a received `fm … to …`. `payload` is Inverse
+    /// for every payload. `info` is Info / Error: warnings, and a header we sent.
     pub fn layout_job_monitor(
         &self,
         columns: usize,
@@ -442,6 +443,14 @@ impl TextPad {
             } else {
                 0
             };
+            // A header we sent is Info / Error. Its payload stays Inverse, the
+            // same as a received payload. Channel pads have no monitor colours.
+            let line_colors = match (monitor_colors, line.kind) {
+                (Some((_, payload)), PadKind::Own) => {
+                    system_color.map(|info| (info, payload)).or(monitor_colors)
+                }
+                _ => monitor_colors,
+            };
             let shifted;
             let text = if umlaut {
                 shifted = crate::ui::editor::show_channel_text(&line.text, true);
@@ -450,12 +459,12 @@ impl TextPad {
                 line.text.as_str()
             };
             let shifted_runs;
-            let runs = if umlaut || monitor_colors.is_some() {
+            let runs = if umlaut || line_colors.is_some() {
                 shifted_runs = line
                     .runs
                     .iter()
                     .map(|run| {
-                        let color = match monitor_colors {
+                        let color = match line_colors {
                             Some((header, payload)) => match run.ansi {
                                 Some(style) => style.paint(payload),
                                 None => monitor_paint_color(run.color, header, payload),
@@ -482,7 +491,7 @@ impl TextPad {
             } else {
                 monitor_color(text)
             };
-            let base = match monitor_colors {
+            let base = match line_colors {
                 Some((header, payload)) => monitor_paint_color(base, header, payload),
                 None => base,
             };
@@ -1130,5 +1139,36 @@ mod tests {
             rebuilt.extend(chars[link.start..link.end].iter().copied());
         }
         assert_eq!(rebuilt, "https://github.com/JaraLowell/GPNG/releases");
+    }
+
+    #[test]
+    fn monitor_outgoing_is_the_info_color_and_incoming_keeps_its_roles() {
+        let mut pad = TextPad::new(8);
+        pad.push_monitor(PadKind::Incoming, "fm1 14:30 N1YOU to CQ ctl UI");
+        pad.push_monitor(PadKind::Incoming, "   heard");
+        pad.push_monitor(PadKind::Own, "fm1 14:30 ME to CQ ctl UI");
+        pad.push_monitor(PadKind::Own, "   sent");
+        let header = Color32::from_rgb(10, 20, 30);
+        let payload = Color32::from_rgb(40, 50, 60);
+        let info = Color32::from_rgb(70, 80, 90);
+        let job = pad.layout_job_monitor(80, header, payload, info, PAD_FONT_SIZE);
+        assert_eq!(color_of(&job, "N1YOU"), header);
+        assert_eq!(color_of(&job, "heard"), payload);
+        assert_eq!(color_of(&job, "ME"), info);
+        assert_eq!(color_of(&job, "sent"), payload);
+    }
+
+    fn color_of(job: &LayoutJob, needle: &str) -> Color32 {
+        let start = job
+            .text
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle}"));
+        let end = start + needle.len();
+        job.sections
+            .iter()
+            .find(|section| section.byte_range.start <= start && end <= section.byte_range.end)
+            .unwrap_or_else(|| panic!("{needle} has no section"))
+            .format
+            .color
     }
 }

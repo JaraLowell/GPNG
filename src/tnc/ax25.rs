@@ -99,12 +99,21 @@ pub fn monitor_ctl_line(
     format!("fm {src} to {dest}{via} ctl {ctl}")
 }
 
-/// `fm CALL…` or `fm2 CALL…`. The head includes the separator space.
+/// `fm CALL…`, `fm2 CALL…`, or a radio name such as `Lora CALL…`.
+/// The head includes the separator space.
 ///
 /// Digits glued to `fm` are the KISS port. Port 0 is written `fm` plus one
 /// extra space, so `fm  HH:MM` lines up with `fm1 HH:MM`. That pad stays in
 /// the head. A following `HH:MM` is the clock, not a port number.
+///
+/// A custom modem name is 1–4 letters or digits, padded out to four columns
+/// plus one space (`Lora `, `cb   `), and only when the rest of the line is
+/// a monitor header (`CALL to DEST … ctl …`).
 pub fn split_monitor_fm(line: &str) -> Option<(&str, &str)> {
+    split_fm_port_tag(line).or_else(|| split_alias_tag(line))
+}
+
+fn split_fm_port_tag(line: &str) -> Option<(&str, &str)> {
     let rest = line.trim_start();
     let b = rest.as_bytes();
     if b.len() < 3 || !b[..2].eq_ignore_ascii_case(b"fm") {
@@ -129,6 +138,59 @@ pub fn split_monitor_fm(line: &str) -> Option<(&str, &str)> {
     Some((&line[..head_end], &line[head_end..]))
 }
 
+/// `Lora 14:30 SRC to DEST ctl …` or `cb   SRC to DEST ctl …`.
+fn split_alias_tag(line: &str) -> Option<(&str, &str)> {
+    let rest = line.trim_start();
+    let b = rest.as_bytes();
+    if b.is_empty() || !b[0].is_ascii_alphanumeric() {
+        return None;
+    }
+    if b.len() >= 2 && b[..2].eq_ignore_ascii_case(b"fm") {
+        return None;
+    }
+    let mut i = 0;
+    while i < b.len() && i < 4 && b[i].is_ascii_alphanumeric() {
+        i += 1;
+    }
+    if i == 0 || b.get(i).is_some_and(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let spaces = 4 - i + 1;
+    if b.len() < i + spaces || !b[i..i + spaces].iter().all(|c| *c == b' ') {
+        return None;
+    }
+    let tail = &rest[i + spaces..];
+    if !alias_tail_is_header(tail) {
+        return None;
+    }
+    let head_end = line.len() - rest.len() + i + spaces;
+    Some((&line[..head_end], &line[head_end..]))
+}
+
+fn alias_tail_is_header(tail: &str) -> bool {
+    let mut tokens = tail.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    let call = if is_hhmm(first) {
+        let Some(call) = tokens.next() else {
+            return false;
+        };
+        call
+    } else {
+        first
+    };
+    if call.len() > 9 || !call.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return false;
+    }
+    tokens
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("to"))
+        && tail
+            .split_whitespace()
+            .any(|word| word.eq_ignore_ascii_case("ctl"))
+}
+
 /// Port 0 becomes `fm  CALL` (the missing digit is a space). Any other KISS
 /// port becomes `fm2 CALL`.
 pub fn tag_kiss_port(line: &str, port: u8) -> String {
@@ -136,7 +198,7 @@ pub fn tag_kiss_port(line: &str, port: u8) -> String {
         return line.to_string();
     };
     let word = head.trim();
-    if word.len() != 2 {
+    if !word.eq_ignore_ascii_case("fm") {
         return line.to_string();
     }
     let lead_len = head.len() - head.trim_start().len();
@@ -160,6 +222,45 @@ pub fn insert_monitor_time(line: &str, hhmm: &str) -> String {
         return line.to_string();
     }
     format!("{head}{hhmm} {tail}")
+}
+
+/// Show `alias` in place of `fm` / `fmN` on a monitor header.
+///
+/// `fm` (any case) is the default and the line is returned unchanged, port
+/// digit included. Any other name is four columns then a space, so
+/// `Lora 14:30` lines up with `70cm 14:30` and `cb   14:30`. The port number
+/// stays in the session; this only changes the text on screen.
+pub fn apply_monitor_alias(line: &str, alias: &str) -> String {
+    let alias = clip_monitor_alias(alias);
+    if monitor_alias_is_default(&alias) {
+        return line.to_string();
+    }
+    let Some((head, tail)) = split_monitor_fm(line) else {
+        return line.to_string();
+    };
+    let word = head.trim();
+    let digits = word.get(2..).unwrap_or("");
+    if word.len() < 2
+        || !word.as_bytes()[..2].eq_ignore_ascii_case(b"fm")
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return line.to_string();
+    }
+    let lead_len = head.len() - head.trim_start().len();
+    let lead = &head[..lead_len];
+    format!("{lead}{alias:<4} {tail}")
+}
+
+fn clip_monitor_alias(alias: &str) -> String {
+    alias
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(4)
+        .collect()
+}
+
+fn monitor_alias_is_default(alias: &str) -> bool {
+    alias.is_empty() || alias.eq_ignore_ascii_case("fm")
 }
 
 fn is_hhmm(token: &str) -> bool {
@@ -910,6 +1011,27 @@ mod tests {
         );
         assert_eq!(stamped_plain.find("14:30"), stamped_numbered.find("14:30"));
         assert_eq!(insert_monitor_time(&stamped_plain, "14:31"), stamped_plain);
+    }
+
+    #[test]
+    fn monitor_alias_replaces_the_port_and_lines_the_time_up() {
+        let line = "fm NL1MSK to NL1AS ctl RR1v";
+        let port0 = insert_monitor_time(&tag_kiss_port(line, 0), "14:30");
+        let port1 = insert_monitor_time(&tag_kiss_port(line, 1), "14:30");
+        assert_eq!(apply_monitor_alias(&port1, "fm"), port1);
+        assert_eq!(apply_monitor_alias(&port1, "FM"), port1);
+        let lora = apply_monitor_alias(&port1, "Lora");
+        let band = apply_monitor_alias(&port0, "70cm");
+        let cb = apply_monitor_alias(&port1, "cb");
+        assert_eq!(lora, "Lora 14:30 NL1MSK to NL1AS ctl RR1v");
+        assert_eq!(band, "70cm 14:30 NL1MSK to NL1AS ctl RR1v");
+        assert_eq!(cb, "cb   14:30 NL1MSK to NL1AS ctl RR1v");
+        assert_eq!(lora.find("14:30"), band.find("14:30"));
+        assert_eq!(lora.find("14:30"), cb.find("14:30"));
+        assert!(split_monitor_fm(&lora).is_some());
+        assert!(split_monitor_fm(&cb).is_some());
+        assert_eq!(tag_kiss_port(&cb, 3), cb);
+        assert_eq!(apply_monitor_alias(&lora, "70cm"), lora);
     }
 
     fn ui_frame(via: &[&str], info: &[u8]) -> Ax25Frame {

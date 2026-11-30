@@ -290,9 +290,11 @@ impl MheardList {
     /// - a number → that many newest rows (`//mh 50`, `//mh 5`)
     /// - a callsign → that station's row when it is on the list
     ///
-    /// `port_label` turns the stored radio port into `0 Serial-link` or
-    /// `1 TCP-link`. Columns are Callsign, Date, Time (`yyyy/mm/dd hh:mm`),
-    /// Port, and packet count (`12`, `1.2K`, `1.0M`, `1.0B`, `1.0T`).
+    /// `port_label` turns the stored radio port into `0    Serial-link`,
+    /// `1    TCP-link`, or a modem name such as `Lora Serial-link`.
+    /// The name is four columns so `Serial-link` / `TCP-link` stay in line.
+    /// Columns are Callsign, Date, Time (`yyyy/mm/dd hh:mm`), Port, and
+    /// packet count (`12`, `1.2K`, `1.0M`, `1.0B`, `1.0T`).
     pub fn remote_table(
         &self,
         args: &str,
@@ -350,7 +352,36 @@ impl MheardList {
 const REMOTE_CALL_W: usize = 10;
 const REMOTE_DATE_W: usize = 11;
 const REMOTE_TIME_W: usize = 7;
-const REMOTE_PORT_W: usize = 13;
+/// `0    Serial-link` — four columns for the port or the modem name, then the link.
+const REMOTE_PORT_W: usize = 16;
+
+/// Port cell for `//MHeard` / `//mh`.
+///
+/// `fm` (or no name) keeps the port number. Any other name replaces it.
+/// Both are four columns, so `Serial-link` and `TCP-link` start on the same column.
+pub fn remote_port_label(port: Option<u8>, alias: Option<&str>, tcp: bool) -> String {
+    let Some(port) = port else {
+        return "-".into();
+    };
+    let kind = if tcp { "TCP-link" } else { "Serial-link" };
+    let name = alias
+        .map(str::trim)
+        .filter(|alias| !alias.is_empty() && !alias.eq_ignore_ascii_case("fm"))
+        .map(|alias| {
+            let clipped: String = alias
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(4)
+                .collect();
+            if clipped.is_empty() {
+                format!("{port:<4}")
+            } else {
+                format!("{clipped:<4}")
+            }
+        })
+        .unwrap_or_else(|| format!("{port:<4}"));
+    format!("{name} {kind}")
+}
 /// `999.9T` is the longest count, plus one space so it never touches the port.
 const REMOTE_COUNT_W: usize = 7;
 
@@ -640,16 +671,16 @@ mod tests {
     #[test]
     fn remote_table_shows_date_time_port_and_count() {
         let table = sample_list().remote_table("", port_label);
-        let header = " Callsign  Date       Time   Port             Pck";
+        let header = " Callsign  Date       Time   Port                Pck";
         let rule = format!(" {}", "-".repeat(header.len() - 1));
         let expected = [
             header,
             &rule,
-            " NL0MSK    2026/11/21 17:35  0 Serial-link     12",
-            " NL1WNB    2026/11/21 17:35  0 Serial-link    184",
-            " NL0PEL    2026/11/21 17:28  0 Serial-link   1.2K",
-            " NL0AS     2026/11/21 17:17  0 Serial-link     88",
-            " NL1AS     2026/11/21 17:17  1 TCP-link         1",
+            " NL0MSK    2026/11/21 17:35  0 Serial-link        12",
+            " NL1WNB    2026/11/21 17:35  0 Serial-link       184",
+            " NL0PEL    2026/11/21 17:28  0 Serial-link      1.2K",
+            " NL0AS     2026/11/21 17:17  0 Serial-link        88",
+            " NL1AS     2026/11/21 17:17  1 TCP-link            1",
         ]
         .join("\r");
         assert_eq!(table, expected);
@@ -669,6 +700,49 @@ mod tests {
         assert!(one.contains("NL0AS"));
         assert!(!one.contains("NL0MSK"));
         assert!(one.contains("     88"));
+    }
+
+    #[test]
+    fn remote_port_label_aligns_the_alias_with_the_port() {
+        let rows = [
+            remote_port_label(Some(0), None, false),
+            remote_port_label(Some(11), None, false),
+            remote_port_label(Some(1), Some("fm"), true),
+            remote_port_label(Some(2), Some("Lora"), false),
+            remote_port_label(Some(3), Some("70cm"), true),
+            remote_port_label(Some(4), Some("cb"), false),
+        ];
+        assert_eq!(rows[0], "0    Serial-link");
+        assert_eq!(rows[1], "11   Serial-link");
+        assert_eq!(rows[2], "1    TCP-link");
+        assert_eq!(rows[3], "Lora Serial-link");
+        assert_eq!(rows[4], "70cm TCP-link");
+        assert_eq!(rows[5], "cb   Serial-link");
+        let kind = rows[0].find("Serial-link").unwrap();
+        assert_eq!(rows[1].find("Serial-link"), Some(kind));
+        assert_eq!(rows[3].find("Serial-link"), Some(kind));
+        assert_eq!(rows[5].find("Serial-link"), Some(kind));
+        assert_eq!(rows[2].find("TCP-link"), Some(kind));
+        assert_eq!(rows[4].find("TCP-link"), Some(kind));
+
+        let mut list = sample_list();
+        list.entries[0].port = Some(2);
+        let table = list.remote_table("", |port| {
+            let alias = match port {
+                Some(2) => Some("Lora"),
+                Some(1) => Some("70cm"),
+                _ => None,
+            };
+            remote_port_label(port, alias, port == Some(1))
+        });
+        let lines: Vec<&str> = table.split('\r').collect();
+        let width = lines[0].chars().count();
+        for line in &lines {
+            assert_eq!(line.chars().count(), width, "{line}");
+        }
+        assert!(table.contains("Lora"));
+        assert!(table.contains("0    Serial-link"));
+        assert!(table.contains("70cm TCP-link"));
     }
 
     #[test]

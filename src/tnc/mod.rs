@@ -15,6 +15,7 @@
 //!   wa8ded / jhost  → TNC2 NORD><LINK TheFirmware hostmode (JHOST1/JHOST0)
 //!   tfpcx           → switch: up to three KISS or WA8DED plugins
 //!   kiss            → TAPR KISS over serial or TCP (FEND/FESC)
+//!   mqtt            → extra radio, port 12, plain TCP to topic GPng/{callsign}
 //! ```
 
 pub mod ax25;
@@ -24,6 +25,7 @@ mod hostmode;
 mod kiss_ini;
 mod known_hosts;
 mod monitor_filter;
+pub mod mqtt;
 mod payload;
 mod reconnect;
 mod serial;
@@ -358,6 +360,11 @@ impl RadioLink {
 
     pub fn is_open(&self) -> bool {
         self.live.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    /// Runtime that drives the modem task. The MQTT client uses it too.
+    pub fn runtime(&self) -> Handle {
+        self.rt.clone()
     }
 
     /// Start the one configured driver. Call once; a second call is ignored

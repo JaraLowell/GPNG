@@ -80,7 +80,7 @@ allow_color_ansi = true
 
 # Session-bar button state (restored on start; rewritten when you toggle).
 icon_file = "ICONS-A.GP"
-pad_font_size = 18
+pad_font_size = 16
 qrg_text = ""
 [session.chrome]
 qrg_mhz = 27.235
@@ -89,7 +89,7 @@ channel_ctext = ["", "", "", "", "", "", "", "", "", "", ""]
 umlaut = 0
 softscroll = 0
 echo = 2047
-bell = 2046
+bell = 0
 seven_plus = 0
 remote = 2046
 scr_lock = false
@@ -172,7 +172,7 @@ kiss_char_delay_ms = 30
 kiss_line_delay_ms = 300
 kiss_exit_delay_ms = 5000  # settle after RESTART (classic KISSINIT -D exit)
 
-links = [{ protocol = "kiss", ports = [1], transport = "serial", serial_port = "COM7", baud = 19200, tcp_host = "127.0.0.1", tcp_port = 8200 }, { protocol = "kiss", ports = [2], transport = "serial", serial_port = "COM6", baud = 9600, tcp_host = "127.0.0.1", tcp_port = 8200 }, { protocol = "off", ports = [3], transport = "serial", serial_port = "COM8", baud = 9600, tcp_host = "192.168.178.193", tcp_port = 8100 }]
+links = [{ protocol = "kiss", ports = [1], transport = "serial", serial_port = "COM7", baud = 19200, tcp_host = "127.0.0.1", tcp_port = 8200, alias = "CB24" }, { protocol = "kiss", ports = [2], transport = "serial", serial_port = "COM6", baud = 9600, tcp_host = "127.0.0.1", tcp_port = 8200, alias = "70CM" }, { protocol = "off", ports = [3], transport = "serial", serial_port = "COM8", baud = 9600, tcp_host = "192.168.178.193", tcp_port = 8100, alias = "Lora" }]
 channel_ports = []
 kiss_port = 0
 [colors]
@@ -182,10 +182,10 @@ input_foreground = "White"
 input_background = "LightBlue"
 input_invers_attr = "White"
 monitor_foreground = "LightGreen"
-monitor_background = "Blue"
+monitor_background = "Black"
 monitor_infoerror = "Orange"
 connect_foreground = "White"
-connect_background = "DarkGray"
+connect_background = "Black"
 state_background = "Magenta"
 state_foreground = "White"
 state_invers_attr = "White"
@@ -227,9 +227,19 @@ period_minutes = 60
 default_print = [27, 53, 27, 70]
 invers_print = [27, 52, 27, 69]
 
+[mqtt]
+# Plain TCP to the broker. No TLS and no websocket.
+# This station is mounted at topic GPng/{callsign}.
+# AX.25 frames: GPng/{country code}/{callsign}/ax25. Presence: GPng/{callsign}/status.
+host = "mivabe.org"
+port = 1883
+username = "gpngdev"
+password = "hobbyradio"
+mount = "GPng"
+
 [window]
-x = 839
-y = 252
+x = 1298
+y = 68
 width = 1161
 height = 857
 maximized = false
