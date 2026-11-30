@@ -104,6 +104,43 @@ const COMPOSE_FONT_SIZE: f32 = 15.0;
 /// After `//Q` queues QRT, wait at least this long for TX counters before
 /// treating an idle buffer as "already sent" (avoids DISC wiping the queue).
 const QRT_DISC_ARM: Duration = Duration::from_millis(400);
+/// Monitor column for a frame that left on every radio, including iNET when it is up.
+const ALL_RADIOS: u8 = 255;
+
+/// One outgoing frame and the radios it has been written to so far.
+struct OwnTx {
+    frame: Vec<u8>,
+    ports: Vec<u8>,
+    /// When the latest radio reported this copy. The next modem is given this long to join.
+    last: Instant,
+}
+
+/// Same packet, even when one copy was built on the radio and one on iNET.
+fn same_outgoing(left: &[u8], right: &[u8]) -> bool {
+    match (ax25::parse_frame(left), ax25::parse_frame(right)) {
+        (Some(left), Some(right)) => {
+            left.kind == right.kind
+                && left.src == right.src
+                && left.dest == right.dest
+                && left.via_labels() == right.via_labels()
+                && left.info == right.info
+        }
+        _ => left == right,
+    }
+}
+
+/// Just past the TFPCX pause between modems, so a later copy can still join.
+///
+/// The driver waits TXDELAY plus the air time of the frame, and never less
+/// than half a second. Listing earlier would show CB24 and then 70CM apart.
+fn fanout_hold(frame_len: usize) -> Duration {
+    const BAUD: u64 = 1200;
+    const TXDELAY_MS: u64 = 500;
+    const FLOOR_MS: u64 = 500;
+    let bytes = (frame_len as u64).saturating_add(4).saturating_mul(12) / 10;
+    let air_ms = bytes.saturating_mul(8).saturating_mul(1000) / BAUD;
+    Duration::from_millis(TXDELAY_MS.saturating_add(air_ms).max(FLOOR_MS) + 400)
+}
 
 /// One pre-write buffer: Monitor is slot 0, channel *n* is slot *n*.
 #[derive(Debug, Clone, Default)]
@@ -399,6 +436,12 @@ pub struct GpGuiApp {
     radio_heard: HashMap<String, u8>,
     /// Frames just handed between MQTT and a radio, so the echo is not looped.
     mqtt_recent: VecDeque<(u64, Instant)>,
+    /// Outgoing copies still being gathered. One line marked `*` once every radio has it.
+    own_tx: Vec<OwnTx>,
+    /// `update` gathers radio and iNET copies before listing them.
+    own_tx_hold: bool,
+    /// iNET was connected when the program last closed. Start it once.
+    inet_restore: bool,
     /// Global call (`mycall[0]`) shown first on the startup card.
     radio_call: String,
     /// Own Maidenhead QTH (`station.locator`) on the startup card.
@@ -667,6 +710,7 @@ impl GpGuiApp {
 
         let (cmd_tx, _idle_rx) = mpsc::channel(1);
         let (_idle_tx, events) = mpsc::channel(1);
+        let inet_restore = cfg.mqtt.enabled;
         let radio_call = cfg.primary_mycall().to_string();
         let radio_locator = cfg.station.locator.clone();
         let radio_call_loaded = radio_call.clone();
@@ -845,6 +889,9 @@ impl GpGuiApp {
             mqtt_stations: HashSet::new(),
             radio_heard: HashMap::new(),
             mqtt_recent: VecDeque::new(),
+            own_tx: Vec::new(),
+            own_tx_hold: false,
+            inet_restore,
             radio_call,
             radio_locator,
             radio_call_loaded,
@@ -1549,6 +1596,9 @@ impl GpGuiApp {
                     }
                 }
             }
+        }
+        if !self.own_tx_hold {
+            self.flush_own_tx();
         }
     }
 
@@ -2390,12 +2440,95 @@ impl GpGuiApp {
     }
 
     /// Monitor listing after a KISS write or completed BayCom burst.
+    ///
+    /// UI copies are kept together. TFPCX keys the modems one after another,
+    /// and iNET publishes at once, so the lines arrive seconds apart. One
+    /// packet that leaves on more than one radio is shown once, with `*`.
     fn note_kiss_tx(&mut self, port: u8, raw: &[u8]) {
         let Some(frame) = ax25::parse_frame(raw) else {
             self.push_mon_line(
                 PadKind::System,
                 super::session::kiss_monitor_fallback(port, raw),
             );
+            return;
+        };
+        if frame.kind != Ax25FrameType::Ui {
+            self.show_own_tx(raw, port);
+            return;
+        }
+        if let Some(pending) = self
+            .own_tx
+            .iter_mut()
+            .rev()
+            .find(|pending| same_outgoing(&pending.frame, raw))
+        {
+            if !pending.ports.contains(&port) {
+                pending.ports.push(port);
+                pending.last = Instant::now();
+            }
+            return;
+        }
+        self.own_tx.push(OwnTx {
+            frame: raw.to_vec(),
+            ports: vec![port],
+            last: Instant::now(),
+        });
+    }
+
+    /// Radios a beacon keys. iNET is one of them while the button is green.
+    fn all_air_ports(&self) -> Vec<u8> {
+        let mut ports = self.cfg.tnc.kiss_beacon_ports();
+        if self.mqtt_phase == MqttPhase::On {
+            ports.push(MQTT_PORT);
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+
+    fn flush_own_tx(&mut self) {
+        let pending = std::mem::take(&mut self.own_tx);
+        let all = self.all_air_ports();
+        let now = Instant::now();
+        let mut keep = Vec::new();
+        for mut item in pending {
+            let mut ports = item.ports.clone();
+            ports.sort_unstable();
+            ports.dedup();
+            let several = ports.len() > 1;
+            let every_radio = several && ports == all;
+            let hold = fanout_hold(item.frame.len());
+            let ripe = now.saturating_duration_since(item.last) >= hold;
+            if every_radio || (ripe && several) {
+                self.show_own_tx(&item.frame, ALL_RADIOS);
+                continue;
+            }
+            if ripe || all.len() <= 1 {
+                for port in ports {
+                    self.show_own_tx(&item.frame, port);
+                }
+                continue;
+            }
+            item.ports = ports;
+            keep.push(item);
+        }
+        self.own_tx = keep;
+    }
+
+    /// How soon a held outgoing UI should be listed. `None` when nothing is waiting.
+    fn own_tx_pause(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.own_tx
+            .iter()
+            .map(|item| {
+                fanout_hold(item.frame.len())
+                    .saturating_sub(now.saturating_duration_since(item.last))
+            })
+            .min()
+    }
+
+    fn show_own_tx(&mut self, raw: &[u8], port: u8) {
+        let Some(frame) = ax25::parse_frame(raw) else {
             return;
         };
         let info = if matches!(frame.kind, Ax25FrameType::Info | Ax25FrameType::Ui) {
@@ -2727,6 +2860,9 @@ impl GpGuiApp {
 
     /// `fm` / `fm1` on the monitor, or the modem name when it is not `fm`.
     fn dress_monitor_line(&self, line: &str, port: u8) -> String {
+        if port == ALL_RADIOS {
+            return ax25::mark_monitor_all(line);
+        }
         if port == MQTT_PORT {
             return ax25::apply_monitor_alias(line, MQTT_NAME);
         }
@@ -3995,6 +4131,7 @@ impl GpGuiApp {
                     via: vias.clone(),
                     data: info.to_vec(),
                 });
+                self.send_monitor_inet(&my, &dest, &vias, info);
                 self.status = format!("KISS UI {my} {}", ax25::unproto_to(&dest, &vias));
             }
         }
@@ -4045,17 +4182,29 @@ impl GpGuiApp {
     ///
     /// Connected frames are ignored. A payload over 128 bytes, or a via list
     /// that already fills the hop budget for that payload, is dropped.
+    /// While iNET is up, the same copy also crosses between iNET and the
+    /// TFPCX radios.
     fn maybe_digipeat(&mut self, frame: &Ax25Frame, port: u8) {
-        if !self.cfg.session.digipeater || !self.cfg.tnc.multi_modem() {
+        if !self.cfg.session.digipeater {
+            return;
+        }
+        let tfpcx = self.cfg.tnc.protocol_kind() == HostProtocol::Tfpcx;
+        let to_inet = tfpcx && self.mqtt_up() && port != MQTT_PORT;
+        let from_inet = tfpcx && self.mqtt_up() && port == MQTT_PORT;
+        if !self.cfg.tnc.multi_modem() && !to_inet && !from_inet {
             return;
         }
         let my = self.cfg.primary_mycall().to_string();
         let Some(raw) = ax25::digipeat_beacon(frame, &my) else {
             return;
         };
-        let ports = self.cfg.tnc.digipeat_kiss_ports(port);
+        let ports = if from_inet {
+            self.cfg.tnc.kiss_logical_ports()
+        } else {
+            self.cfg.tnc.digipeat_kiss_ports(port)
+        };
         let wa8ded = self.cfg.tnc.digipeat_to_wa8ded(port);
-        if ports.is_empty() && !wa8ded {
+        if ports.is_empty() && !wa8ded && !to_inet {
             return;
         }
         let key = format!(
@@ -4076,9 +4225,16 @@ impl GpGuiApp {
             self.digipeat_seen.pop_front();
         }
         if !ports.is_empty() {
-            let _ = self
-                .cmd_tx
-                .try_send(TncCommand::KissBroadcast { ports, data: raw });
+            let _ = self.cmd_tx.try_send(TncCommand::KissBroadcast {
+                ports,
+                data: raw.clone(),
+            });
+        }
+        if to_inet {
+            if let Some(tx) = &self.mqtt_cmd {
+                let _ = tx.try_send(MqttCmd::Bridge(raw.clone()));
+            }
+            self.note_kiss_tx(MQTT_PORT, &raw);
         }
         if wa8ded {
             let mut command = format!("C {}", frame.dest);
@@ -4704,6 +4860,7 @@ impl GpGuiApp {
                 chunks.push("\r".into());
             }
         }
+        let on_monitor = matches!(self.active, ActivePane::Monitor);
         for chunk in chunks {
             if self.software_ax25() {
                 self.send_kiss_text(&chunk);
@@ -4712,13 +4869,32 @@ impl GpGuiApp {
                     ActivePane::Channel(n) => n,
                     _ => 0,
                 };
+                let bytes = chunk.into_bytes();
                 self.send_session_command(SessionCommand::Send {
                     channel,
-                    data: chunk.into_bytes(),
+                    data: bytes.clone(),
                     id: None,
                 });
+                if on_monitor {
+                    let (dest, vias) = ax25::parse_unproto(&self.cfg.beacon.address);
+                    self.send_monitor_inet(&self.mycall_for_active(), &dest, &vias, &bytes);
+                }
             }
         }
+    }
+
+    /// Monitor UI also leaves on iNET while that radio is up.
+    fn send_monitor_inet(&mut self, local: &str, dest: &str, via: &[String], data: &[u8]) {
+        if self.mqtt_phase != MqttPhase::On || self.mqtt_cmd.is_none() {
+            return;
+        }
+        self.send_mqtt_session(SessionCommand::Unproto {
+            port: MQTT_PORT,
+            local: local.to_string(),
+            remote: dest.to_string(),
+            via: via.to_vec(),
+            data: data.to_vec(),
+        });
     }
 
     /// Channel bytes. The äöü button selects CP437 or the Latin-1 umlaut table.
@@ -6335,10 +6511,14 @@ impl GpGuiApp {
             RowId::InputColumns => s.input_columns.to_string(),
             RowId::InsertMon => on_off(s.insert_mon_line).into(),
             RowId::Digipeater => on_off(s.digipeater).into(),
-            RowId::Inet => format!(
-                "GPng/{}",
-                crate::config::normalize_mqtt_country(&self.cfg.mqtt.country)
-            ),
+            RowId::Inet => {
+                let cc = crate::config::normalize_mqtt_country(&self.cfg.mqtt.country);
+                if self.cfg.mqtt.local_only {
+                    format!("GPng/{cc} only")
+                } else {
+                    format!("GPng/{cc}")
+                }
+            }
             RowId::Softscroll => on_off(self.session.softscroll_lit(pane)).into(),
             RowId::Language => s.language.clone(),
             RowId::Zoom => on_off(zoom_bold(s.zoom)).into(),
@@ -6497,6 +6677,7 @@ impl GpGuiApp {
                         username: m.username.clone(),
                         password: m.password.clone(),
                         country: crate::config::normalize_mqtt_country(&m.country),
+                        local_only: m.local_only,
                     };
                 }
                 RowId::Icons => self.setup_icon_pick = !self.setup_icon_pick,
@@ -7229,6 +7410,7 @@ impl GpGuiApp {
         username: String,
         password: String,
         country: String,
+        local_only: bool,
     ) {
         let host = host.trim();
         self.cfg.mqtt.host = if host.is_empty() {
@@ -7241,11 +7423,11 @@ impl GpGuiApp {
         self.cfg.mqtt.username = username.trim().to_string();
         self.cfg.mqtt.password = password;
         self.cfg.mqtt.country = crate::config::normalize_mqtt_country(&country);
+        self.cfg.mqtt.local_only = local_only;
         if self.cfg.mqtt.mount.trim().is_empty() {
             self.cfg.mqtt.mount = "GPng".into();
         }
-        let call = topic_call(&self.cfg.primary_mycall());
-        let topic = format!("GPng/{}/{}", self.cfg.mqtt.country, call);
+        let topic = format!("GPng/{}/{}", self.cfg.mqtt.country, mqtt::machine_node_id());
         if let Err(e) = self.cfg.persist_mqtt(&self.config_path) {
             self.status = format!("iNET setup: {e}");
         } else {
@@ -7711,6 +7893,7 @@ impl GpGuiApp {
                 mut username,
                 mut password,
                 mut country,
+                mut local_only,
             } => {
                 let mut open = true;
                 let mut applied = false;
@@ -7742,7 +7925,7 @@ impl GpGuiApp {
                         .take(2)
                         .flat_map(|c| c.to_uppercase())
                         .collect();
-                    retro::field(ui, &mut country, retro::ROW_W, "NL", font);
+                    retro::field(ui, &mut country, retro::ROW_W, "NL", font.clone());
                     country = country
                         .chars()
                         .filter(|c| c.is_ascii_alphabetic())
@@ -7760,8 +7943,36 @@ impl GpGuiApp {
                     } else {
                         call
                     };
+                    let local = if local_only { "On" } else { "Off" };
+                    let resp = retro::entry(
+                        ui,
+                        "Local only",
+                        local,
+                        retro::TAB_VALUE,
+                        false,
+                        retro::ROW_W,
+                        font.clone(),
+                    );
+                    if resp.clicked() {
+                        local_only = !local_only;
+                    }
+                    let listen = if local_only {
+                        format!("GPng/{cc}/#")
+                    } else {
+                        "GPng/#".to_string()
+                    };
                     ui.label(
-                        RichText::new(format!("Topic  GPng/{cc}/{call}"))
+                        RichText::new(format!("Topic  GPng/{cc}/{}", mqtt::machine_node_id()))
+                            .font(menu_font(16.0))
+                            .color(Color32::BLACK),
+                    );
+                    ui.label(
+                        RichText::new(format!("Callsign  {call}"))
+                            .font(menu_font(16.0))
+                            .color(Color32::BLACK),
+                    );
+                    ui.label(
+                        RichText::new(format!("Listen  {listen}"))
                             .font(menu_font(16.0))
                             .color(Color32::BLACK),
                     );
@@ -7770,7 +7981,7 @@ impl GpGuiApp {
                     }
                 });
                 if applied {
-                    self.commit_inet(host, port, username, password, country);
+                    self.commit_inet(host, port, username, password, country, local_only);
                     self.setup_view = SetupView::Main;
                 } else if !open {
                     self.setup_view = SetupView::Main;
@@ -7780,6 +7991,7 @@ impl GpGuiApp {
                     username: slot_user,
                     password: slot_password,
                     country: slot_country,
+                    local_only: slot_local,
                 } = &mut self.setup_view
                 {
                     *slot_host = host;
@@ -7787,6 +7999,7 @@ impl GpGuiApp {
                     *slot_user = username;
                     *slot_password = password;
                     *slot_country = country;
+                    *slot_local = local_only;
                 }
             }
             SetupView::Main => {
@@ -9616,17 +9829,30 @@ impl eframe::App for GpGuiApp {
             self.save_pad_logs();
         }
         // Leave JHOST1 before the window drops the radio channels.
+        self.store_inet_enabled(matches!(
+            self.mqtt_phase,
+            MqttPhase::On | MqttPhase::Connecting
+        ));
         self.stop_mqtt();
         self.radio.shutdown();
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if self.inet_restore {
+            self.inet_restore = false;
+            if self.cfg.mqtt.enabled && self.mqtt_phase == MqttPhase::Off {
+                self.start_mqtt();
+            }
+        }
         self.touch_sysop_activity(ctx);
         self.sync_console_font(ctx);
         self.track_window(ctx);
         self.poll_external();
+        self.own_tx_hold = true;
         self.drain_tnc();
         self.poll_mqtt();
+        self.own_tx_hold = false;
+        self.flush_own_tx();
         self.poll_qrt_disconnects();
         self.maybe_hour_gong();
         self.maybe_clean_mheard();
@@ -9648,6 +9874,8 @@ impl eframe::App for GpGuiApp {
             Duration::from_millis(50)
         } else if self.mqtt_phase == MqttPhase::Connecting {
             Duration::from_millis(100)
+        } else if let Some(wait) = self.own_tx_pause() {
+            wait.max(Duration::from_millis(50))
         } else {
             // Half a second so a packet, the COM glass, and a new-chat flash
             // are not held for the clock. The hand still moves on the second.
@@ -13553,12 +13781,25 @@ impl GpGuiApp {
 
     fn toggle_mqtt(&mut self) {
         if matches!(self.mqtt_phase, MqttPhase::On | MqttPhase::Connecting) {
+            self.store_inet_enabled(false);
             self.stop_mqtt();
             self.inet_note("Disconnected");
             return;
         }
         self.stop_mqtt();
+        self.store_inet_enabled(true);
         self.start_mqtt();
+    }
+
+    /// Remember whether the next launch should bring iNET up.
+    fn store_inet_enabled(&mut self, enabled: bool) {
+        if self.cfg.mqtt.enabled == enabled {
+            return;
+        }
+        self.cfg.mqtt.enabled = enabled;
+        if let Err(err) = self.cfg.persist_mqtt(&self.config_path) {
+            self.status = format!("iNET setup: {err}");
+        }
     }
 
     fn start_mqtt(&mut self) {
@@ -18850,6 +19091,196 @@ mod input_tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn monitor_text_also_leaves_on_inet() {
+        with_offline_app("kiss", |app, radio, _| {
+            let (tx, mut inet) = mpsc::channel(4);
+            app.mqtt_cmd = Some(tx);
+            app.mqtt_phase = MqttPhase::On;
+            app.active = ActivePane::Monitor;
+            app.cfg.beacon.address = "CQ".into();
+            app.compose[0].input = "hello air".into();
+            app.submit();
+            assert_eq!(sent_payloads(radio), vec![b"hello air\r".to_vec()]);
+            let MqttCmd::Session(SessionCommand::Unproto {
+                port, data, remote, ..
+            }) = inet.try_recv().expect("iNET unproto")
+            else {
+                panic!("monitor text was not queued for iNET");
+            };
+            assert_eq!(port, MQTT_PORT);
+            assert_eq!(remote, "CQ");
+            assert_eq!(data, b"hello air\r");
+        });
+    }
+
+    #[test]
+    fn a_beacon_that_reaches_the_radios_one_after_another_is_still_one_line() {
+        with_offline_app("tfpcx", |app, _, _| {
+            app.cfg.tnc.links = vec![
+                crate::config::TncLink {
+                    protocol: "kiss".into(),
+                    ports: vec![0],
+                    serial_port: "COM3".into(),
+                    baud: 9600,
+                    alias: "CB24".into(),
+                    ..crate::config::TncLink::default()
+                },
+                crate::config::TncLink {
+                    protocol: "kiss".into(),
+                    ports: vec![1],
+                    serial_port: "COM4".into(),
+                    baud: 9600,
+                    alias: "70CM".into(),
+                    ..crate::config::TncLink::default()
+                },
+            ];
+            app.pads[0].lines.clear();
+            app.monitor_filter = MonitorFilter::iusc();
+            app.mqtt_phase = MqttPhase::On;
+            let frame = ax25::build_ui("CQ", "NL0MSK", &[], b"beacon");
+            let (events, rx) = mpsc::channel(4);
+            app.events = rx;
+            events
+                .try_send(TncEvent::KissTx {
+                    port: 0,
+                    frame: frame.clone(),
+                })
+                .unwrap();
+            events
+                .try_send(TncEvent::KissTx {
+                    port: MQTT_PORT,
+                    frame: frame.clone(),
+                })
+                .unwrap();
+            app.drain_tnc();
+            assert!(
+                app.pads[0]
+                    .lines
+                    .iter()
+                    .all(|line| !line.text.contains(" ctl ")),
+                "listed before the later modem: {:?}",
+                app.pads[0]
+                    .lines
+                    .iter()
+                    .map(|line| &line.text)
+                    .collect::<Vec<_>>()
+            );
+            events
+                .try_send(TncEvent::KissTx { port: 1, frame })
+                .unwrap();
+            app.drain_tnc();
+            let headers: Vec<_> = app.pads[0]
+                .lines
+                .iter()
+                .filter(|line| line.text.contains(" ctl "))
+                .map(|line| line.text.clone())
+                .collect();
+            assert_eq!(headers.len(), 1, "{headers:?}");
+            assert!(headers[0].starts_with("*"), "{headers:?}");
+        });
+    }
+
+    #[test]
+    fn an_outgoing_copy_on_every_radio_is_one_starred_monitor_line() {
+        with_offline_app("kiss", |app, _, _| {
+            app.pads[0].lines.clear();
+            app.monitor_filter = MonitorFilter::iusc();
+            app.mqtt_phase = MqttPhase::On;
+            let frame = ax25::build_ui("CQ", "N0CALL", &[], b"beacon");
+            let (events, rx) = mpsc::channel(4);
+            app.events = rx;
+            let port = app.cfg.tnc.kiss_tx_port();
+            events
+                .try_send(TncEvent::KissTx {
+                    port,
+                    frame: frame.clone(),
+                })
+                .unwrap();
+            events
+                .try_send(TncEvent::KissTx {
+                    port: MQTT_PORT,
+                    frame,
+                })
+                .unwrap();
+            app.drain_tnc();
+            let headers: Vec<_> = app.pads[0]
+                .lines
+                .iter()
+                .filter(|line| line.text.contains(" ctl "))
+                .map(|line| line.text.clone())
+                .collect();
+            assert_eq!(headers.len(), 1, "{headers:?}");
+            assert!(
+                headers[0].starts_with("*"),
+                "expected every-radio mark, got {headers:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn digipeater_repeats_ui_between_tfpcx_and_inet() {
+        with_offline_app("tfpcx", |app, radio, _| {
+            app.cfg.tnc.links = vec![
+                crate::config::TncLink {
+                    protocol: "kiss".into(),
+                    ports: vec![0],
+                    serial_port: "COM3".into(),
+                    baud: 9600,
+                    ..crate::config::TncLink::default()
+                },
+                crate::config::TncLink {
+                    protocol: "kiss".into(),
+                    ports: vec![1],
+                    serial_port: "COM4".into(),
+                    baud: 9600,
+                    ..crate::config::TncLink::default()
+                },
+            ];
+            app.cfg.session.digipeater = true;
+            app.monitor_filter = MonitorFilter::iusc();
+            let (tx, mut inet) = mpsc::channel(4);
+            app.mqtt_cmd = Some(tx);
+            app.mqtt_phase = MqttPhase::On;
+
+            let heard =
+                ax25::parse_frame(&ax25::build_ui("CQ", "N1AAA", &[], b"from-radio")).expect("ui");
+            app.kiss_show_transit(&heard, 0);
+            let TncCommand::KissBroadcast { ports, data } = radio.try_recv().unwrap() else {
+                panic!("radio UI was not repeated onto the other TFPCX radio");
+            };
+            assert_eq!(ports, vec![1]);
+            let repeated = ax25::parse_frame(&data).unwrap();
+            assert_eq!(repeated.via, vec!["N0CALL".to_string()]);
+            let MqttCmd::Bridge(mqtt_data) = inet.try_recv().expect("iNET repeat") else {
+                panic!("radio UI was not repeated onto iNET");
+            };
+            assert_eq!(mqtt_data, data);
+            assert!(radio.try_recv().is_err());
+            assert!(inet.try_recv().is_err());
+
+            let inbound =
+                ax25::parse_frame(&ax25::build_ui("CQ", "N1BBB", &[], b"from-inet")).expect("ui");
+            app.kiss_show_transit(&inbound, MQTT_PORT);
+            let TncCommand::KissBroadcast { ports, data } = radio.try_recv().unwrap() else {
+                panic!("iNET UI was not repeated onto the TFPCX radios");
+            };
+            assert_eq!(ports, vec![0, 1]);
+            assert!(ax25::parse_frame(&data)
+                .unwrap()
+                .via
+                .iter()
+                .any(|hop| hop == "N0CALL"));
+            assert!(inet.try_recv().is_err());
+
+            app.cfg.session.digipeater = false;
+            let quiet = ax25::parse_frame(&ax25::build_ui("CQ", "N1CCC", &[], b"off")).unwrap();
+            app.kiss_show_transit(&quiet, 0);
+            assert!(radio.try_recv().is_err());
+            assert!(inet.try_recv().is_err());
+        });
     }
 
     #[test]

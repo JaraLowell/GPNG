@@ -104,7 +104,7 @@ pub struct Config {
     pub buffers: BufferConfig,
     pub paths: PathConfig,
     pub tnc: TncConfig,
-    /// Extra radio on MQTT topic `GPng/{country}/{callsign}`. Plain TCP, no TLS.
+    /// Extra radio on MQTT. The node is this PC, not a callsign. Plain TCP, no TLS.
     pub mqtt: MqttConfig,
     pub colors: ColorConfig,
     pub beacon: BeaconConfig,
@@ -799,8 +799,9 @@ impl Config {
         let country = normalize_mqtt_country(&m.country);
         let body = format!(
             "# Plain TCP to the broker. No TLS and no websocket.\n\
-             # This station is mounted at topic GPng/{{country}}/{{callsign}}.\n\
-             host = {}\nport = {}\nusername = {}\npassword = {}\nmount = {}\ncountry = {}\n",
+             # The node is this PC, at GPng/{{country}}/{{node}}. It is not stored here.\n\
+             # status is online or offline. callsign is its own retained value.\n\
+             host = {}\nport = {}\nusername = {}\npassword = {}\nmount = {}\ncountry = {}\nlocal_only = {}\nenabled = {}\n",
             toml_string(m.host.trim()),
             m.port,
             toml_string(m.username.trim()),
@@ -811,6 +812,8 @@ impl Config {
                 m.mount.trim()
             }),
             toml_string(&country),
+            if m.local_only { "true" } else { "false" },
+            if m.enabled { "true" } else { "false" },
         );
         upsert_toml_section(path, "mqtt", &body)
     }
@@ -2206,8 +2209,11 @@ pub struct WindowConfig {
 
 /// MQTT broker for radio port 12. The socket is plain TCP: no TLS and no websocket.
 ///
-/// The station occupies topic `{mount}/{country}/{callsign}`. Other GPNG stations
-/// subscribe to `{mount}/+/+/ax25` and can connect here by callsign.
+/// The station occupies topic `{mount}/{country}/{node}`, where `{node}` is this
+/// computer and is not stored in the file. `status` is online or offline.
+/// `callsign` is a separate retained value.
+/// With local only off, the station subscribes to `{mount}/#`. With it on, only
+/// `{mount}/{country}/#`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MqttConfig {
@@ -2215,11 +2221,17 @@ pub struct MqttConfig {
     pub port: u16,
     pub username: String,
     pub password: String,
-    /// Topic root. The live mount is `{mount}/{country}/{callsign}`, default `GPng`.
+    /// Topic root. The live mount is `{mount}/{country}/{node}`, default `GPng`.
     pub mount: String,
     /// Two-letter country, stored in capitals. Default `NL`.
     #[serde(default = "default_mqtt_country")]
     pub country: String,
+    /// Hear only `{mount}/{country}/#`. Off hears `{mount}/#`.
+    #[serde(default)]
+    pub local_only: bool,
+    /// Bring the link up on the next launch. Set when iNET was on at exit.
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 fn default_mqtt_country() -> String {
@@ -2250,6 +2262,8 @@ impl Default for MqttConfig {
             password: "hobbyradio".into(),
             mount: "GPng".into(),
             country: default_mqtt_country(),
+            local_only: false,
+            enabled: false,
         }
     }
 }
@@ -3098,6 +3112,8 @@ monitor_foreground = "LightGreen"
         assert_eq!(again.session.language, "de");
         assert_eq!(again.mqtt.country, "NL", "country did not stick:\n{after}");
         assert_eq!(again.mqtt.host, "mivabe.org");
+        assert!(!again.mqtt.local_only);
+        assert!(!again.mqtt.enabled);
         assert!(
             after.contains("country = \"NL\""),
             "country was not written:\n{after}"

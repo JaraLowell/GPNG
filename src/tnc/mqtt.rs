@@ -1,16 +1,23 @@
 //! MQTT radio, port 12.
 //!
 //! The broker socket is plain TCP. There is no TLS and no websocket.
-//! This station publishes on `{mount}/{country}/{callsign}/ax25` and subscribes
-//! to `{mount}/+/+/ax25`. The default mount is `GPng` and the default country
-//! is `NL`.
+//! This station publishes on `{mount}/{country}/{node}/ax25`. The node is this
+//! computer and is not written into the config, so it survives a restart and
+//! does not follow a copy of the program onto another machine. Windows uses
+//! MachineGuid, Linux `/etc/machine-id`, and macOS the platform UUID. Retained
+//! `status` is `online` or `offline`. Retained `callsign` is the station name
+//! on its own, so a callsign change keeps the same node. Local only subscribes
+//! to `{mount}/{country}/#`;
+//! otherwise the subscription is `{mount}/#`. The default mount is `GPng`,
+//! the default country is `NL`, and local only is off.
 //!
 //! A connect on this port is an ordinary AX.25 link: the callsign is enough.
 //! A station heard on a local radio is reached when an MQTT frame is addressed
 //! to it, and a station heard on MQTT is reached when a local radio frame is
 //! addressed to it. Beacons are UI frames on the same topic.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, Outgoing, QoS, Transport};
@@ -81,6 +88,7 @@ pub enum MqttEvt {
 enum TopicLeaf {
     Ax25,
     Status,
+    Callsign,
 }
 
 /// Topic root. `GPng` is kept as written. Empty or wildcard text falls back to it.
@@ -108,13 +116,202 @@ pub fn base_call(call: &str) -> String {
     topic_call(call).split('-').next().unwrap_or("").to_string()
 }
 
-/// `GPng/NL/NL0MSK`.
-pub fn station_topic(mount: &str, country: &str, call: &str) -> String {
+/// `GPng/NL/#` when local only is on, otherwise `GPng/#`.
+pub fn listen_filter(mount: &str, country: &str, local_only: bool) -> String {
+    let mount = mount_root(mount);
+    if local_only {
+        format!(
+            "{mount}/{}/#",
+            crate::config::normalize_mqtt_country(country)
+        )
+    } else {
+        format!("{mount}/#")
+    }
+}
+
+/// `8-4-4-4-12` hex, the shape of a Windows machine id.
+pub fn is_node_uuid(raw: &str) -> bool {
+    let bytes = raw.trim().as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => *b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
+}
+
+/// Topic segment for one station. A machine id is kept whole and lower case.
+/// Anything else is a legacy callsign topic.
+pub fn node_key(segment: &str) -> Option<String> {
+    let segment = segment.trim();
+    if segment.is_empty() || segment.contains(['+', '#', '/']) {
+        return None;
+    }
+    if is_node_uuid(segment) {
+        return Some(segment.to_ascii_lowercase());
+    }
+    let call = topic_call(segment);
+    if call.is_empty() {
+        None
+    } else {
+        Some(call)
+    }
+}
+
+/// This computer. Read from the operating system, never from Config.toml, so
+/// an app copy is a different node and a restart is the same one.
+pub fn machine_node_id() -> String {
+    static NODE: OnceLock<String> = OnceLock::new();
+    NODE.get_or_init(read_machine_node).clone()
+}
+
+fn read_machine_node() -> String {
+    if let Some(guid) = windows_reg_sz(r"HKLM\SOFTWARE\Microsoft\Cryptography", "MachineGuid") {
+        if is_node_uuid(&guid) {
+            return guid.to_ascii_lowercase();
+        }
+    }
+    if let Some(id) = linux_machine_id() {
+        return id;
+    }
+    if let Some(id) = mac_platform_uuid() {
+        return id;
+    }
+    if let Some(id) = windows_reg_sz(
+        r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        "ProductId",
+    ) {
+        if !id.is_empty() {
+            return uuid_from_material(id.as_bytes());
+        }
+    }
+    let name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default();
+    uuid_from_material(name.as_bytes())
+}
+
+fn linux_machine_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Some(id) = parse_machine_id(&text) {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn mac_platform_uuid() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("ioreg")
+            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+            .output()
+        {
+            if output.status.success() {
+                return parse_platform_uuid(&String::from_utf8_lossy(&output.stdout));
+            }
+        }
+    }
+    None
+}
+
+/// `/etc/machine-id` is 32 hex digits. A dashed UUID is accepted too.
+#[cfg(any(target_os = "linux", test))]
+fn parse_machine_id(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    if is_node_uuid(line) {
+        return Some(line.to_ascii_lowercase());
+    }
+    if line.len() == 32 && line.chars().all(|c| c.is_ascii_hexdigit()) {
+        let h = line.to_ascii_lowercase();
+        return Some(format!(
+            "{}-{}-{}-{}-{}",
+            &h[0..8],
+            &h[8..12],
+            &h[12..16],
+            &h[16..20],
+            &h[20..32]
+        ));
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_platform_uuid(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Some((_, rest)) = line.split_once("IOPlatformUUID") else {
+            continue;
+        };
+        let token = rest
+            .split(|c: char| c == '"' || c.is_whitespace() || c == '=')
+            .find(|part| is_node_uuid(part))?;
+        return Some(token.to_ascii_lowercase());
+    }
+    None
+}
+
+fn uuid_from_material(material: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let dig = Sha256::digest(material);
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        dig[0], dig[1], dig[2], dig[3], dig[4], dig[5], dig[6], dig[7], dig[8], dig[9], dig[10],
+        dig[11], dig[12], dig[13], dig[14], dig[15]
+    )
+}
+
+fn windows_reg_sz(key: &str, value: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = Command::new("reg")
+            .args(["query", key, "/v", value])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        parse_reg_sz(&String::from_utf8_lossy(&output.stdout), value)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (key, value);
+        None
+    }
+}
+
+fn parse_reg_sz(text: &str, value: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix(value) else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let kind = parts.next()?;
+        if !kind.eq_ignore_ascii_case("REG_SZ") && !kind.eq_ignore_ascii_case("REG_EXPAND_SZ") {
+            continue;
+        }
+        return parts.next().map(|data| data.trim().to_string());
+    }
+    None
+}
+
+/// `GPng/NL/NL0MSK` for an old callsign topic, or `GPng/NL/{node}` for this PC.
+pub fn station_topic(mount: &str, country: &str, node: &str) -> String {
     format!(
         "{}/{}/{}",
         mount_root(mount),
         crate::config::normalize_mqtt_country(country),
-        topic_call(call)
+        node_key(node).unwrap_or_default()
     )
 }
 
@@ -123,7 +320,7 @@ fn split_topic(mount: &str, topic: &str) -> Option<(String, TopicLeaf)> {
     let rest = topic.strip_prefix(&prefix)?;
     let mut parts = rest.split('/');
     let country = parts.next()?;
-    let call = parts.next()?;
+    let node = parts.next()?;
     let leaf = parts.next()?;
     if parts.next().is_some()
         || country.len() != 2
@@ -134,14 +331,10 @@ fn split_topic(mount: &str, topic: &str) -> Option<(String, TopicLeaf)> {
     let leaf = match leaf {
         "ax25" => TopicLeaf::Ax25,
         "status" => TopicLeaf::Status,
+        "callsign" => TopicLeaf::Callsign,
         _ => return None,
     };
-    let call = topic_call(call);
-    if call.is_empty() {
-        None
-    } else {
-        Some((call, leaf))
-    }
+    Some((node_key(node)?, leaf))
 }
 
 fn station_is(ours: &[String], call: &str) -> bool {
@@ -237,6 +430,157 @@ fn status_online(payload: &str) -> bool {
     )
 }
 
+/// Retained `status`. The callsign is the sibling `callsign` topic.
+pub fn status_body(online: bool) -> &'static str {
+    if online {
+        "online"
+    } else {
+        "offline"
+    }
+}
+
+/// `(online, callsign)` from a status payload. A bare `online` has no callsign.
+pub fn parse_status(payload: &str) -> (bool, String) {
+    let mut online = false;
+    let mut call = String::new();
+    for line in payload.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once(':').or_else(|| line.split_once('=')) {
+            let key = key.trim();
+            if key.eq_ignore_ascii_case("callsign") || key.eq_ignore_ascii_case("call") {
+                call = topic_call(value.trim());
+            }
+            continue;
+        }
+        if status_online(line) {
+            online = true;
+        } else if line.eq_ignore_ascii_case("offline") {
+            online = false;
+        }
+    }
+    (online, call)
+}
+
+/// Online flag, plus a callsign when the old status text still carries one.
+/// A legacy callsign topic uses the path when the payload is only `online`.
+fn presence_update(node: &str, payload: &str) -> (bool, String) {
+    let (online, call) = parse_status(payload);
+    let call = if !call.is_empty() {
+        call
+    } else if online && !is_node_uuid(node) {
+        node.to_string()
+    } else {
+        String::new()
+    };
+    (online, call)
+}
+
+#[derive(Default)]
+struct Heard {
+    call: String,
+    online: bool,
+}
+
+/// `true` when the set of online callsigns changes. The name is kept while
+/// the node is offline, so the next `online` does not wait for another read.
+fn note_name(stations: &mut BTreeMap<String, Heard>, node: &str, call: &str) -> bool {
+    let call = topic_call(call);
+    if call.is_empty() {
+        return false;
+    }
+    let entry = stations.entry(node.to_string()).or_default();
+    if entry.call == call {
+        return false;
+    }
+    let was_online = entry.online;
+    entry.call = call;
+    was_online
+}
+
+fn note_presence(
+    stations: &mut BTreeMap<String, Heard>,
+    node: &str,
+    online: bool,
+    call: &str,
+) -> bool {
+    let entry = stations.entry(node.to_string()).or_default();
+    let before = if entry.online {
+        entry.call.clone()
+    } else {
+        String::new()
+    };
+    if !call.is_empty() {
+        let call = topic_call(call);
+        if !call.is_empty() {
+            entry.call = call;
+        }
+    }
+    entry.online = online;
+    let after = if entry.online {
+        entry.call.clone()
+    } else {
+        String::new()
+    };
+    before != after
+}
+
+fn station_list(stations: &BTreeMap<String, Heard>) -> Vec<String> {
+    let mut calls: Vec<String> = stations
+        .values()
+        .filter(|node| node.online && !node.call.is_empty())
+        .map(|node| node.call.clone())
+        .collect();
+    calls.sort();
+    calls.dedup();
+    calls
+}
+
+fn publish_status(client: &AsyncClient, topic: &str, online: bool, waiting: &mut u8) {
+    if client
+        .try_publish(topic, QoS::AtLeastOnce, true, status_body(online))
+        .is_ok()
+    {
+        *waiting = waiting.saturating_add(1);
+    }
+}
+
+fn publish_callsign(client: &AsyncClient, topic: &str, call: &str, waiting: &mut u8) {
+    let call = topic_call(call);
+    if call.is_empty() {
+        return;
+    }
+    if client
+        .try_publish(topic, QoS::AtLeastOnce, true, call)
+        .is_ok()
+    {
+        *waiting = waiting.saturating_add(1);
+    }
+}
+
+/// Drop a retained callsign topic left by the old path. An empty retained
+/// payload deletes it, so the broker does not keep that callsign offline.
+fn retire_callsign(client: &AsyncClient, mount: &str, country: &str, call: &str, waiting: &mut u8) {
+    let call = topic_call(call);
+    if call.is_empty() {
+        return;
+    }
+    let topic = format!(
+        "{}/{}/{}/status",
+        mount_root(mount),
+        crate::config::normalize_mqtt_country(country),
+        call
+    );
+    if client
+        .try_publish(topic, QoS::AtLeastOnce, true, Vec::<u8>::new())
+        .is_ok()
+    {
+        *waiting = waiting.saturating_add(1);
+    }
+}
+
 /// Grey-button reason. A timeout stays a timeout after the link was up.
 /// Anything else after ConnAck is a lost link. A refused connect is a fail.
 fn fail_kind(err: &rumqttc::ConnectionError, was_up: bool) -> InetFail {
@@ -294,9 +638,11 @@ async fn run(
     }
     let mount = mount_root(&cfg.mount);
     let country = crate::config::normalize_mqtt_country(&cfg.country);
-    let root = format!("{mount}/{country}/{mount_call}");
+    let node = machine_node_id();
+    let root = format!("{mount}/{country}/{node}");
     let ax25_topic = format!("{root}/ax25");
     let status_topic = format!("{root}/status");
+    let callsign_topic = format!("{root}/callsign");
     let client_id = format!("GPng-{mount_call}-{}", std::process::id());
 
     let mut opts = MqttOptions::new(client_id, host, cfg.port);
@@ -309,14 +655,15 @@ async fn run(
     opts.set_clean_session(true);
     opts.set_last_will(rumqttc::LastWill::new(
         status_topic.clone(),
-        "offline",
+        status_body(false),
         QoS::AtLeastOnce,
         true,
     ));
 
     let (client, mut eventloop) = AsyncClient::new(opts, 64);
     let mut sessions = KissSessions::new(Settings::default());
-    let mut stations = BTreeSet::new();
+    let mut stations: BTreeMap<String, Heard> = BTreeMap::new();
+    let mut status_call = mount_call.clone();
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut was_up = false;
@@ -357,6 +704,7 @@ async fn run(
                             leave_online(
                                 &client,
                                 &status_topic,
+                                status_body(false),
                                 &mut net_rx,
                                 &mut status_waiting,
                             )
@@ -364,7 +712,40 @@ async fn run(
                         }
                         break;
                     }
-                    MqttCmd::Calls(calls) => our_calls = calls,
+                    MqttCmd::Calls(calls) => {
+                        let next = calls
+                            .first()
+                            .map(|call| topic_call(call))
+                            .filter(|call| !call.is_empty());
+                        our_calls = calls;
+                        if let Some(next) = next {
+                            if next != status_call {
+                                let previous = std::mem::replace(&mut status_call, next);
+                                if was_up {
+                                    publish_callsign(
+                                        &client,
+                                        &callsign_topic,
+                                        &status_call,
+                                        &mut status_waiting,
+                                    );
+                                    retire_callsign(
+                                        &client,
+                                        &mount,
+                                        &country,
+                                        &previous,
+                                        &mut status_waiting,
+                                    );
+                                    retire_callsign(
+                                        &client,
+                                        &mount,
+                                        &country,
+                                        &status_call,
+                                        &mut status_waiting,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     MqttCmd::Bridge(raw) => {
                         let _ = client.try_publish(ax25_topic.clone(), QoS::AtMostOnce, false, raw);
                     }
@@ -398,22 +779,25 @@ async fn run(
                     Ok(Event::Incoming(Incoming::ConnAck(_))) => {
                         was_up = true;
                         let _ = client
-                            .subscribe(format!("{mount}/+/+/ax25"), QoS::AtMostOnce)
-                            .await;
-                        let _ = client
-                            .subscribe(format!("{mount}/+/+/status"), QoS::AtLeastOnce)
-                            .await;
-                        if client
-                            .try_publish(
-                                status_topic.clone(),
+                            .subscribe(
+                                listen_filter(&mount, &country, cfg.local_only),
                                 QoS::AtLeastOnce,
-                                true,
-                                "online",
                             )
-                            .is_ok()
-                        {
-                            status_waiting = status_waiting.saturating_add(1);
-                        }
+                            .await;
+                        publish_status(&client, &status_topic, true, &mut status_waiting);
+                        publish_callsign(
+                            &client,
+                            &callsign_topic,
+                            &status_call,
+                            &mut status_waiting,
+                        );
+                        retire_callsign(
+                            &client,
+                            &mount,
+                            &country,
+                            &status_call,
+                            &mut status_waiting,
+                        );
                         let _ = events.send(MqttEvt::Phase(MqttPhase::On)).await;
                     }
                     Ok(Event::Incoming(Incoming::PubAck(_))) => {
@@ -422,7 +806,8 @@ async fn run(
                     Ok(Event::Incoming(Incoming::Publish(publish))) => {
                         on_publish(
                             &cfg.mount,
-                            &mount_call,
+                            &node,
+                            cfg.local_only.then_some(country.as_str()),
                             &our_calls,
                             &publish.topic,
                             &publish.payload,
@@ -449,12 +834,7 @@ async fn run(
                             .send(MqttEvt::Phase(MqttPhase::Failed(kind)))
                             .await;
                         if was_up {
-                            let _ = client.try_publish(
-                                status_topic.clone(),
-                                QoS::AtLeastOnce,
-                                true,
-                                "offline",
-                            );
+                            publish_status(&client, &status_topic, false, &mut status_waiting);
                         }
                         break;
                     }
@@ -470,11 +850,12 @@ async fn run(
 async fn leave_online(
     client: &AsyncClient,
     status_topic: &str,
+    payload: &str,
     net_rx: &mut mpsc::Receiver<Result<Event, rumqttc::ConnectionError>>,
     status_waiting: &mut u8,
 ) {
     if client
-        .try_publish(status_topic, QoS::AtLeastOnce, true, "offline")
+        .try_publish(status_topic, QoS::AtLeastOnce, true, payload)
         .is_ok()
     {
         *status_waiting = status_waiting.saturating_add(1);
@@ -521,40 +902,53 @@ async fn note_status_ack(
 
 fn on_publish(
     mount: &str,
-    mount_call: &str,
+    our_node: &str,
+    country_only: Option<&str>,
     our_calls: &[String],
     topic: &str,
     payload: &[u8],
     sessions: &mut KissSessions,
-    stations: &mut BTreeSet<String>,
+    stations: &mut BTreeMap<String, Heard>,
     client: &AsyncClient,
     ax25_topic: &str,
     events: &mpsc::Sender<MqttEvt>,
 ) {
-    let Some((call, leaf)) = split_topic(mount, topic) else {
+    if let Some(country) = country_only {
+        let prefix = format!("{}/{}/", mount_root(mount), country);
+        if !topic.starts_with(&prefix) {
+            return;
+        }
+    }
+    let Some((node, leaf)) = split_topic(mount, topic) else {
         return;
     };
-    if base_call(&call) == base_call(mount_call) {
+    if node.eq_ignore_ascii_case(our_node) {
+        return;
+    }
+    // Our previous callsign topic. The node id replaced it.
+    if !is_node_uuid(&node) && station_is(our_calls, &node) {
         return;
     }
     match leaf {
+        TopicLeaf::Callsign => {
+            if note_name(stations, &node, &String::from_utf8_lossy(payload)) {
+                let _ = events.try_send(MqttEvt::Stations(station_list(stations)));
+            }
+        }
         TopicLeaf::Status => {
-            let online = status_online(&String::from_utf8_lossy(payload));
-            let changed = if online {
-                stations.insert(call)
-            } else {
-                stations.remove(&call)
-            };
-            if changed {
-                let _ = events.try_send(MqttEvt::Stations(stations.iter().cloned().collect()));
+            let (online, call) = presence_update(&node, &String::from_utf8_lossy(payload));
+            if note_presence(stations, &node, online, &call) {
+                let _ = events.try_send(MqttEvt::Stations(station_list(stations)));
             }
         }
         TopicLeaf::Ax25 => {
             if payload.is_empty() {
                 return;
             }
-            if stations.insert(call) {
-                let _ = events.try_send(MqttEvt::Stations(stations.iter().cloned().collect()));
+            // A callsign path is the station. A node path already learned the
+            // name from the retained callsign topic.
+            if !is_node_uuid(&node) && note_presence(stations, &node, true, &node) {
+                let _ = events.try_send(MqttEvt::Stations(station_list(stations)));
             }
             if for_us(payload, our_calls) {
                 let actions = sessions.receive(MQTT_PORT, payload, Instant::now());
@@ -635,6 +1029,8 @@ mod tests {
     fn mount_topic_is_gpng_then_the_callsign() {
         assert_eq!(mount_root("GPng"), "GPng");
         assert_eq!(mount_root("  "), "GPng");
+        assert_eq!(listen_filter("GPng", "nl", false), "GPng/#");
+        assert_eq!(listen_filter("GPng", "de", true), "GPng/DE/#");
         assert_eq!(station_topic("GPng", "nl", "nl0msk"), "GPng/NL/NL0MSK");
         assert_eq!(station_topic("GPng", "", "NL0MSK-2"), "GPng/NL/NL0MSK-2");
         assert_eq!(
@@ -646,6 +1042,66 @@ mod tests {
         assert!(split_topic("GPng", "other/NL/DL0ABC/ax25").is_none());
         assert!(status_online("online"));
         assert!(!status_online("offline"));
+    }
+
+    #[test]
+    fn a_callsign_change_keeps_the_same_node() {
+        let node = "00112233-4455-6677-8899-aabbccddeeff";
+        assert!(is_node_uuid(node));
+        assert_eq!(node_key(node).as_deref(), Some(node));
+        assert_eq!(station_topic("GPng", "nl", node), format!("GPng/NL/{node}"));
+        assert_eq!(
+            split_topic("GPng", &format!("GPng/NL/{node}/status"))
+                .unwrap()
+                .0,
+            node
+        );
+        assert!(split_topic("GPng", &format!("GPng/NL/{node}/callsign")).is_some());
+        assert_eq!(status_body(true), "online");
+        assert_eq!(status_body(false), "offline");
+        assert_eq!(
+            parse_status("online\ncallsign: NL0MSK"),
+            (true, "NL0MSK".into())
+        );
+        let mut stations = BTreeMap::new();
+        assert!(!note_name(&mut stations, node, "NL0MSK"));
+        let (online, call) = presence_update(node, "online");
+        assert!(online && call.is_empty());
+        assert!(note_presence(&mut stations, node, online, &call));
+        assert_eq!(station_list(&stations), vec!["NL0MSK".to_string()]);
+        assert!(note_name(&mut stations, node, "NL1NEW"));
+        assert_eq!(station_list(&stations), vec!["NL1NEW".to_string()]);
+        let (online, call) = presence_update(node, "offline");
+        assert!(!online);
+        assert!(note_presence(&mut stations, node, online, &call));
+        assert!(station_list(&stations).is_empty());
+        assert!(note_presence(&mut stations, node, true, ""));
+        assert_eq!(station_list(&stations), vec!["NL1NEW".to_string()]);
+        let (online, call) = presence_update("DL0ABC", "online");
+        assert!(online);
+        assert_eq!(call, "DL0ABC");
+    }
+
+    #[test]
+    fn the_machine_node_is_stable_in_this_process() {
+        let id = machine_node_id();
+        assert!(is_node_uuid(&id), "{id}");
+        assert_eq!(machine_node_id(), id);
+        let sample = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    AABBCCDD-1122-3344-5566-77889900AABB\r\n";
+        assert_eq!(
+            parse_reg_sz(sample, "MachineGuid").as_deref(),
+            Some("AABBCCDD-1122-3344-5566-77889900AABB")
+        );
+        assert_eq!(
+            parse_machine_id("00112233445566778899aabbccddeeff\n").as_deref(),
+            Some("00112233-4455-6677-8899-aabbccddeeff")
+        );
+        assert!(parse_machine_id("\n").is_none());
+        assert_eq!(
+            parse_platform_uuid("  \"IOPlatformUUID\" = \"AABBCCDD-1122-3344-5566-77889900AABB\"")
+                .as_deref(),
+            Some("aabbccdd-1122-3344-5566-77889900aabb")
+        );
     }
 
     #[test]

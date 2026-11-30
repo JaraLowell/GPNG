@@ -257,13 +257,14 @@ pub enum View {
         text: String,
         parent_beacon: bool,
     },
-    /// Broker host, port, username, password, and country. Applied on Use.
+    /// Broker host, port, username, password, country, and local only.
     Inet {
         host: String,
         port: String,
         username: String,
         password: String,
         country: String,
+        local_only: bool,
     },
 }
 

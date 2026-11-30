@@ -15,7 +15,7 @@
 //!   wa8ded / jhost  → TNC2 NORD><LINK TheFirmware hostmode (JHOST1/JHOST0)
 //!   tfpcx           → switch: up to three KISS or WA8DED plugins
 //!   kiss            → TAPR KISS over serial or TCP (FEND/FESC)
-//!   mqtt            → extra radio, port 12, plain TCP to topic GPng/{callsign}
+//!   mqtt            → extra radio, port 12, plain TCP to topic GPng/{country}/{node}
 //! ```
 
 pub mod ax25;

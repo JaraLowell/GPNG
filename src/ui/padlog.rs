@@ -1148,6 +1148,8 @@ mod tests {
         pad.push_monitor(PadKind::Incoming, "   heard");
         pad.push_monitor(PadKind::Own, "fm1 14:30 ME to CQ ctl UI");
         pad.push_monitor(PadKind::Own, "   sent");
+        pad.push_monitor(PadKind::Own, "*    14:30 ALL to CQ ctl UI");
+        pad.push_monitor(PadKind::Own, "   * beacon");
         let header = Color32::from_rgb(10, 20, 30);
         let payload = Color32::from_rgb(40, 50, 60);
         let info = Color32::from_rgb(70, 80, 90);
@@ -1156,6 +1158,8 @@ mod tests {
         assert_eq!(color_of(&job, "heard"), payload);
         assert_eq!(color_of(&job, "ME"), info);
         assert_eq!(color_of(&job, "sent"), payload);
+        assert_eq!(color_of(&job, "ALL"), info);
+        assert_eq!(color_of(&job, "beacon"), payload);
     }
 
     fn color_of(job: &LayoutJob, needle: &str) -> Color32 {

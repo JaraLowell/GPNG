@@ -185,7 +185,7 @@ monitor_foreground = "LightGreen"
 monitor_background = "Blue"
 monitor_infoerror = "Orange"
 connect_foreground = "White"
-connect_background = "Black"
+connect_background = "DarkGray"
 state_background = "Magenta"
 state_foreground = "White"
 state_invers_attr = "White"
@@ -229,13 +229,16 @@ invers_print = [27, 52, 27, 69]
 
 [mqtt]
 # Plain TCP to the broker. No TLS and no websocket.
-# This station is mounted at topic GPng/{country}/{callsign}.
+# The node is this PC, at GPng/{country}/{node}. It is not stored here.
+# status is online or offline. callsign is its own retained value.
 host = "mivabe.org"
 port = 1883
 username = "gpngdev"
 password = "hobbyradio"
 mount = "GPng"
 country = "NL"
+local_only = true
+enabled = true
 [window]
 x = 1298
 y = 68

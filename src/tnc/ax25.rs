@@ -99,7 +99,8 @@ pub fn monitor_ctl_line(
     format!("fm {src} to {dest}{via} ctl {ctl}")
 }
 
-/// `fm CALL…`, `fm2 CALL…`, or a radio name such as `Lora CALL…`.
+/// `fm CALL…`, `fm2 CALL…`, a radio name such as `Lora CALL…`, or `*    `
+/// when the packet left on every radio.
 /// The head includes the separator space.
 ///
 /// Digits glued to `fm` are the KISS port. Port 0 is written `fm` plus one
@@ -138,22 +139,30 @@ fn split_fm_port_tag(line: &str) -> Option<(&str, &str)> {
     Some((&line[..head_end], &line[head_end..]))
 }
 
-/// `Lora 14:30 SRC to DEST ctl …` or `cb   SRC to DEST ctl …`.
+/// `Lora 14:30 SRC to DEST ctl …`, `cb   SRC to DEST ctl …`, or `*    14:30 …`.
 fn split_alias_tag(line: &str) -> Option<(&str, &str)> {
     let rest = line.trim_start();
     let b = rest.as_bytes();
-    if b.is_empty() || !b[0].is_ascii_alphanumeric() {
+    if b.is_empty() {
         return None;
     }
-    if b.len() >= 2 && b[..2].eq_ignore_ascii_case(b"fm") {
+    let star = b[0] == b'*';
+    if !star && !b[0].is_ascii_alphanumeric() {
+        return None;
+    }
+    if !star && b.len() >= 2 && b[..2].eq_ignore_ascii_case(b"fm") {
         return None;
     }
     let mut i = 0;
-    while i < b.len() && i < 4 && b[i].is_ascii_alphanumeric() {
-        i += 1;
-    }
-    if i == 0 || b.get(i).is_some_and(|c| c.is_ascii_alphanumeric()) {
-        return None;
+    if star {
+        i = 1;
+    } else {
+        while i < b.len() && i < 4 && b[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        if i == 0 || b.get(i).is_some_and(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
     }
     let spaces = 4 - i + 1;
     if b.len() < i + spaces || !b[i..i + spaces].iter().all(|c| *c == b' ') {
@@ -249,6 +258,24 @@ pub fn apply_monitor_alias(line: &str, alias: &str) -> String {
     let lead_len = head.len() - head.trim_start().len();
     let lead = &head[..lead_len];
     format!("{lead}{alias:<4} {tail}")
+}
+
+/// `*` in the radio column: this copy went out on every radio, including iNET.
+pub fn mark_monitor_all(line: &str) -> String {
+    let Some((head, tail)) = split_monitor_fm(line) else {
+        return line.to_string();
+    };
+    let word = head.trim();
+    let digits = word.get(2..).unwrap_or("");
+    if word.len() < 2
+        || !word.as_bytes()[..2].eq_ignore_ascii_case(b"fm")
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return line.to_string();
+    }
+    let lead_len = head.len() - head.trim_start().len();
+    let lead = &head[..lead_len];
+    format!("{lead}{: <4} {tail}", "*")
 }
 
 fn clip_monitor_alias(alias: &str) -> String {
@@ -1028,6 +1055,11 @@ mod tests {
         assert_eq!(cb, "cb   14:30 NL1MSK to NL1AS ctl RR1v");
         assert_eq!(lora.find("14:30"), band.find("14:30"));
         assert_eq!(lora.find("14:30"), cb.find("14:30"));
+        let all = mark_monitor_all(&port1);
+        assert_eq!(all, "*    14:30 NL1MSK to NL1AS ctl RR1v");
+        assert_eq!(all.find("14:30"), lora.find("14:30"));
+        assert!(split_monitor_fm(&all).is_some());
+        assert!(split_monitor_fm("   * NL0MSK Listening").is_none());
         assert!(split_monitor_fm(&lora).is_some());
         assert!(split_monitor_fm(&cb).is_some());
         assert_eq!(tag_kiss_port(&cb, 3), cb);
