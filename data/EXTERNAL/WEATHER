@@ -12,8 +12,8 @@ The drawing is chosen from the weerlive image word (lichtbewolkt, zonnig, ...).
 
 import requests
 
-API_KEY = "82e91706973448b7a91706973408b770"
-STATION_ID = "IMUSSE20"
+API_KEY = "<YOUR WU UNDERGROUND API KEY>"
+STATION_ID = "<YOUR WU UNDERGROUND DEVICE>"
 STATION_URL = (
     f"https://api.weather.com/v2/pws/observations/current"
     f"?stationId={STATION_ID}&format=json&units=m"

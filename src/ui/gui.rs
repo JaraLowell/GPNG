@@ -416,6 +416,7 @@ pub struct GpGuiApp {
     /// Per-channel TFPCX radio. Empty uses [`TncConfig::channel_port`].
     channel_radio: Vec<Option<u8>>,
     icon_tex: Vec<TextureHandle>,
+    min_window_size_ppp: Option<f32>,
     /// `assets/start.png`, drawn above the radio card until Use this.
     start_screen: Option<TextureHandle>,
     /// Last measured height of the TFPCX radio card, so the picture can leave room for it.
@@ -436,7 +437,7 @@ pub struct GpGuiApp {
     radio_heard: HashMap<String, u8>,
     /// Frames just handed between MQTT and a radio, so the echo is not looped.
     mqtt_recent: VecDeque<(u64, Instant)>,
-    /// Outgoing copies still being gathered. One line marked `*` once every radio has it.
+    /// Outgoing copies still being gathered. One line marked `CON*` once every radio has it.
     own_tx: Vec<OwnTx>,
     /// `update` gathers radio and iNET copies before listing them.
     own_tx_hold: bool,
@@ -876,6 +877,7 @@ impl GpGuiApp {
             connect_force_port: None,
             channel_radio: vec![None; channels as usize + 1],
             icon_tex,
+            min_window_size_ppp: None,
             start_screen,
             start_card_height: 0.0,
             link_tex,
@@ -2443,7 +2445,7 @@ impl GpGuiApp {
     ///
     /// UI copies are kept together. TFPCX keys the modems one after another,
     /// and iNET publishes at once, so the lines arrive seconds apart. One
-    /// packet that leaves on more than one radio is shown once, with `*`.
+    /// packet that leaves on more than one radio is shown once, with `CON*`.
     fn note_kiss_tx(&mut self, port: u8, raw: &[u8]) {
         let Some(frame) = ax25::parse_frame(raw) else {
             self.push_mon_line(
@@ -6284,6 +6286,17 @@ impl GpGuiApp {
         ctx.request_repaint();
     }
 
+    fn sync_min_window_size(&mut self, ctx: &Context, pixels_per_point: f32) {
+        if self.min_window_size_ppp == Some(pixels_per_point) {
+            return;
+        }
+        let min_w = icon_row_min_width(pixels_per_point, ICON_TOOLBAR_SLOTS);
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+            min_w, 700.0,
+        )));
+        self.min_window_size_ppp = Some(pixels_per_point);
+    }
+
     fn open_setup(&mut self) {
         self.show_setup = true;
         self.setup_pane = self.active;
@@ -9892,10 +9905,7 @@ impl eframe::App for GpGuiApp {
         // Each art pixel is a 2×2 block, so the one-pixel lettering stays even.
         let ppp = ctx.pixels_per_point();
         let icons_h = icon_strip_height(ppp);
-        let min_w = icon_row_min_width(ppp, ICON_TOOLBAR_SLOTS);
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
-            min_w, 700.0,
-        )));
+        self.sync_min_window_size(ctx, ppp);
         let session_h = if self.show_session_bar() { 26.0 } else { 0.0 };
         // Idle: 2 magenta rows beside the clock. Transfer adds a full-width
         // strip under the clock (thin path/bytes/status + taller bar/times).
@@ -18100,6 +18110,44 @@ mod input_tests {
     }
 
     #[test]
+    fn minimum_window_size_is_sent_only_on_first_frame_or_scale_change() {
+        with_offline_app("wa8ded", |app, _, ctx| {
+            for (ppp, expected) in [
+                (1.0, true),
+                (1.0, false),
+                (2.0, true),
+                (2.0, false),
+                (1.0, true),
+                (0.8, true),
+                (0.9, true),
+            ] {
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    app.sync_min_window_size(ctx, ppp);
+                });
+                let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+                let sizes: Vec<_> = commands
+                    .iter()
+                    .filter_map(|command| match command {
+                        egui::ViewportCommand::MinInnerSize(size) => Some(*size),
+                        _ => None,
+                    })
+                    .collect();
+                if expected {
+                    assert_eq!(
+                        sizes,
+                        vec![egui::vec2(
+                            icon_row_min_width(ppp, ICON_TOOLBAR_SLOTS),
+                            700.0
+                        )]
+                    );
+                } else {
+                    assert!(sizes.is_empty());
+                }
+            }
+        });
+    }
+
+    #[test]
     fn icon_editor_up_increases_and_down_decreases_icons_and_both_colors() {
         with_offline_app("wa8ded", |app, _, ctx| {
             let icon = crate::ui::icons::GpIcon {
@@ -19250,7 +19298,7 @@ mod input_tests {
                 .map(|line| line.text.clone())
                 .collect();
             assert_eq!(headers.len(), 1, "{headers:?}");
-            assert!(headers[0].starts_with("*"), "{headers:?}");
+            assert!(headers[0].starts_with("CON*"), "{headers:?}");
         });
     }
 
@@ -19285,7 +19333,7 @@ mod input_tests {
                 .collect();
             assert_eq!(headers.len(), 1, "{headers:?}");
             assert!(
-                headers[0].starts_with("*"),
+                headers[0].starts_with("CON*"),
                 "expected every-radio mark, got {headers:?}"
             );
         });
