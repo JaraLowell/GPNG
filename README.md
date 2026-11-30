@@ -17,6 +17,9 @@ to set up your station.
 
 ![afbeelding](https://i.gyazo.com/d8bde765d19db1ee5ba339240dbeb1f7.jpg)
 
+Link Together TNC Radio's or TNC2 Modems or Lora via AXLora or MQTT GNPG iNET, call to each other over AX.25
+![afbeelding](https://raw.githubusercontent.com/JaraLowell/GPNG/refs/heads/main/GPNGInfo.jpg)
+
 Use **Radio setup** when GPNG starts to enter your call sign and choose the
 TNC: KISS, TAPR TNC-2 WA8DED, Baycom, or TFPCX. TFPCX is for a station with
 more than one modem. Select a serial port and speed, or the TCP address and
