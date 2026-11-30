@@ -18,18 +18,18 @@ locator = ""
 # Legacy: SERNR / SERPORT / SERIRQ / SERBAUD
 # Prefer a modern device path (USB-serial). SERPORT/SERIRQ remain optional
 # for documentation / migration from DOS IO-port based setups.
-port = "COM4" # Linux/macOS examples: "/dev/ttyUSB0", "/dev/tty.usbserial-*"
+port = "COM9" # Linux/macOS examples: "/dev/ttyUSB0", "/dev/tty.usbserial-*"
 # TM-D710 KISS: Kenwood docs use 9600 here — must match radio Menu PC PORT SPEED
 # (9600/19200/38400/57600). Only set 19200 if the radio menu is also 19200.
-baud = 4800 # SERBAUD
-com_number = 4 # SERNR (informational when `port` is set)
+baud = 115200 # SERBAUD
+com_number = 9 # SERNR (informational when `port` is set)
 # Optional DOS legacy fields (omit when unused — TOML has no null):
 # io_port = 0x3F8      # SERPORT — unused on modern USB-serial
 # irq = 4              # SERIRQ — unused on modern USB-serial
 fast_poll = "auto"     # FASTPOLL: "auto" | "on" | "off"
 multiport = "auto"     # MULTIPORT: "auto" | "on" | "off"
 
-port_detail = "Prolific USB-to-Serial Comm Port"
+port_detail = "Silicon Labs CP210x USB to UART Bridge"
 [session]
 # Legacy: CHANNELS, MAXSPY, buffers, bells, remote, spy, …
 channels = 10
@@ -153,7 +153,7 @@ wa8ded_line_delay_ms = 300
 
 # Modem driver (only one is loaded): "wa8ded" (aliases: jhost, hostmode),
 # "tfpcx" (soft-TNC), or "kiss" (TAPR KISS over serial or TCP).
-protocol = "wa8ded"
+protocol = "kiss"
 
 # Monitor flags at connect — expanded as %M in WA8DED.INI / KISS.INI (e.g. M %M → M IUSC).
 monitor_mode = "IUSC"
@@ -171,6 +171,7 @@ kiss_close_section = "close"
 kiss_char_delay_ms = 30
 kiss_line_delay_ms = 300
 kiss_exit_delay_ms = 5000  # settle after RESTART (classic KISSINIT -D exit)
+kiss_dtr_pulse = false     # true = pulse DTR before KISS exit (resets many TNCs)
 
 links = [{ protocol = "kiss", ports = [1], transport = "serial", serial_port = "COM7", baud = 19200, tcp_host = "127.0.0.1", tcp_port = 8200, alias = "CB24" }, { protocol = "kiss", ports = [2], transport = "serial", serial_port = "COM6", baud = 9600, tcp_host = "127.0.0.1", tcp_port = 8200, alias = "70CM" }, { protocol = "off", ports = [3], transport = "serial", serial_port = "COM8", baud = 9600, tcp_host = "192.168.178.193", tcp_port = 8100, alias = "Lora" }]
 channel_ports = []
@@ -239,3 +240,13 @@ mount = "GPng"
 country = "NL"
 local_only = true
 enabled = false
+<<<<<<< HEAD
+
+[window]
+x = 375
+y = 107
+width = 1155
+height = 820
+maximized = false
+=======
+>>>>>>> c10fb475d7b5d6769f7fe42f9191ee795a2c2067

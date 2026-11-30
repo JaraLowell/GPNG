@@ -1556,6 +1556,8 @@ pub struct TncConfig {
     pub kiss_line_delay_ms: u64,
     /// Settle delay after the section (ms). Classic `-D` exit time; Kenwood often 5000.
     pub kiss_exit_delay_ms: u64,
+    /// Pulse DTR low/high before the KISS exit. Many TNCs and USB-serial cables reset on it.
+    pub kiss_dtr_pulse: bool,
     /// WA8DED open/close INI (`[open]` / `[status]` / `[close]`). Empty → use `init`/`deinit` vectors.
     pub wa8ded_ini: String,
     /// Pause after each WA8DED.INI hostmode command while waiting for a reply (ms).
@@ -1617,6 +1619,7 @@ impl Default for TncConfig {
             kiss_char_delay_ms: 30,
             kiss_line_delay_ms: 300,
             kiss_exit_delay_ms: 5000,
+            kiss_dtr_pulse: false,
             wa8ded_ini: "data/WA8DED.INI".into(),
             wa8ded_line_delay_ms: 300,
             monitor_mode: "IUSC".into(),

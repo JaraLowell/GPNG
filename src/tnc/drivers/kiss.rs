@@ -115,9 +115,11 @@ impl KissLink {
         }
     }
 
-    fn leave_kiss_for_commands(&mut self) {
+    fn leave_kiss_for_commands(&mut self, pulse_dtr: bool) {
         if let Self::Serial(s) = self {
-            s.pulse_dtr();
+            if pulse_dtr {
+                s.pulse_dtr();
+            }
             let _ = s.kiss_exit();
             std::thread::sleep(Duration::from_millis(1500));
             s.flush_input();
@@ -210,7 +212,7 @@ fn run_link(
 
     if !link.is_tcp() {
         // Soft-restart recovery: radio may still be in KISS from last run.
-        link.leave_kiss_for_commands();
+        link.leave_kiss_for_commands(tnc_cfg.kiss_dtr_pulse);
         if let Err(err) = run_kiss_init(&mut link, tnc_cfg) {
             let _ = events.blocking_send(TncEvent::Warning(format!("KISS.INI: {err}")));
         }
@@ -317,7 +319,7 @@ fn recycle_serial(
     drop(std::mem::replace(link, KissLink::Idle));
     *link = KissLink::open(serial, tnc_cfg)?;
     link.watch(events.clone());
-    link.leave_kiss_for_commands();
+    link.leave_kiss_for_commands(tnc_cfg.kiss_dtr_pulse);
     if let Err(err) = run_kiss_init(link, tnc_cfg) {
         let _ = events.blocking_send(TncEvent::Warning(format!("KISS.INI: {err}")));
     }
@@ -445,7 +447,7 @@ fn handle_command(
                     link.label()
                 )));
             } else {
-                link.leave_kiss_for_commands();
+                link.leave_kiss_for_commands(tnc_cfg.kiss_dtr_pulse);
                 if let Err(err) = run_kiss_init(link, tnc_cfg) {
                     let _ = events.blocking_send(TncEvent::Warning(format!("KISS.INI: {err}")));
                 }
