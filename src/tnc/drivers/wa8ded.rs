@@ -115,7 +115,15 @@ fn run_hostmode(
                 let _ = events.blocking_send(TncEvent::LinkDown("shutdown".into()));
                 return Ok(());
             }
-            Ok(TncCommand::HostFrame { channel, data }) => {
+            Ok(TncCommand::HostFrame { channel, mut data }) => {
+                // Hostmode commands are the text between <ESC> and <CR>; a trailing
+                // CR would be parsed as part of the argument (INVALID CALLSIGN).
+                while matches!(data.last(), Some(b'\r' | b'\n')) {
+                    data.pop();
+                }
+                if data.is_empty() {
+                    continue;
+                }
                 let mut reply = exchange(link, &mut stream, channel, true, &data, Some(events))?;
                 let command = String::from_utf8_lossy(&data);
                 if crate::tnc::mycall_command(&command).is_some() || data.starts_with(b"Y ") {
