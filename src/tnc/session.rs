@@ -14,6 +14,108 @@ pub struct ChannelConfig {
     pub channel: u8,
     pub port: u8,
     pub local: String,
+    /// Already in use on another path (radio vs iNET). The callsign stays
+    /// attached: an incoming call is not moved onto a different callsign.
+    pub elsewhere: bool,
+}
+
+/// First channel that answers as `local` and is not already taken.
+///
+/// Channel numbers are the terminal's. A driver does not invent one, and a
+/// free channel with a different callsign is not a substitute.
+pub(super) fn steer<'a, I>(
+    channels: I,
+    taken: impl Fn(u8) -> bool,
+    local: &str,
+) -> Option<&'a ChannelConfig>
+where
+    I: IntoIterator<Item = &'a ChannelConfig>,
+{
+    channels
+        .into_iter()
+        .find(|config| !config.elsewhere && !taken(config.channel) && config.local == local)
+}
+
+pub(super) fn same_endpoint(left: &ChannelConfig, right: &ChannelConfig) -> bool {
+    left.channel == right.channel && left.port == right.port && left.local == right.local
+}
+
+/// Call this station answers with for one more link to `peer`.
+///
+/// `circuits` are `(our call, their call)`. The same two calls in either
+/// order are one pair. The first link of that pair keeps the pool name.
+/// The next link of the same pair is that call with SSID +1, then the
+/// lowest number still free. A different station stays on the pool name.
+/// `None` when SSIDs 0..=15 are already in use for this pair.
+pub(crate) fn air_call_for_pair(
+    pool: &str,
+    peer: &str,
+    circuits: &[(&str, &str)],
+) -> Option<String> {
+    let ssid = pair_ssid(pool, peer, circuits)?;
+    Some(call_with_ssid(pool, ssid))
+}
+
+fn pair_ssid(pool: &str, peer: &str, circuits: &[(&str, &str)]) -> Option<u8> {
+    let mut used = [false; 16];
+    for &(a, b) in circuits {
+        let Some(our) = our_call_in_circuit(pool, peer, a, b) else {
+            continue;
+        };
+        let Some(ssid) = occupied_ssid(our, pool) else {
+            continue;
+        };
+        if (ssid as usize) < used.len() {
+            used[ssid as usize] = true;
+        }
+    }
+    let mut n = 0u8;
+    while n < 16 && used[n as usize] {
+        n += 1;
+    }
+    (n <= 15).then_some(n)
+}
+
+/// End of the circuit that is this station, when the other end is `peer`.
+fn our_call_in_circuit<'a>(pool: &str, peer: &str, a: &'a str, b: &'a str) -> Option<&'a str> {
+    let base = crate::cipher::base_call(pool);
+    let ours = |call: &str| crate::cipher::base_call(call).eq_ignore_ascii_case(&base);
+    let is_peer = |call: &str| call.eq_ignore_ascii_case(peer);
+    if ours(a) && is_peer(b) {
+        Some(a)
+    } else if ours(b) && is_peer(a) {
+        Some(b)
+    } else {
+        None
+    }
+}
+
+/// SSID this call occupies in `pool`. The configured pool name is 0,
+/// including when that name itself has no numeric suffix.
+fn occupied_ssid(call: &str, pool: &str) -> Option<u8> {
+    let base = crate::cipher::base_call(pool);
+    if !crate::cipher::base_call(call).eq_ignore_ascii_case(&base) {
+        return None;
+    }
+    if call.eq_ignore_ascii_case(pool) || call.eq_ignore_ascii_case(&base) {
+        return Some(0);
+    }
+    let (_, ssid) = call.split_once('-')?;
+    let n: u8 = ssid.parse().ok()?;
+    (n <= 15).then_some(n)
+}
+
+fn call_with_ssid(pool: &str, ssid: u8) -> String {
+    let base = crate::cipher::base_call(pool);
+    if ssid == 0 {
+        if pool.eq_ignore_ascii_case(&base) {
+            base
+        } else {
+            pool.to_ascii_uppercase()
+        }
+    } else {
+        format!("{base}-{ssid}")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +171,7 @@ pub enum SessionEvent {
     },
     Disconnected {
         channel: u8,
+        port: u8,
         reason: String,
     },
     Data {
@@ -448,7 +551,10 @@ impl KissSessions {
             SessionCommand::Configure(configs) => {
                 let configs = validate_configs(configs)?;
                 for (&ch, link) in &self.links {
-                    if configs.get(&ch) != Some(&link.config) {
+                    if configs
+                        .get(&ch)
+                        .is_none_or(|cfg| !same_endpoint(cfg, &link.config))
+                    {
                         return Err(format!(
                             "ch{ch}: disconnect before changing its callsign or radio port"
                         ));
@@ -473,7 +579,7 @@ impl KissSessions {
                         "ch{channel}: requested endpoint does not match session configuration"
                     ));
                 }
-                if self.links.contains_key(&channel) {
+                if config.elsewhere || self.links.contains_key(&channel) {
                     return Err(format!("ch{channel}: already in use"));
                 }
                 let remote = canonical_call(&remote)?;
@@ -526,12 +632,22 @@ impl KissSessions {
                 link.queued.clear();
                 link.inflight = None;
                 if let Some(other) = link.local_peer {
+                    let other_port = self
+                        .links
+                        .get(&other)
+                        .map(|link| link.config.port)
+                        .unwrap_or(link.config.port);
                     self.links.remove(&other);
-                    disconnected(other, "local disconnect", out);
-                    disconnected(channel, "local disconnect", out);
+                    disconnected(other, other_port, "local disconnect", out);
+                    disconnected(channel, link.config.port, "local disconnect", out);
                 } else if link.state == State::Connecting {
                     link.disc(out);
-                    disconnected(channel, "connection attempt cancelled", out);
+                    disconnected(
+                        channel,
+                        link.config.port,
+                        "connection attempt cancelled",
+                        out,
+                    );
                 } else {
                     link.state = State::Disconnecting;
                     link.timer = Some(now);
@@ -571,6 +687,34 @@ impl KissSessions {
             }
         }
         Ok(())
+    }
+
+    fn pair_circuits(&self, port: u8) -> Vec<(String, String)> {
+        self.links
+            .values()
+            .filter(|link| link.config.port == port)
+            .map(|link| (link.config.local.clone(), link.remote.clone()))
+            .collect()
+    }
+
+    /// UA whose source SSID is not the call we sent SABM to. The called
+    /// station stepped its own SSID because this from/to pair was already up.
+    fn take_bumped_answer(&mut self, port: u8, frame: &Ax25Frame) -> Option<u8> {
+        if frame.kind != Ax25FrameType::Ua || frame.command || !frame.poll {
+            return None;
+        }
+        let ch = self.links.iter().find_map(|(&ch, link)| {
+            (link.config.port == port
+                && link.state == State::Connecting
+                && link.config.local == frame.dest
+                && crate::cipher::base_call(&link.remote)
+                    .eq_ignore_ascii_case(&crate::cipher::base_call(&frame.src)))
+                .then_some(ch)
+        })?;
+        if let Some(link) = self.links.get_mut(&ch) {
+            link.remote = frame.src.clone();
+        }
+        Some(ch)
     }
 
     fn find(&self, port: u8, local: &str, remote: &str) -> Option<u8> {
@@ -632,7 +776,20 @@ impl KissSessions {
                     link.connected(true, &mut out);
                 }
                 link.send_next(now, &mut out);
-            } else if let Some(config) = self.incoming_config(port, &frame.dest) {
+            } else if let Some(mut config) = self.incoming_config(port, &frame.dest) {
+                let circuits = self.pair_circuits(port);
+                let refs: Vec<(&str, &str)> = circuits
+                    .iter()
+                    .map(|(ours, theirs)| (ours.as_str(), theirs.as_str()))
+                    .collect();
+                let Some(local) = air_call_for_pair(&config.local, &frame.src, &refs) else {
+                    reply(&frame, port, false, &mut out);
+                    return out;
+                };
+                config.local = local;
+                if let Some(stored) = self.configs.get_mut(&config.channel) {
+                    stored.local = config.local.clone();
+                }
                 let mut link = Link::new(
                     config.clone(),
                     frame.src.clone(),
@@ -641,7 +798,7 @@ impl KissSessions {
                 );
                 link.reset(now);
                 link.state = State::Connected;
-                reply(&frame, port, true, &mut out);
+                reply_from(&frame, port, &config.local, &mut out);
                 link.connected(false, &mut out);
                 self.links.insert(config.channel, link);
             } else if self.owns(port, &frame.dest) {
@@ -649,7 +806,7 @@ impl KissSessions {
             }
             return out;
         }
-        let Some(ch) = channel else {
+        let Some(ch) = channel.or_else(|| self.take_bumped_answer(port, &frame)) else {
             if self.owns(port, &frame.dest)
                 && frame.command
                 && (frame.kind == Ax25FrameType::Disc
@@ -665,17 +822,19 @@ impl KissSessions {
         }
         if frame.kind == Ax25FrameType::Disc && frame.command {
             let ua = link.state != State::Connecting;
+            let link_port = link.config.port;
             reply(&frame, port, ua, &mut out);
             self.links.remove(&ch);
-            disconnected(ch, "peer disconnected", &mut out);
+            disconnected(ch, link_port, "peer disconnected", &mut out);
             return out;
         }
         if frame.kind == Ax25FrameType::Dm
             && !frame.command
             && (frame.poll || link.state == State::Connected)
         {
+            let link_port = link.config.port;
             self.links.remove(&ch);
-            disconnected(ch, "peer refused or closed the link", &mut out);
+            disconnected(ch, link_port, "peer refused or closed the link", &mut out);
             return out;
         }
         if frame.kind == Ax25FrameType::Ua && !frame.command && frame.poll {
@@ -686,8 +845,9 @@ impl KissSessions {
                     link.connected(true, &mut out);
                 }
                 State::Disconnecting => {
+                    let link_port = link.config.port;
                     self.links.remove(&ch);
-                    disconnected(ch, "disconnect acknowledged", &mut out);
+                    disconnected(ch, link_port, "disconnect acknowledged", &mut out);
                 }
                 State::Connected => {}
             }
@@ -770,23 +930,26 @@ impl KissSessions {
             .any(|c| (self.any_kiss_port || c.port == port) && c.local == call)
     }
 
-    /// Free channel for an incoming SABM. TFPCX may move it onto the radio that called.
+    /// Free channel whose callsign is `local`. TFPCX may move it onto the radio that called.
     fn incoming_config(&self, port: u8, local: &str) -> Option<ChannelConfig> {
-        let free = |c: &ChannelConfig| c.local == local && !self.links.contains_key(&c.channel);
-        if let Some(config) = self
-            .configs
-            .values()
-            .find(|c| c.port == port && free(c))
-            .cloned()
-        {
+        let busy: Vec<u8> = self.links.keys().copied().collect();
+        let taken = |channel: u8| busy.contains(&channel);
+        if let Some(config) = steer(
+            self.configs.values().filter(|c| c.port == port),
+            &taken,
+            local,
+        ) {
+            let mut config = config.clone();
+            config.elsewhere = false;
             return Some(config);
         }
         if !self.any_kiss_port {
             return None;
         }
-        self.configs.values().find(|c| free(c)).map(|c| {
-            let mut config = c.clone();
+        steer(self.configs.values(), &taken, local).map(|config| {
+            let mut config = config.clone();
             config.port = port;
+            config.elsewhere = false;
             config
         })
     }
@@ -830,8 +993,13 @@ impl KissSessions {
             }
         }
         for ch in failed {
+            let link_port = self
+                .links
+                .get(&ch)
+                .map(|link| link.config.port)
+                .unwrap_or(0);
             self.links.remove(&ch);
-            disconnected(ch, "AX.25 retry limit exceeded", &mut out);
+            disconnected(ch, link_port, "AX.25 retry limit exceeded", &mut out);
         }
         out
     }
@@ -906,8 +1074,8 @@ impl KissSessions {
 
     pub fn close(&mut self, reason: &str) -> Vec<Action> {
         let mut out = Vec::new();
-        for ch in self.links.keys().copied() {
-            disconnected(ch, reason, &mut out);
+        for link in self.links.values() {
+            disconnected(link.config.channel, link.config.port, reason, &mut out);
         }
         self.links.clear();
         out
@@ -923,15 +1091,15 @@ impl KissSessions {
 
     /// Drop circuits on `ports` without sending DISC. The COM port is about to go away.
     pub fn close_on(&mut self, ports: &BTreeSet<u8>, reason: &str) -> Vec<Action> {
-        let channels: Vec<u8> = self
+        let channels: Vec<(u8, u8)> = self
             .links
             .iter()
             .filter(|(_, link)| ports.is_empty() || ports.contains(&link.config.port))
-            .map(|(channel, _)| *channel)
+            .map(|(channel, link)| (*channel, link.config.port))
             .collect();
         let mut out = Vec::new();
-        for channel in channels {
-            disconnected(channel, reason, &mut out);
+        for (channel, port) in channels {
+            disconnected(channel, port, reason, &mut out);
             self.links.remove(&channel);
         }
         out
@@ -958,9 +1126,10 @@ impl KissSessions {
     }
 }
 
-fn disconnected(channel: u8, reason: &str, out: &mut Vec<Action>) {
+fn disconnected(channel: u8, port: u8, reason: &str, out: &mut Vec<Action>) {
     out.push(Action::Event(SessionEvent::Disconnected {
         channel,
+        port,
         reason: reason.into(),
     }));
 }
@@ -973,6 +1142,15 @@ fn reply(frame: &Ax25Frame, port: u8, ua: bool, out: &mut Vec<Action>) {
         ax25::build_dm_via(&frame.src, &frame.dest, frame.poll, &refs(&via))
     };
     out.push(Action::Transmit { port, frame });
+}
+
+/// UA from `our` rather than the callsign the SABM was addressed to.
+fn reply_from(frame: &Ax25Frame, port: u8, our: &str, out: &mut Vec<Action>) {
+    let via = ax25::reply_via(&frame.via);
+    out.push(Action::Transmit {
+        port,
+        frame: ax25::build_ua_via(&frame.src, our, frame.poll, &refs(&via)),
+    });
 }
 
 fn refs(calls: &[String]) -> Vec<&str> {
@@ -1016,4 +1194,3 @@ pub(super) fn validate_via(via: Vec<String>) -> Result<Vec<String>, String> {
     }
     via.iter().map(|v| canonical_call(v)).collect()
 }
-

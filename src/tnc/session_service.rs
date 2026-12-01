@@ -12,8 +12,8 @@ use tokio::sync::mpsc;
 use crate::config::{HostProtocol, TncConfig};
 
 use super::session::{
-    canonical_call, command_channel, validate_configs, validate_via, Action, ChannelConfig,
-    KissSessions, SessionCommand, SessionEvent, Settings,
+    air_call_for_pair, canonical_call, command_channel, same_endpoint, steer, validate_configs,
+    validate_via, Action, ChannelConfig, KissSessions, SessionCommand, SessionEvent, Settings,
 };
 use super::{HostCode, TncCommand, TncEvent};
 
@@ -392,18 +392,193 @@ struct HostSessions {
     outgoing: BTreeSet<u8>,
     /// Radio port this adapter will accept. Plain WA8DED stays on 0.
     allowed_port: u8,
+    /// GUI channel -> WA8DED channel. The modem's numbers are not the GUI's.
+    tnc_of_ui: BTreeMap<u8, u8>,
+    /// Callsign last programmed on a WA8DED channel.
+    call_on_tnc: BTreeMap<u8, String>,
+    /// Modem channels kept on a callsign whose GUI channels are all in use,
+    /// so a new call can be answered with "no free channel".
+    parked: BTreeSet<u8>,
+    /// Last `Y` value sent. `0` means incoming is closed.
+    y_limit: u8,
 }
 
 impl HostSessions {
-    fn incoming_limit(&self) -> TncCommand {
-        host_frame(
-            0,
-            format!(
-                "Y {}",
-                self.configs.keys().next_back().copied().unwrap_or(0)
-            )
-            .into_bytes(),
+    fn ui_of_tnc(&self, tnc: u8) -> Option<u8> {
+        self.tnc_of_ui
+            .iter()
+            .find_map(|(&ui, &hardware)| (hardware == tnc).then_some(ui))
+    }
+
+    fn tnc_busy(&self, tnc: u8) -> bool {
+        self.parked.contains(&tnc) || self.tnc_of_ui.values().any(|hardware| *hardware == tnc)
+    }
+
+    fn tnc_for(&self, ui: u8) -> Option<u8> {
+        self.tnc_of_ui.get(&ui).copied()
+    }
+
+    fn live(&self, ui: u8) -> bool {
+        self.connected.contains_key(&ui) || self.pending.contains_key(&ui)
+    }
+
+    /// Modem channel for a GUI channel. Live circuits keep theirs; a free GUI
+    /// channel takes the lowest free modem channel, which may not be the same number.
+    fn claim_tnc(&mut self, ui: u8) -> Result<u8, String> {
+        if let Some(tnc) = self.tnc_of_ui.get(&ui).copied() {
+            return Ok(tnc);
+        }
+        if let Some(tnc) = (1..=10).find(|channel| !self.tnc_busy(*channel)) {
+            self.tnc_of_ui.insert(ui, tnc);
+            return Ok(tnc);
+        }
+        let tnc = self
+            .parked
+            .iter()
+            .copied()
+            .next()
+            .ok_or_else(|| "no free TNC channel".to_string())?;
+        self.parked.remove(&tnc);
+        self.tnc_of_ui.insert(ui, tnc);
+        Ok(tnc)
+    }
+
+    fn program(&mut self, tnc: u8, local: &str, raw: &mut Vec<TncCommand>) {
+        if self.call_on_tnc.get(&tnc).map(String::as_str) != Some(local) {
+            raw.push(host_frame(tnc, format!("I {local}").into_bytes()));
+        }
+        self.call_on_tnc.insert(tnc, local.to_string());
+    }
+
+    /// Point each GUI channel this radio may answer at a modem channel, and
+    /// program that modem channel with the GUI channel's callsign. A callsign
+    /// whose GUI channels are all in use keeps one modem channel so the TNC
+    /// can still answer, and that circuit is refused.
+    fn align(&mut self) -> Vec<TncCommand> {
+        let idle: Vec<u8> = self
+            .tnc_of_ui
+            .keys()
+            .copied()
+            .filter(|ui| !self.live(*ui))
+            .collect();
+        for ui in idle {
+            self.tnc_of_ui.remove(&ui);
+        }
+        self.parked.clear();
+        let wanted: Vec<(u8, String)> = self
+            .configs
+            .values()
+            .filter(|config| !config.elsewhere && !self.live(config.channel))
+            .map(|config| (config.channel, config.local.clone()))
+            .collect();
+        let mut raw = Vec::new();
+        for (ui, local) in wanted {
+            let Some(tnc) = (1..=10).find(|channel| !self.tnc_busy(*channel)) else {
+                break;
+            };
+            self.tnc_of_ui.insert(ui, tnc);
+            self.program(tnc, &local, &mut raw);
+        }
+        let covered: BTreeSet<String> = self
+            .tnc_of_ui
+            .iter()
+            .filter_map(|(&ui, &tnc)| {
+                self.call_on_tnc
+                    .get(&tnc)
+                    .cloned()
+                    .or_else(|| self.configs.get(&ui).map(|config| config.local.clone()))
+            })
+            .collect();
+        let mut calls: Vec<String> = self
+            .configs
+            .values()
+            .map(|config| config.local.clone())
+            .collect();
+        calls.sort();
+        calls.dedup();
+        for call in calls {
+            if covered.contains(&call) {
+                continue;
+            }
+            let Some(tnc) = (1..=10).find(|channel| !self.tnc_busy(*channel)) else {
+                break;
+            };
+            self.parked.insert(tnc);
+            self.program(tnc, &call, &mut raw);
+        }
+        raw
+    }
+
+    fn mapping_fits(&self, ui: u8, call: &str) -> bool {
+        self.configs
+            .get(&ui)
+            .is_some_and(|config| !config.elsewhere && config.local == call)
+    }
+
+    /// GUI channel for a modem channel. A live circuit keeps its GUI channel.
+    /// An idle pair that no longer matches the destination call is dropped,
+    /// and the circuit takes the next free GUI channel with that call.
+    fn place(&mut self, tnc: u8) -> Option<u8> {
+        let call = self.call_on_tnc.get(&tnc).cloned()?;
+        if let Some(ui) = self.ui_of_tnc(tnc) {
+            if self.live(ui) || self.mapping_fits(ui, &call) {
+                return Some(ui);
+            }
+            self.tnc_of_ui.remove(&ui);
+        }
+        let ui = self.steer_ui(&call)?;
+        let stale: Vec<u8> = self
+            .tnc_of_ui
+            .iter()
+            .filter(|(&ui, &hardware)| hardware == tnc && !self.live(ui))
+            .map(|(&ui, _)| ui)
+            .collect();
+        for ui in stale {
+            self.tnc_of_ui.remove(&ui);
+        }
+        self.parked.remove(&tnc);
+        self.tnc_of_ui.insert(ui, tnc);
+        Some(ui)
+    }
+
+    /// Terminal channel that answers as `local`, skipping channels in use.
+    fn steer_ui(&self, local: &str) -> Option<u8> {
+        let busy: Vec<u8> = self
+            .connected
+            .keys()
+            .chain(self.pending.keys())
+            .chain(self.tnc_of_ui.keys())
+            .copied()
+            .collect();
+        steer(
+            self.configs.values(),
+            |channel| busy.contains(&channel),
+            local,
         )
+        .map(|config| config.channel)
+    }
+
+    /// Live `(our call, their call)` pairs, skipping the channel being placed.
+    fn pair_circuits(&self, except: u8) -> Vec<(String, String)> {
+        let mut circuits = Vec::new();
+        for (&channel, remote) in self.connected.iter().chain(
+            self.pending
+                .iter()
+                .map(|(channel, (remote, _))| (channel, remote)),
+        ) {
+            if channel == except {
+                continue;
+            }
+            let Some(local) = self.configs.get(&channel).map(|config| config.local.clone()) else {
+                continue;
+            };
+            circuits.push((local, remote.clone()));
+        }
+        circuits
+    }
+
+    fn incoming_limit(&self) -> TncCommand {
+        host_frame(0, format!("Y {}", self.y_limit).into_bytes())
     }
 
     fn restore_after(&self, command: &TncCommand) -> Vec<TncCommand> {
@@ -423,9 +598,16 @@ impl HostSessions {
         self.configs
             .values()
             .filter(|c| {
-                !self.pending.contains_key(&c.channel) && !self.connected.contains_key(&c.channel)
+                !c.elsewhere
+                    && !self.pending.contains_key(&c.channel)
+                    && !self.connected.contains_key(&c.channel)
+                    && self.tnc_of_ui.contains_key(&c.channel)
             })
-            .map(|c| host_frame(c.channel, format!("I {}", c.local).into_bytes()))
+            .filter_map(|c| {
+                self.tnc_for(c.channel).map(|tnc| {
+                    host_frame(tnc, format!("I {}", c.local).into_bytes())
+                })
+            })
             .collect()
     }
 
@@ -446,22 +628,35 @@ impl HostSessions {
                     return Err("TNC2 hostmode supports logical channels 1..10".into());
                 }
                 for ch in self.pending.keys().chain(self.connected.keys()) {
-                    if self.configs.get(ch) != configs.get(ch) {
-                        return Err(format!("ch{ch}: disconnect before changing its identity"));
+                    match (self.configs.get(ch), configs.get(ch)) {
+                        (Some(old), Some(new)) if same_endpoint(old, new) => {}
+                        _ => {
+                            return Err(format!("ch{ch}: disconnect before changing its identity"));
+                        }
                     }
                 }
-                let changed = self.configs != configs;
+                let changed = self.configs.len() != configs.len()
+                    || self.configs.iter().any(|(channel, old)| {
+                        configs
+                            .get(channel)
+                            .is_none_or(|new| !same_endpoint(old, new))
+                    });
                 if changed {
                     raw.push(host_frame(0, b"Y 0".to_vec()));
-                }
-                for c in configs.values() {
-                    if self.configs.get(&c.channel) != Some(c) {
-                        raw.push(host_frame(c.channel, format!("I {}", c.local).into_bytes()));
-                    }
+                    self.y_limit = 0;
                 }
                 self.configs = configs;
-                if changed {
-                    raw.push(self.incoming_limit());
+                raw.extend(self.align());
+                let limit = self
+                    .tnc_of_ui
+                    .values()
+                    .copied()
+                    .chain(self.parked.iter().copied())
+                    .max()
+                    .unwrap_or(0);
+                if self.y_limit != limit {
+                    raw.push(host_frame(0, format!("Y {limit}").into_bytes()));
+                    self.y_limit = limit;
                 }
             }
             SessionCommand::Connect {
@@ -480,21 +675,33 @@ impl HostSessions {
                         "ch{channel}: requested endpoint does not match session configuration"
                     ));
                 }
-                if self.pending.contains_key(&channel) || self.connected.contains_key(&channel) {
+                if config.elsewhere
+                    || self.pending.contains_key(&channel)
+                    || self.connected.contains_key(&channel)
+                {
                     return Err(format!("ch{channel}: already in use"));
                 }
                 let remote = canonical_call(&remote)?;
                 let via = validate_via(via)?;
+                let programmed = config.local.clone();
                 let command = format!("C {remote} {}", via.join(" "))
                     .trim_end()
                     .as_bytes()
                     .to_vec();
+                let tnc = self.claim_tnc(channel)?;
+                if self.call_on_tnc.get(&tnc) != Some(&programmed) {
+                    raw.push(host_frame(tnc, format!("I {programmed}").into_bytes()));
+                    self.call_on_tnc.insert(tnc, programmed);
+                }
                 self.pending.insert(channel, (remote, via));
                 self.outgoing.insert(channel);
-                raw.push(host_frame(channel, command));
+                raw.push(host_frame(tnc, command));
             }
             SessionCommand::Disconnect { channel } => {
-                raw.push(host_frame(channel, b"D".to_vec()));
+                let tnc = self
+                    .tnc_for(channel)
+                    .ok_or_else(|| format!("ch{channel}: no modem channel"))?;
+                raw.push(host_frame(tnc, b"D".to_vec()));
             }
             SessionCommand::Send { channel, data, id } => {
                 if id.is_some() {
@@ -509,7 +716,13 @@ impl HostSessions {
                 if channel != 0 && !self.connected.contains_key(&channel) {
                     return Err(format!("ch{channel}: no established hostmode connection"));
                 }
-                raw.push(TncCommand::HostData { channel, data });
+                let tnc = if channel == 0 {
+                    0
+                } else {
+                    self.tnc_for(channel)
+                        .ok_or_else(|| format!("ch{channel}: no modem channel"))?
+                };
+                raw.push(TncCommand::HostData { channel: tnc, data });
             }
         }
         Ok(raw)
@@ -519,21 +732,31 @@ impl HostSessions {
         let TncEvent::HostFrame {
             mut channel,
             code,
-            ref payload,
+            payload,
         } = event
         else {
             return (Some(event), Vec::new());
         };
-        let text = String::from_utf8_lossy(payload);
+        let text = String::from_utf8_lossy(&payload).into_owned();
         let upper = text.to_ascii_uppercase();
         if code == HostCode::Error {
-            self.pending.remove(&channel);
-            self.outgoing.remove(&channel);
+            let Some(ui) = self.ui_of_tnc(channel) else {
+                return (
+                    None,
+                    vec![Action::Warning(format!(
+                        "WA8DED channel {channel}: {}",
+                        text.trim()
+                    ))],
+                );
+            };
+            self.pending.remove(&ui);
+            self.outgoing.remove(&ui);
+            self.tnc_of_ui.remove(&ui);
             return (
                 None,
                 vec![Action::Event(SessionEvent::Error {
-                    channel: (channel != 0).then_some(channel),
-                    reason: format!("TNC2 ch{channel}: {}", text.trim()),
+                    channel: (ui != 0).then_some(ui),
+                    reason: format!("TNC2 ch{ui}: {}", text.trim()),
                 })],
             );
         }
@@ -541,16 +764,42 @@ impl HostSessions {
         if channel == 0 && status {
             channel = tagged_channel(&text).unwrap_or(0);
         }
-        if code == HostCode::Data && channel != 0 && !self.configs.contains_key(&channel) {
-            return (
-                None,
-                vec![Action::Warning(format!(
-                    "ch{channel}: data received before hostmode channel configuration"
-                ))],
-            );
+        let tnc = channel;
+        let connecting = status && upper.contains("CONNECTED TO ");
+        if let Some(ui) = self.ui_of_tnc(tnc) {
+            channel = ui;
+        } else if !connecting {
+            // Channel 0 is the modem's command and monitor channel. Any other
+            // unmapped modem channel is not a GUI channel, so it stays off the pads.
+            if tnc == 0 {
+                return (
+                    Some(TncEvent::HostFrame {
+                        channel: 0,
+                        code,
+                        payload,
+                    }),
+                    Vec::new(),
+                );
+            }
+            if code == HostCode::Data {
+                return (
+                    None,
+                    vec![Action::Warning(format!(
+                        "WA8DED channel {tnc}: data with no GUI channel"
+                    ))],
+                );
+            }
+            return (None, Vec::new());
         }
-        if channel == 0 || !self.configs.contains_key(&channel) {
-            return (Some(event), Vec::new());
+        if !connecting && (channel == 0 || !self.configs.contains_key(&channel)) {
+            return (
+                Some(TncEvent::HostFrame {
+                    channel,
+                    code,
+                    payload,
+                }),
+                Vec::new(),
+            );
         }
         if status {
             if [
@@ -565,13 +814,33 @@ impl HostSessions {
             .iter()
             .any(|s| upper.contains(s))
             {
+                let ours = self.connected.contains_key(&channel)
+                    || self.pending.contains_key(&channel)
+                    || self.tnc_of_ui.contains_key(&channel);
                 self.pending.remove(&channel);
                 self.connected.remove(&channel);
                 self.outgoing.remove(&channel);
+                self.tnc_of_ui.remove(&channel);
+                if !ours {
+                    return (
+                        Some(TncEvent::HostFrame {
+                            channel,
+                            code,
+                            payload,
+                        }),
+                        Vec::new(),
+                    );
+                }
+                let port = self
+                    .configs
+                    .get(&channel)
+                    .map(|config| config.port)
+                    .unwrap_or(self.allowed_port);
                 return (
                     None,
                     vec![Action::Event(SessionEvent::Disconnected {
                         channel,
+                        port,
                         reason: text.trim().into(),
                     })],
                 );
@@ -591,6 +860,36 @@ impl HostSessions {
                         )
                     }
                 };
+                match self.place(tnc) {
+                    Some(ui) => channel = ui,
+                    None => {
+                        let who = self
+                            .call_on_tnc
+                            .get(&tnc)
+                            .map(String::as_str)
+                            .unwrap_or("that callsign");
+                        return (
+                            None,
+                            vec![
+                                Action::HostCommand {
+                                    channel: tnc,
+                                    data: b"D".to_vec(),
+                                },
+                                Action::Warning(format!("no free channel for {who}")),
+                            ],
+                        );
+                    }
+                }
+                if !self.configs.contains_key(&channel) {
+                    self.tnc_of_ui.remove(&channel);
+                    return (
+                        None,
+                        vec![Action::HostCommand {
+                            channel: tnc,
+                            data: b"D".to_vec(),
+                        }],
+                    );
+                }
                 if self
                     .pending
                     .get(&channel)
@@ -598,11 +897,12 @@ impl HostSessions {
                 {
                     self.pending.remove(&channel);
                     self.outgoing.remove(&channel);
+                    self.tnc_of_ui.remove(&channel);
                     return (
                         None,
                         vec![
                             Action::HostCommand {
-                                channel,
+                                channel: tnc,
                                 data: b"D".to_vec(),
                             },
                             Action::Event(SessionEvent::Error {
@@ -617,6 +917,39 @@ impl HostSessions {
                 if self.connected.get(&channel) == Some(&remote) {
                     return (None, Vec::new());
                 }
+                let fresh =
+                    !self.pending.contains_key(&channel) && !self.connected.contains_key(&channel);
+                if fresh {
+                    let pool = self
+                        .call_on_tnc
+                        .get(&tnc)
+                        .cloned()
+                        .unwrap_or_else(|| self.configs[&channel].local.clone());
+                    let circuits = self.pair_circuits(channel);
+                    let refs: Vec<(&str, &str)> = circuits
+                        .iter()
+                        .map(|(ours, theirs)| (ours.as_str(), theirs.as_str()))
+                        .collect();
+                    let Some(local) = air_call_for_pair(&pool, &remote, &refs) else {
+                        self.tnc_of_ui.retain(|_, hardware| *hardware != tnc);
+                        return (
+                            None,
+                            vec![
+                                Action::HostCommand {
+                                    channel: tnc,
+                                    data: b"D".to_vec(),
+                                },
+                                Action::Warning(format!("no free channel for {pool}")),
+                            ],
+                        );
+                    };
+                    if local != pool {
+                        self.call_on_tnc.insert(tnc, local.clone());
+                        if let Some(config) = self.configs.get_mut(&channel) {
+                            config.local = local;
+                        }
+                    }
+                }
                 let via = self
                     .pending
                     .remove(&channel)
@@ -624,12 +957,17 @@ impl HostSessions {
                     .unwrap_or_default();
                 self.connected.insert(channel, remote.clone());
                 let config = &self.configs[&channel];
+                let local = self
+                    .call_on_tnc
+                    .get(&tnc)
+                    .cloned()
+                    .unwrap_or_else(|| config.local.clone());
                 return (
                     None,
                     vec![Action::Event(SessionEvent::Connected {
                         channel,
                         port: config.port,
-                        local: config.local.clone(),
+                        local,
                         remote,
                         via,
                         outgoing: self.outgoing.contains(&channel),
@@ -655,25 +993,45 @@ impl HostSessions {
                 ))],
             );
         }
-        (Some(event), Vec::new())
+        (
+            Some(TncEvent::HostFrame {
+                channel,
+                code,
+                payload,
+            }),
+            Vec::new(),
+        )
     }
 
     fn close(&mut self, reason: &str) -> Vec<Action> {
-        let channels: BTreeSet<_> = self
+        let channels: Vec<(u8, u8)> = self
             .connected
             .keys()
             .chain(self.pending.keys())
             .copied()
+            .map(|channel| {
+                let port = self
+                    .configs
+                    .get(&channel)
+                    .map(|config| config.port)
+                    .unwrap_or(self.allowed_port);
+                (channel, port)
+            })
             .collect();
         self.pending.clear();
         self.connected.clear();
         self.outgoing.clear();
+        self.tnc_of_ui.clear();
+        self.call_on_tnc.clear();
+        self.parked.clear();
         self.configs.clear();
+        self.y_limit = 0;
         channels
             .into_iter()
-            .map(|channel| {
+            .map(|(channel, port)| {
                 Action::Event(SessionEvent::Disconnected {
                     channel,
+                    port,
                     reason: reason.into(),
                 })
             })
@@ -698,4 +1056,3 @@ fn tagged_channel(text: &str) -> Option<u8> {
     }
     text[..len].parse().ok()
 }
-

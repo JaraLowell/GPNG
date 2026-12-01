@@ -64,6 +64,7 @@ pub use payload::{
 };
 pub use serial::{detect_serial_ports, DetectedPort};
 pub use session::{ChannelConfig, SessionCommand, SessionEvent};
+pub(crate) use session::air_call_for_pair;
 pub use wa8ded_ini::{
     resolve_wa8ded_ini, section_lines as wa8ded_section_lines, timing_banner_fallback,
 };

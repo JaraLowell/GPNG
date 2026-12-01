@@ -1669,13 +1669,15 @@ impl GpGuiApp {
         self.configure_sessions();
     }
 
+    /// Tell every path which channels it may answer. A channel already in use
+    /// on the other path stays listed, with its callsign, but is marked taken.
     fn configure_sessions(&mut self) -> bool {
         let configs = (1..=self.channels)
-            .filter(|channel| !self.channel_on_mqtt(*channel))
             .map(|channel| ChannelConfig {
                 channel,
                 port: self.radio_port_for_channel(channel),
                 local: self.effective_mycall(channel),
+                elsewhere: self.channel_on_mqtt(channel),
             })
             .collect();
         let ok = self.send_radio_session(SessionCommand::Configure(configs));
@@ -1705,6 +1707,7 @@ impl GpGuiApp {
     fn handle_session_event(&mut self, event: SessionEvent) {
         match event {
             SessionEvent::Error { channel, reason } => {
+                let mut released = false;
                 if let Some(ch) = channel.filter(|ch| (1..=self.channels).contains(ch)) {
                     if !self.channel_linked(ch) {
                         self.channel_connecting[usize::from(ch)] = None;
@@ -1713,6 +1716,7 @@ impl GpGuiApp {
                             if let Some(port) = self.channel_link_port.get_mut(usize::from(ch)) {
                                 *port = None;
                             }
+                            released = true;
                         }
                     }
                     self.pads[usize::from(ch)].push(PadKind::System, format!("*** {reason}"));
@@ -1735,7 +1739,9 @@ impl GpGuiApp {
                 self.status = reason.clone();
                 self.last_error = reason.clone();
                 self.log_event(format!("! {reason}"));
-                self.push_mqtt_config();
+                if released {
+                    self.configure_sessions();
+                }
             }
             SessionEvent::Connected {
                 channel,
@@ -1748,6 +1754,21 @@ impl GpGuiApp {
                 let idx = usize::from(channel);
                 if idx == 0 || idx > usize::from(self.channels) {
                     return;
+                }
+                if self.channel_linked(channel) {
+                    let shown = self.channel_link_port.get(idx).and_then(|slot| *slot);
+                    if shown.is_some() && shown != Some(port) {
+                        let command = SessionCommand::Disconnect { channel };
+                        if port == MQTT_PORT {
+                            self.send_mqtt_session(command);
+                        } else {
+                            self.send_radio_session(command);
+                        }
+                        self.log_event(format!(
+                            "ch{channel} is in use; closed the new {remote} circuit instead of moving the one already there"
+                        ));
+                        return;
+                    }
                 }
                 let was_linked = self.channel_linked(channel);
                 self.channel_connecting[idx] = None;
@@ -1766,10 +1787,21 @@ impl GpGuiApp {
                     self.play_connect_bell(channel);
                     self.finish_link_up(channel, !outgoing);
                 }
-                self.push_mqtt_config();
+                self.configure_sessions();
             }
-            SessionEvent::Disconnected { channel, reason } => {
+            SessionEvent::Disconnected {
+                channel,
+                port,
+                reason,
+            } => {
                 if !(1..=self.channels).contains(&channel) {
+                    return;
+                }
+                let shown = self
+                    .channel_link_port
+                    .get(usize::from(channel))
+                    .and_then(|slot| *slot);
+                if self.channel_linked(channel) && shown.is_some() && shown != Some(port) {
                     return;
                 }
                 self.finish_disconnect(channel, true);
@@ -1905,7 +1937,13 @@ impl GpGuiApp {
     /// link of that same pair on the same radio is `NAME-1`, the next free
     /// number after that. A link on another radio does not take a number.
     /// The number stays on that channel until it disconnects.
-    fn air_call_for_peer(&self, pool: &str, peer: &str, except: Option<u8>, port: u8) -> String {
+    fn air_call_for_peer(
+        &self,
+        pool: &str,
+        peer: &str,
+        except: Option<u8>,
+        port: u8,
+    ) -> Option<String> {
         let mut circuits: Vec<(String, String)> = Vec::new();
         for n in 1..=self.channels {
             if except == Some(n) || !self.pool_name(n).eq_ignore_ascii_case(pool) {
@@ -1923,7 +1961,7 @@ impl GpGuiApp {
             .iter()
             .map(|(our, other)| (our.as_str(), other.as_str()))
             .collect();
-        air_call_for_pair(pool, peer, &refs)
+        crate::tnc::air_call_for_pair(pool, peer, &refs)
     }
 
     fn sync_channel_identities(&mut self) {
@@ -2094,7 +2132,7 @@ impl GpGuiApp {
         if !self.any_channel_busy() {
             self.restore_global_identities();
         }
-        self.push_mqtt_config();
+        self.configure_sessions();
         self.status = format!("Disconnect ch{channel}");
     }
 
@@ -2824,15 +2862,16 @@ impl GpGuiApp {
         if port == Some(MQTT_PORT) {
             return mheard::remote_port_label(port, Some(MQTT_NAME), PortLink::Network);
         }
-        let network = match self.cfg.tnc.protocol_kind() {
-            HostProtocol::Kiss => self.cfg.tnc.kiss_use_tcp(),
-            HostProtocol::Tfpcx => port.is_some_and(|port| {
-                self.cfg.tnc.links.iter().any(|link| {
-                    link.is_enabled() && link.uses_tcp() && link.ports.contains(&port)
-                })
-            }),
-            HostProtocol::Wa8ded | HostProtocol::Baycom => false,
-        };
+        let network =
+            match self.cfg.tnc.protocol_kind() {
+                HostProtocol::Kiss => self.cfg.tnc.kiss_use_tcp(),
+                HostProtocol::Tfpcx => port.is_some_and(|port| {
+                    self.cfg.tnc.links.iter().any(|link| {
+                        link.is_enabled() && link.uses_tcp() && link.ports.contains(&port)
+                    })
+                }),
+                HostProtocol::Wa8ded | HostProtocol::Baycom => false,
+            };
         let link = if network {
             PortLink::Network
         } else {
@@ -13982,18 +14021,19 @@ impl GpGuiApp {
         }
     }
 
-    /// Free channels answer on MQTT. A channel already on a local radio does not.
+    /// Every channel is listed. One already on a radio is marked taken so iNET
+    /// will not answer there, and a matching callsign can land on the next free one.
     fn push_mqtt_config(&mut self) {
         let Some(tx) = self.mqtt_cmd.clone() else {
             return;
         };
         let _ = tx.try_send(MqttCmd::Calls(self.own_air_calls()));
         let configs = (1..=self.channels)
-            .filter(|channel| self.channel_on_mqtt(*channel) || !self.channel_radio_busy(*channel))
             .map(|channel| ChannelConfig {
                 channel,
                 port: MQTT_PORT,
                 local: self.effective_mycall(channel),
+                elsewhere: self.channel_radio_busy(channel),
             })
             .collect();
         let _ = tx.try_send(MqttCmd::Session(SessionCommand::Configure(configs)));
@@ -14084,16 +14124,17 @@ impl GpGuiApp {
     }
 
     fn mqtt_retry_wait(&self, now: Instant) -> Option<Duration> {
-        self.mqtt_retry_at
-            .map(|at| at.saturating_duration_since(now).max(Duration::from_millis(50)))
+        self.mqtt_retry_at.map(|at| {
+            at.saturating_duration_since(now)
+                .max(Duration::from_millis(50))
+        })
     }
 
     /// A dropped link, or a reconnect that did not reach ConnAck.
     /// The first connect, before the button has ever gone green, stays grey.
     fn mqtt_link_failed(&mut self, kind: InetFail) {
         let was_up = self.mqtt_phase == MqttPhase::On;
-        let retry_attempt =
-            self.mqtt_retries_left > 0 && self.mqtt_phase == MqttPhase::Connecting;
+        let retry_attempt = self.mqtt_retries_left > 0 && self.mqtt_phase == MqttPhase::Connecting;
         let repeat = matches!(self.mqtt_phase, MqttPhase::Failed(have) if have == kind);
         self.mqtt_phase = MqttPhase::Failed(kind);
         if !repeat {
@@ -14115,10 +14156,7 @@ impl GpGuiApp {
     fn arm_mqtt_retry(&mut self) {
         self.mqtt_retry_at = Some(Instant::now() + Self::MQTT_RETRY_WAIT);
         let n = Self::MQTT_RETRY_LIMIT - self.mqtt_retries_left + 1;
-        self.inet_note(&format!(
-            "retry {n} of {} in 30s",
-            Self::MQTT_RETRY_LIMIT
-        ));
+        self.inet_note(&format!("retry {n} of {} in 30s", Self::MQTT_RETRY_LIMIT));
     }
 
     fn mqtt_give_up(&mut self) {
@@ -14390,7 +14428,10 @@ impl GpGuiApp {
             return;
         }
         let pool = self.pool_name(channel);
-        let mut local = self.air_call_for_peer(&pool, dest, Some(channel), port);
+        let Some(mut local) = self.air_call_for_peer(&pool, dest, Some(channel), port) else {
+            self.status = "connect: no unused source SSID".into();
+            return;
+        };
         if self.software_ax25() && local.eq_ignore_ascii_case(dest) && vias.is_empty() {
             // A local test still needs two distinct AX.25 endpoints.
             let base = cipher::base_call(&local);
@@ -14418,6 +14459,8 @@ impl GpGuiApp {
                 *slot = Some(MQTT_PORT);
             }
         }
+        let idx = usize::from(channel);
+        self.channel_connecting[idx] = Some(dest.to_ascii_uppercase());
         let configured = self.configure_sessions();
         let sent = self.send_session_command(SessionCommand::Connect {
             channel,
@@ -14431,13 +14474,15 @@ impl GpGuiApp {
                 if let Some(slot) = self.channel_link_port.get_mut(usize::from(channel)) {
                     *slot = None;
                 }
+                self.channel_connecting[idx] = None;
+                self.configure_sessions();
                 return;
             }
         } else if !configured || !sent {
+            self.channel_connecting[idx] = None;
+            self.configure_sessions();
             return;
         }
-        let idx = usize::from(channel);
-        self.channel_connecting[idx] = Some(dest.to_ascii_uppercase());
         self.channel_via[idx] = vias.to_vec();
         self.channel_down[idx] = downlinks;
         self.channel_down_wait[idx] = None;
@@ -15577,82 +15622,6 @@ struct ListOffer {
     list: bool,
     rows: Vec<MailEntry>,
     channel: u8,
-}
-
-/// Call this station answers with for one more link to `peer`.
-///
-/// `circuits` are `(our call, their call)`. The same two calls in either
-/// order are one pair. SSID 0 is the bare pool name. The first extra
-/// link of that pair is `-1`, then the lowest number still free. A
-/// different peer stays on the bare name. Nothing here is a channel number.
-fn air_call_for_pair(pool: &str, peer: &str, circuits: &[(&str, &str)]) -> String {
-    call_with_ssid(pool, pair_ssid(pool, peer, circuits))
-}
-
-fn pair_ssid(pool: &str, peer: &str, circuits: &[(&str, &str)]) -> u8 {
-    let mut used = [false; 16];
-    for &(a, b) in circuits {
-        let Some(our) = our_call_in_circuit(pool, peer, a, b) else {
-            continue;
-        };
-        let Some(ssid) = occupied_ssid(our, pool) else {
-            continue;
-        };
-        if (ssid as usize) < used.len() {
-            used[ssid as usize] = true;
-        }
-    }
-    let mut n = 0u8;
-    while n < 15 && used[n as usize] {
-        n += 1;
-    }
-    n
-}
-
-/// End of the circuit that is this station, when the other end is `peer`.
-fn our_call_in_circuit<'a>(pool: &str, peer: &str, a: &'a str, b: &'a str) -> Option<&'a str> {
-    let base = cipher::base_call(pool);
-    let ours = |call: &str| cipher::base_call(call).eq_ignore_ascii_case(&base);
-    let is_peer = |call: &str| call.eq_ignore_ascii_case(peer);
-    if ours(a) && is_peer(b) {
-        Some(a)
-    } else if ours(b) && is_peer(a) {
-        Some(b)
-    } else {
-        None
-    }
-}
-
-/// SSID this call occupies in `pool`. The configured pool name is 0,
-/// including when that name itself has no numeric suffix.
-fn occupied_ssid(call: &str, pool: &str) -> Option<u8> {
-    let base = cipher::base_call(pool);
-    if !cipher::base_call(call).eq_ignore_ascii_case(&base) {
-        return None;
-    }
-    if call.eq_ignore_ascii_case(pool) || call.eq_ignore_ascii_case(&base) {
-        return Some(0);
-    }
-    let (_, ssid) = call.split_once('-')?;
-    let n: u8 = ssid.parse().ok()?;
-    if n > 15 {
-        None
-    } else {
-        Some(n)
-    }
-}
-
-fn call_with_ssid(pool: &str, ssid: u8) -> String {
-    let base = cipher::base_call(pool);
-    if ssid == 0 {
-        if pool.eq_ignore_ascii_case(&base) {
-            base
-        } else {
-            pool.to_ascii_uppercase()
-        }
-    } else {
-        format!("{base}-{ssid}")
-    }
 }
 
 enum ListAnswer {
@@ -18355,4 +18324,3 @@ fn outgoing_digipeat(enabled: bool, mycall: &str, via: &[String]) -> bool {
     let mine = call_base(mycall);
     !mine.is_empty() && via.iter().any(|hop| call_base(hop) == mine)
 }
-
