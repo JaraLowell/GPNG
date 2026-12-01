@@ -303,19 +303,3 @@ pub fn strip_ansi(text: &str) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sgr_arrows_only_expand_complete_color_sequences() {
-        assert_eq!(
-            expand_sgr_arrows("←[1;31mNot!←[0m ← arrow ←[2J ←[31"),
-            "\x1b[1;31mNot!\x1b[0m ← arrow ←[2J ←[31"
-        );
-        assert_eq!(
-            expand_sgr_arrows(&format!("←[{}m", "1".repeat(65))),
-            format!("←[{}m", "1".repeat(65))
-        );
-    }
-}

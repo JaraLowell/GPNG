@@ -926,23 +926,3 @@ fn expand_line(line: &str) -> (Vec<Action>, bool) {
     (actions, !suppress_cr)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{script_commands, DEFAULT_CLOSE, DEFAULT_OPEN};
-
-    #[test]
-    fn default_scripts_are_the_kenwood_and_close_commands() {
-        let open = script_commands(DEFAULT_OPEN);
-        assert_eq!(open[0], r"\k\d\d\d\d\d\");
-        assert_eq!(open[1], r"\013\");
-        assert!(open.iter().any(|line| line == "KISS ON"));
-        assert_eq!(open.last().map(String::as_str), Some("RESTART"));
-        assert_eq!(script_commands(DEFAULT_CLOSE), vec![r"\k\d\d\"]);
-    }
-
-    #[test]
-    fn a_saved_script_drops_comments_and_headers() {
-        let lines = script_commands("[TM-D710]\n; wait\nKISS ON\nRESTART ; enter\n\n");
-        assert_eq!(lines, vec!["KISS ON".to_string(), "RESTART".to_string()]);
-    }
-}

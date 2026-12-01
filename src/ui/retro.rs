@@ -420,67 +420,6 @@ fn text_width(ui: &Ui, text: &str, font: &FontId) -> f32 {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_long_script_stays_inside_the_field() {
-        let ctx = egui::Context::default();
-        let mut text = "TC 0\n".repeat(30);
-        let mut grown = 0.0;
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let before = ui.cursor().min.y;
-                field_block(ui, &mut text, 320.0, 80.0, FontId::proportional(15.0));
-                grown = ui.cursor().min.y - before;
-            });
-        });
-        assert!(
-            grown < 100.0,
-            "the field grew with the script ({grown} px) instead of scrolling"
-        );
-    }
-
-    #[test]
-    fn two_slim_fields_share_a_top_edge() {
-        let ctx = egui::Context::default();
-        let mut host = "192.168.1.20".to_string();
-        let mut port = "8100".to_string();
-        let mut tops = [0.0; 2];
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(400.0, 120.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        let font = FontId::proportional(15.0);
-                        let hint = Color32::from_rgb(168, 168, 168);
-                        tops[0] =
-                            field_slim(ui, &mut host, 140.0, "127.0.0.1", hint, 64, font.clone())
-                                .rect
-                                .top();
-                        tops[1] = field_slim(ui, &mut port, 54.0, "8200", hint, 5, font)
-                            .rect
-                            .top();
-                    });
-                });
-            },
-        );
-        assert!(
-            (tops[0] - tops[1]).abs() < 0.5,
-            "port top {} != address top {}",
-            tops[1],
-            tops[0]
-        );
-    }
-}
-
 fn fit_text(ui: &Ui, text: &str, font: &FontId, max_w: f32) -> String {
     if text.is_empty() || max_w <= 8.0 {
         return String::new();

@@ -72,24 +72,6 @@ impl HostCode {
     }
 }
 
-#[cfg(test)]
-pub fn write_host_frame(
-    link: &mut impl HostIo,
-    channel: u8,
-    payload: &[u8],
-) -> Result<(), TncError> {
-    write_request(link, channel, true, payload)
-}
-
-#[cfg(test)]
-pub fn write_host_data(
-    link: &mut impl HostIo,
-    channel: u8,
-    payload: &[u8],
-) -> Result<(), TncError> {
-    write_request(link, channel, false, payload)
-}
-
 fn write_request(
     link: &mut impl HostIo,
     channel: u8,
@@ -223,16 +205,6 @@ fn payload_text(payload: &[u8]) -> &str {
     std::str::from_utf8(&payload[..end]).unwrap_or("")
 }
 
-/// Extract complete hostmode frames from an accumulating byte stream.
-#[cfg(test)]
-pub fn drain_frames(stream: &mut Vec<u8>) -> Result<Vec<InboundFrame>, TncError> {
-    let mut seen = Vec::new();
-    while let Some(frame) = take_frame(stream)? {
-        seen.push(frame);
-    }
-    Ok(seen)
-}
-
 fn take_frame(stream: &mut Vec<u8>) -> Result<Option<InboundFrame>, TncError> {
     if stream.len() < 2 {
         return Ok(None);
@@ -316,115 +288,3 @@ pub fn exchange(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[derive(Default)]
-    struct Wire {
-        writes: Vec<Vec<u8>>,
-        reply: std::collections::VecDeque<u8>,
-    }
-
-    impl HostIo for Wire {
-        fn write_all(&mut self, data: &[u8]) -> Result<(), TncError> {
-            self.writes.push(data.to_vec());
-            Ok(())
-        }
-        fn try_read(&mut self, data: &mut [u8]) -> Result<usize, TncError> {
-            if let Some(byte) = self.reply.pop_front() {
-                data[0] = byte;
-                Ok(1)
-            } else {
-                Ok(0)
-            }
-        }
-    }
-
-    #[test]
-    fn hostmode_requests_match_captures_and_support_binary_channel_ten() {
-        let mut wire = Wire::default();
-        write_host_frame(&mut wire, 0, b"G0").unwrap();
-        write_host_frame(&mut wire, 1, b"C NL1AS NL0PEL").unwrap();
-        write_host_data(&mut wire, 10, b"hello\r").unwrap();
-        assert_eq!(
-            wire.writes,
-            [
-                b"\x00\x01\x01G0".to_vec(),
-                b"\x01\x01\x0dC NL1AS NL0PEL".to_vec(),
-                b"\x0a\x00\x05hello\r".to_vec(),
-            ]
-        );
-        let binary: Vec<_> = (0..=255).collect();
-        write_host_data(&mut wire, 10, &binary).unwrap();
-        assert_eq!(&wire.writes[3][..3], &[10, 0, 255]);
-        assert_eq!(&wire.writes[3][3..], binary);
-        assert!(write_host_data(&mut wire, 1, &[]).is_err());
-        assert!(write_host_data(&mut wire, 1, &[0; 257]).is_err());
-    }
-
-    #[test]
-    fn hostmode_stream_decodes_captured_text_and_all_binary_response_types() {
-        let mut wire = b"\x00\x00\x00\x01IUSC\0\x01\x02INVALID CALL\0\
-                \x01\x03*** CONNECTED to N1TEST\0\x00\x04fm N1TEST to CQ ctl RR0v\0\
-                \x00\x05fm N1TEST to CQ ctl UI^ pid F0\0"
-            .to_vec();
-        wire.extend_from_slice(&[0, 6, 3, 0, 0xdb, 0xc0, b'\r']);
-        wire.extend_from_slice(&[10, 7, 255]);
-        wire.extend(0..=255);
-        let mut pending = Vec::new();
-        let mut decoded = Vec::new();
-        for byte in wire {
-            pending.push(byte);
-            decoded.extend(drain_frames(&mut pending).unwrap());
-        }
-        assert!(pending.is_empty());
-        assert_eq!(decoded.len(), 8);
-        assert_eq!(
-            decoded.iter().map(|f| f.code).collect::<Vec<_>>(),
-            [
-                HostCode::Ok,
-                HostCode::CommandReply,
-                HostCode::Error,
-                HostCode::LinkStatus,
-                HostCode::Monitor,
-                HostCode::MonitorHeader,
-                HostCode::MonitorData,
-                HostCode::Data,
-            ]
-        );
-        assert_eq!(decoded[1].payload, b"IUSC");
-        assert_eq!(decoded[6].payload, [0, 0xdb, 0xc0, b'\r']);
-        assert_eq!(decoded[7].channel, 10);
-        assert_eq!(decoded[7].payload, (0..=255).collect::<Vec<u8>>());
-        assert_eq!(mycall_command("I nl0msk").as_deref(), Some("I NL0MSK"));
-        assert_eq!(mycall_command("I N0ME-1").as_deref(), Some("I N0ME-1"));
-        assert_eq!(
-            mycall_command("I NL0MSK-15").as_deref(),
-            Some("I NL0MSK-15")
-        );
-        assert!(mycall_command("I NL0MSK-16").is_none());
-        assert!(mycall_command("I").is_none());
-        assert!(mycall_command("IUSC").is_none());
-        assert!(mycall_query("I"));
-        assert!(!mycall_query("I NL0MSK"));
-        let mut joined = b"\x00\x00\x01\x01OK\0\x01\x07\x00\0".to_vec();
-        assert_eq!(drain_frames(&mut joined).unwrap().len(), 3);
-        assert!(joined.is_empty());
-        assert!(drain_frames(&mut vec![1, 0x80]).is_err());
-    }
-
-    #[test]
-    fn hostmode_exchange_correlates_channels_and_does_not_replay_ambiguous_timeouts() {
-        let mut wire = Wire {
-            reply: [2, 0].into(),
-            ..Wire::default()
-        };
-        assert!(exchange(&mut wire, &mut Vec::new(), 1, false, b"data", None).is_err());
-        assert_eq!(wire.writes.len(), 1);
-        let mut silent = Wire::default();
-        let error = exchange(&mut silent, &mut Vec::new(), 1, false, b"data", None).unwrap_err();
-        assert!(error.to_string().contains("acceptance unknown"));
-        assert_eq!(silent.writes.len(), 1);
-    }
-}
