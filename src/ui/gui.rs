@@ -14071,7 +14071,7 @@ impl GpGuiApp {
 
     /// Lost broker: red button, then three reconnects, 10 seconds apart.
     const MQTT_RETRY_LIMIT: u8 = 3;
-    const MQTT_RETRY_WAIT: Duration = Duration::from_secs(10);
+    const MQTT_RETRY_WAIT: Duration = Duration::from_secs(30);
 
     fn cancel_mqtt_retries(&mut self) {
         self.mqtt_retries_left = 0;
@@ -14111,7 +14111,7 @@ impl GpGuiApp {
         self.mqtt_retry_at = Some(Instant::now() + Self::MQTT_RETRY_WAIT);
         let n = Self::MQTT_RETRY_LIMIT - self.mqtt_retries_left + 1;
         self.inet_note(&format!(
-            "retry {n} of {} in 10s",
+            "retry {n} of {} in 30s",
             Self::MQTT_RETRY_LIMIT
         ));
     }
