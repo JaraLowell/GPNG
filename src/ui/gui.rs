@@ -447,6 +447,11 @@ pub struct GpGuiApp {
     /// The status-bar button opened the iNET panel because the country is `XX`.
     /// Closing that panel leaves setup, instead of returning to the main menu.
     inet_from_bar: bool,
+    /// Reconnects still to make after the broker dropped. `0` means the button
+    /// is not in the red retry cycle.
+    mqtt_retries_left: u8,
+    /// When the next reconnect may start. The button stays red until then.
+    mqtt_retry_at: Option<Instant>,
     /// Global call (`mycall[0]`) shown first on the startup card.
     radio_call: String,
     /// Own Maidenhead QTH (`station.locator`) on the startup card.
@@ -908,6 +913,8 @@ impl GpGuiApp {
             own_tx_hold: false,
             inet_restore,
             inet_from_bar: false,
+            mqtt_retries_left: 0,
+            mqtt_retry_at: None,
             radio_call,
             radio_locator,
             radio_call_loaded,
@@ -9892,6 +9899,8 @@ impl eframe::App for GpGuiApp {
             Duration::from_millis(50)
         } else if self.mqtt_phase == MqttPhase::Connecting {
             Duration::from_millis(100)
+        } else if let Some(wait) = self.mqtt_retry_wait(now) {
+            wait
         } else if let Some(wait) = self.own_tx_pause() {
             wait.max(Duration::from_millis(50))
         } else {
@@ -13426,7 +13435,12 @@ impl GpGuiApp {
         }
         let mqtt_cell = Rect::from_min_size(Pos2::new(mx, y), Vec2::new(mqtt_w, h));
         controls.push(mqtt_cell);
-        if paint_mqtt_badge(ui, mqtt_cell, self.mqtt_phase == MqttPhase::On) {
+        if paint_mqtt_badge(
+            ui,
+            mqtt_cell,
+            self.mqtt_phase == MqttPhase::On,
+            self.mqtt_retries_left > 0 && self.mqtt_phase != MqttPhase::Off,
+        ) {
             self.on_inet_badge();
         }
 
@@ -13996,18 +14010,14 @@ impl GpGuiApp {
             MqttPhase::On => {
                 let fresh = self.mqtt_phase != MqttPhase::On;
                 self.mqtt_phase = MqttPhase::On;
+                self.mqtt_retries_left = 0;
+                self.mqtt_retry_at = None;
                 if fresh {
                     self.inet_note("Connected");
                     self.push_mqtt_config();
                 }
             }
-            MqttPhase::Failed(kind) => {
-                let repeat = matches!(self.mqtt_phase, MqttPhase::Failed(have) if have == kind);
-                self.mqtt_phase = MqttPhase::Failed(kind);
-                if !repeat {
-                    self.inet_note(kind.line());
-                }
-            }
+            MqttPhase::Failed(kind) => self.mqtt_link_failed(kind),
             MqttPhase::Connecting => {
                 if self.mqtt_phase != MqttPhase::On {
                     self.mqtt_phase = MqttPhase::Connecting;
@@ -14059,13 +14069,87 @@ impl GpGuiApp {
         self.setup_view = SetupView::Main;
     }
 
+    /// Lost broker: red button, then three reconnects, 10 seconds apart.
+    const MQTT_RETRY_LIMIT: u8 = 3;
+    const MQTT_RETRY_WAIT: Duration = Duration::from_secs(10);
+
+    fn cancel_mqtt_retries(&mut self) {
+        self.mqtt_retries_left = 0;
+        self.mqtt_retry_at = None;
+    }
+
+    fn mqtt_retry_wait(&self, now: Instant) -> Option<Duration> {
+        self.mqtt_retry_at
+            .map(|at| at.saturating_duration_since(now).max(Duration::from_millis(50)))
+    }
+
+    /// A dropped link, or a reconnect that did not reach ConnAck.
+    /// The first connect, before the button has ever gone green, stays grey.
+    fn mqtt_link_failed(&mut self, kind: InetFail) {
+        let was_up = self.mqtt_phase == MqttPhase::On;
+        let retry_attempt =
+            self.mqtt_retries_left > 0 && self.mqtt_phase == MqttPhase::Connecting;
+        let repeat = matches!(self.mqtt_phase, MqttPhase::Failed(have) if have == kind);
+        self.mqtt_phase = MqttPhase::Failed(kind);
+        if !repeat {
+            self.inet_note(kind.line());
+        }
+        if was_up {
+            self.mqtt_retries_left = Self::MQTT_RETRY_LIMIT;
+            self.arm_mqtt_retry();
+        } else if retry_attempt {
+            self.mqtt_retries_left -= 1;
+            if self.mqtt_retries_left == 0 {
+                self.mqtt_give_up();
+            } else {
+                self.arm_mqtt_retry();
+            }
+        }
+    }
+
+    fn arm_mqtt_retry(&mut self) {
+        self.mqtt_retry_at = Some(Instant::now() + Self::MQTT_RETRY_WAIT);
+        let n = Self::MQTT_RETRY_LIMIT - self.mqtt_retries_left + 1;
+        self.inet_note(&format!(
+            "retry {n} of {} in 10s",
+            Self::MQTT_RETRY_LIMIT
+        ));
+    }
+
+    fn mqtt_give_up(&mut self) {
+        self.cancel_mqtt_retries();
+        self.mqtt_phase = MqttPhase::Off;
+        self.inet_note("off after 3 retries");
+        self.store_inet_enabled(false);
+    }
+
+    fn poll_mqtt_retry(&mut self) {
+        let Some(at) = self.mqtt_retry_at else {
+            return;
+        };
+        if Instant::now() < at || self.mqtt_retries_left == 0 {
+            return;
+        }
+        self.mqtt_retry_at = None;
+        if self.mqtt_cmd.is_some() || self.mqtt_join.is_some() {
+            let left = self.mqtt_retries_left;
+            self.stop_mqtt();
+            self.mqtt_retries_left = left;
+        }
+        self.start_mqtt();
+    }
+
     fn toggle_mqtt(&mut self) {
-        if matches!(self.mqtt_phase, MqttPhase::On | MqttPhase::Connecting) {
+        let live = matches!(self.mqtt_phase, MqttPhase::On | MqttPhase::Connecting)
+            || self.mqtt_retry_at.is_some();
+        if live {
+            self.cancel_mqtt_retries();
             self.store_inet_enabled(false);
             self.stop_mqtt();
             self.inet_note("Disconnected");
             return;
         }
+        self.cancel_mqtt_retries();
         self.stop_mqtt();
         self.store_inet_enabled(true);
         if self.show_radio_gate {
@@ -14108,6 +14192,7 @@ impl GpGuiApp {
     }
 
     fn stop_mqtt(&mut self) {
+        self.mqtt_retry_at = None;
         let cmd = self.mqtt_cmd.take();
         let join = self.mqtt_join.take();
         if cmd.is_some() || join.is_some() {
@@ -14133,6 +14218,7 @@ impl GpGuiApp {
     }
 
     fn poll_mqtt(&mut self) {
+        self.poll_mqtt_retry();
         loop {
             match self.mqtt_events.try_recv() {
                 Ok(MqttEvt::Phase(phase)) => self.note_inet_phase(phase),
@@ -14159,8 +14245,7 @@ impl GpGuiApp {
                         MqttPhase::Off | MqttPhase::Failed(_) => None,
                     };
                     if let Some(kind) = kind {
-                        self.mqtt_phase = MqttPhase::Failed(kind);
-                        self.inet_note(kind.line());
+                        self.mqtt_link_failed(kind);
                     }
                     self.mqtt_cmd = None;
                     self.mqtt_join = None;
@@ -16334,7 +16419,7 @@ fn modem_badge_w(label: &str) -> f32 {
     (label.len() as f32 * 8.0 + 16.0).clamp(52.0, 88.0)
 }
 
-fn paint_mqtt_badge(ui: &mut Ui, cell: Rect, connected: bool) -> bool {
+fn paint_mqtt_badge(ui: &mut Ui, cell: Rect, connected: bool, retrying: bool) -> bool {
     let resp = ui.interact(
         cell,
         ui.id().with("sess-mqtt"),
@@ -16344,7 +16429,15 @@ fn paint_mqtt_badge(ui: &mut Ui, cell: Rect, connected: bool) -> bool {
             focusable: false,
         },
     );
-    let fill = if connected { VGA_GREEN } else { VGA_GRAY };
+    // Green only after ConnAck. Red while a dropped link still has retries.
+    // Grey is off, including the first connect and after the retries run out.
+    let fill = if connected {
+        VGA_GREEN
+    } else if retrying {
+        Color32::from_rgb(200, 32, 32)
+    } else {
+        VGA_GRAY
+    };
     let painter = ui.painter();
     painter.rect_filled(cell, 0.0, fill);
     // Grey stays raised, including while the broker is still answering.
@@ -19249,6 +19342,54 @@ mod input_tests {
             assert!(!app.show_setup);
             assert_eq!(app.mqtt_phase, MqttPhase::Connecting);
             app.stop_mqtt();
+        });
+    }
+
+    #[test]
+    fn lost_mqtt_retries_three_times_then_turns_off() {
+        with_offline_app("wa8ded", |app, _, _| {
+            app.cfg.mqtt.enabled = true;
+            app.mqtt_phase = MqttPhase::Connecting;
+            app.mqtt_link_failed(InetFail::Fail);
+            assert_eq!(app.mqtt_retries_left, 0);
+            assert!(app.mqtt_retry_at.is_none());
+            assert!(matches!(app.mqtt_phase, MqttPhase::Failed(InetFail::Fail)));
+
+            app.mqtt_phase = MqttPhase::On;
+            app.mqtt_link_failed(InetFail::Lost);
+            assert_eq!(app.mqtt_retries_left, 3);
+            assert!(app.mqtt_retry_at.is_some());
+            assert!(matches!(app.mqtt_phase, MqttPhase::Failed(InetFail::Lost)));
+
+            app.mqtt_retry_at = Some(Instant::now() - Duration::from_secs(1));
+            app.poll_mqtt_retry();
+            assert_eq!(app.mqtt_phase, MqttPhase::Connecting);
+            assert_eq!(app.mqtt_retries_left, 3);
+            assert!(app.mqtt_retry_at.is_none());
+            app.stop_mqtt();
+
+            app.mqtt_retries_left = 3;
+            app.mqtt_phase = MqttPhase::Connecting;
+            app.mqtt_link_failed(InetFail::Fail);
+            assert_eq!(app.mqtt_retries_left, 2);
+            app.mqtt_phase = MqttPhase::Connecting;
+            app.mqtt_link_failed(InetFail::Timeout);
+            assert_eq!(app.mqtt_retries_left, 1);
+            app.mqtt_phase = MqttPhase::Connecting;
+            app.mqtt_link_failed(InetFail::Lost);
+            assert_eq!(app.mqtt_retries_left, 0);
+            assert!(app.mqtt_retry_at.is_none());
+            assert_eq!(app.mqtt_phase, MqttPhase::Off);
+            assert!(!app.cfg.mqtt.enabled);
+
+            app.cfg.mqtt.country = "NL".into();
+            app.mqtt_phase = MqttPhase::Failed(InetFail::Lost);
+            app.mqtt_retries_left = 2;
+            app.mqtt_retry_at = Some(Instant::now() + Duration::from_secs(10));
+            app.on_inet_badge();
+            assert_eq!(app.mqtt_phase, MqttPhase::Off);
+            assert_eq!(app.mqtt_retries_left, 0);
+            assert!(app.mqtt_retry_at.is_none());
         });
     }
 

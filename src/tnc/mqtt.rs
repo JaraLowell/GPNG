@@ -35,7 +35,7 @@ pub const MQTT_PORT: u8 = 12;
 /// Monitor, MHeard, and session-bar name for [`MQTT_PORT`].
 pub const MQTT_NAME: &str = "iNET";
 
-/// Why the iNET button is grey after a press.
+/// Why iNET left the green button. The status bar stays red while retries remain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InetFail {
     Fail,
