@@ -9,7 +9,8 @@
 //! on its own, so a callsign change keeps the same node. Local only subscribes
 //! to `{mount}/{country}/#`;
 //! otherwise the subscription is `{mount}/#`. The default mount is `GPng`,
-//! the default country is `NL`, and local only is off.
+//! the country or local group defaults to `XX` when it is not in the config,
+//! and local only is off.
 //!
 //! A connect on this port is an ordinary AX.25 link: the callsign is enough.
 //! A station heard on a local radio is reached when an MQTT frame is addressed
@@ -329,8 +330,9 @@ fn split_topic(mount: &str, topic: &str) -> Option<(String, String, TopicLeaf)> 
     let node = parts.next()?;
     let leaf = parts.next()?;
     if parts.next().is_some()
-        || country.len() != 2
-        || !country.chars().all(|c| c.is_ascii_alphabetic())
+        || country.is_empty()
+        || country.len() > 8
+        || !country.chars().all(|c| c.is_ascii_alphanumeric())
     {
         return None;
     }

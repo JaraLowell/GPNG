@@ -200,7 +200,7 @@ pub enum TncEvent {
     LinkDown(String),
 }
 
-/// Whether a modem badge is green, waiting, or red.
+/// Whether a modem badge is green, waiting, grey (off), or red.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkPhase {
     /// Not open yet.
@@ -211,6 +211,8 @@ pub enum LinkPhase {
     Retry,
     /// Ten tries failed. The badge stays red.
     Closed,
+    /// The operator turned this modem off. It stays down until they click it.
+    Off,
 }
 
 /// Commands the UI / session layer may send toward the TNC task.
@@ -258,6 +260,13 @@ pub enum TncCommand {
     /// `port` picks the TFPCX modem. TCP KISS ignores this.
     RefreshSerial {
         port: u8,
+    },
+    /// Operator power for one modem badge. `on` runs the connect loop again.
+    /// `off` closes the COM port and leaves it down. The 12-hour refresh
+    /// does not bring an off modem back.
+    ModemPower {
+        index: u8,
+        on: bool,
     },
     /// WA8DED: re-query `F` / `@T2` / `@T3` and emit [`TncEvent::TimingBanner`].
     QueryTiming,

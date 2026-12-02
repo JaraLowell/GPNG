@@ -2363,7 +2363,8 @@ pub struct MqttConfig {
     pub password: String,
     /// Topic root. The live mount is `{mount}/{country}/{node}`, default `GPng`.
     pub mount: String,
-    /// Two-letter country, stored in capitals. Default `NL`.
+    /// Country or local group, up to eight letters or digits, stored in capitals.
+    /// Missing from the file means `XX`.
     #[serde(default = "default_mqtt_country")]
     pub country: String,
     /// Hear only `{mount}/{country}/#`. Off hears `{mount}/#`.
@@ -2375,21 +2376,21 @@ pub struct MqttConfig {
 }
 
 fn default_mqtt_country() -> String {
-    "NL".into()
+    "XX".into()
 }
 
-/// Two capital letters. Anything else is `NL`.
+/// Up to eight letters or digits, in capitals. Empty is `XX`.
 pub fn normalize_mqtt_country(raw: &str) -> String {
     let code: String = raw
         .chars()
-        .filter(|c| c.is_ascii_alphabetic())
-        .take(2)
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
         .flat_map(|c| c.to_uppercase())
         .collect();
-    if code.len() == 2 {
-        code
-    } else {
+    if code.is_empty() {
         default_mqtt_country()
+    } else {
+        code
     }
 }
 

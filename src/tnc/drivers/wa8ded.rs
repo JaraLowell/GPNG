@@ -43,6 +43,11 @@ pub fn run(
             &mut failures,
         ) {
             Attempt::Stop => return Ok(()),
+            Attempt::Parked => {
+                if !reconnect::wait_power_on(&mut commands) {
+                    return Ok(());
+                }
+            }
             Attempt::Again(err) => {
                 if !reconnect::fail_link(&events, &mut commands, &label, &mut failures, &err) {
                     return Ok(());
@@ -69,6 +74,7 @@ fn run_once(
         "Opening WA8DED TNC2 on {} ({} baud)",
         link.port_name, link.baud
     )));
+    let mut parked = false;
     let result = run_hostmode(
         &mut link,
         config,
@@ -77,9 +83,11 @@ fn run_once(
         serial.poll_interval_ms(),
         label,
         failures,
+        &mut parked,
     );
     link.prepare_close();
     match result {
+        Ok(()) if parked => Attempt::Parked,
         Ok(()) => Attempt::Stop,
         Err(err) => Attempt::Again(err),
     }
@@ -93,6 +101,7 @@ fn run_hostmode(
     poll_ms: u64,
     label: &str,
     failures: &mut u8,
+    parked: &mut bool,
 ) -> Result<(), TncError> {
     let mut stream = Vec::new();
     enter_hostmode(link, &mut stream, events)?;
@@ -115,6 +124,18 @@ fn run_hostmode(
                 let _ = events.blocking_send(TncEvent::LinkDown("shutdown".into()));
                 return Ok(());
             }
+            Ok(TncCommand::ModemPower { on: false, .. }) => {
+                let _ = run_close(link, &mut stream, config, events);
+                *parked = true;
+                let _ = events.blocking_send(TncEvent::Modem {
+                    index: 0,
+                    label: label.to_string(),
+                    phase: LinkPhase::Off,
+                });
+                let _ = events.blocking_send(TncEvent::Status(format!("{label} off")));
+                return Ok(());
+            }
+            Ok(TncCommand::ModemPower { on: true, .. }) => {}
             Ok(TncCommand::HostFrame { channel, mut data }) => {
                 // Hostmode commands are the text between <ESC> and <CR>; a trailing
                 // CR would be parsed as part of the argument (INVALID CALLSIGN).

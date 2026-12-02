@@ -77,7 +77,7 @@ impl Plan {
                 link.waits = 0;
                 link.next = Some(now + QUIET_FOR);
             }
-            LinkPhase::Pending | LinkPhase::Retry | LinkPhase::Closed => {
+            LinkPhase::Pending | LinkPhase::Retry | LinkPhase::Closed | LinkPhase::Off => {
                 link.open = false;
                 link.waits = 0;
                 link.next = None;

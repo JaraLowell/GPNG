@@ -235,6 +235,13 @@ fn dispatch(
         } => {
             hosts.pin(&local, &remote, port);
         }
+        TncCommand::ModemPower { index, on } => {
+            if let Some(plugin) = plugins.get(usize::from(index)) {
+                let _ = plugin
+                    .commands
+                    .blocking_send(TncCommand::ModemPower { index: 0, on });
+            }
+        }
         TncCommand::Session(_) => {
             return Err(TncError::Protocol("unadapted session command".into()));
         }

@@ -8035,25 +8035,21 @@ impl GpGuiApp {
                     retro::field(ui, &mut username, retro::ROW_W, "gpngdev", font.clone());
                     label(ui, "Password");
                     retro::field(ui, &mut password, retro::ROW_W, "password", font.clone());
-                    label(ui, "Country");
+                    label(ui, "Country or Local Group");
                     country = country
                         .chars()
-                        .filter(|c| c.is_ascii_alphabetic())
-                        .take(2)
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .take(8)
                         .flat_map(|c| c.to_uppercase())
                         .collect();
-                    retro::field(ui, &mut country, retro::ROW_W, "NL", font.clone());
+                    retro::field(ui, &mut country, retro::ROW_W, "XX", font.clone());
                     country = country
                         .chars()
-                        .filter(|c| c.is_ascii_alphabetic())
-                        .take(2)
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .take(8)
                         .flat_map(|c| c.to_uppercase())
                         .collect();
-                    let cc = if country.len() == 2 {
-                        country.clone()
-                    } else {
-                        "NL".into()
-                    };
+                    let cc = crate::config::normalize_mqtt_country(&country);
                     let call = topic_call(&self.cfg.primary_mycall());
                     let call = if call.is_empty() {
                         "CALL".to_string()
@@ -11155,6 +11151,34 @@ impl GpGuiApp {
         }
     }
 
+    fn toggle_modem(&mut self, index: usize) {
+        let Some(face) = self.modems.get(index) else {
+            return;
+        };
+        let on = match face.phase {
+            LinkPhase::Open => false,
+            LinkPhase::Off | LinkPhase::Closed => true,
+            LinkPhase::Pending | LinkPhase::Retry => return,
+        };
+        let label = face.label.clone();
+        if self
+            .cmd_tx
+            .try_send(TncCommand::ModemPower {
+                index: index as u8,
+                on,
+            })
+            .is_err()
+        {
+            self.status = format!("{label} — radio is not running");
+            return;
+        }
+        self.status = if on {
+            format!("Opening {label}")
+        } else {
+            format!("Closing {label}")
+        };
+    }
+
     fn note_modem(&mut self, index: u8, label: String, phase: LinkPhase) {
         let slot = usize::from(index);
         if self.modems.len() <= slot {
@@ -13621,9 +13645,12 @@ impl GpGuiApp {
 
         let now = Instant::now();
         let mut mx = modem_x;
+        let mut modem_click = None;
         for (index, face) in self.modems.iter().enumerate() {
             let badge_w = modem_badge_w(&face.label);
-            paint_modem_badge(ui, mx, y, h, &face.label, face.phase, badge_w);
+            if paint_modem_badge(ui, mx, y, h, &face.label, face.phase, badge_w) {
+                modem_click = Some(index);
+            }
             mx += badge_w + gap;
             paint_link_lamp(
                 ui,
@@ -13638,6 +13665,9 @@ impl GpGuiApp {
                 face.rx_until.is_some_and(|t| t > now),
             );
             mx += lamp_w + gap;
+        }
+        if let Some(index) = modem_click {
+            self.toggle_modem(index);
         }
         let mqtt_cell = Rect::from_min_size(Pos2::new(mx, y), Vec2::new(mqtt_w, h));
         controls.push(mqtt_cell);
@@ -16803,18 +16833,18 @@ fn paint_modem_badge(
     label: &str,
     phase: LinkPhase,
     w: f32,
-) {
+) -> bool {
     let cell = Rect::from_min_size(Pos2::new(origin_x, y), Vec2::new(w, h));
-    let _resp = ui.interact(
+    let resp = ui.interact(
         cell,
         ui.id().with(("sess-modem", label, origin_x.to_bits())),
-        Sense::hover(),
+        Sense::click(),
     );
     let painter = ui.painter();
     let fill = match phase {
         LinkPhase::Open => VGA_GREEN,
         LinkPhase::Closed => Color32::from_rgb(200, 32, 32),
-        LinkPhase::Pending | LinkPhase::Retry => VGA_GRAY,
+        LinkPhase::Pending | LinkPhase::Retry | LinkPhase::Off => VGA_GRAY,
     };
     painter.rect_filled(cell, 0.0, fill);
     paint_bevel(painter, cell, phase == LinkPhase::Open);
@@ -16825,6 +16855,10 @@ fn paint_modem_badge(
         FontId::proportional(11.0),
         Color32::BLACK,
     );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
 }
 
 /// Room kept under the welcome picture for the KISS, WA8DED, and Baycom card.
@@ -16910,7 +16944,7 @@ fn paint_port_grid(
                 let (rect, response) =
                     ui.allocate_exact_size(Vec2::new(cell_w, cell_h), Sense::click());
                 let fill = if on {
-                    Color32::from_rgb(180, 210, 180)
+                    VGA_GREEN
                 } else if response.hovered() {
                     Color32::from_rgb(214, 214, 214)
                 } else {

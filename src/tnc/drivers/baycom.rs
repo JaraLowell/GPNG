@@ -384,6 +384,13 @@ fn run_loop(
                 Ok(TncCommand::Reinitialize) => {
                     return Err(error("reinitialize", "stop and reopen the BayCom radio"));
                 }
+                Ok(TncCommand::ModemPower { .. }) => emit(
+                    events,
+                    TncEvent::Warning(
+                        "BayCom stays on until GPNG closes — the FT232R port is not switched from the badge"
+                            .into(),
+                    ),
+                )?,
                 Ok(_) => emit(
                     events,
                     TncEvent::Warning("BayCom has no hostmode command channel".into()),

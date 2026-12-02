@@ -115,10 +115,20 @@ pub(super) async fn run(
                         phase,
                     } => {
                         refresh.note(index, label, phase, Instant::now());
+                        let mut actions = Vec::new();
+                        if phase == super::LinkPhase::Off {
+                            actions.extend(modem_off_actions(
+                                &config,
+                                &modem,
+                                index,
+                                &mut sessions,
+                                &mut host,
+                            ));
+                        }
                         if events.send(event).await.is_err() {
                             break;
                         }
-                        Vec::new()
+                        actions
                     }
                     TncEvent::LinkDown(ref reason) => {
                         let mut actions = Vec::new();
@@ -211,6 +221,46 @@ pub(super) async fn run(
                 if events.send(TncEvent::Buffers(report)).await.is_err() {
                     break;
                 }
+            }
+        }
+    }
+}
+
+fn modem_off_actions(
+    config: &TncConfig,
+    modem: &Modem,
+    index: u8,
+    sessions: &mut Option<KissSessions>,
+    host: &mut HostSessions,
+) -> Vec<Action> {
+    let reason = "modem off";
+    match config.protocol_kind() {
+        HostProtocol::Kiss | HostProtocol::Baycom => sessions
+            .as_mut()
+            .filter(|_| modem.runs_kiss())
+            .map(|sessions| sessions.close(reason))
+            .unwrap_or_default(),
+        HostProtocol::Wa8ded => {
+            if modem.runs_host() {
+                host.close(reason)
+            } else {
+                Vec::new()
+            }
+        }
+        HostProtocol::Tfpcx => {
+            let Ok(links) = config.validated_links() else {
+                return Vec::new();
+            };
+            let Some(link) = links.get(usize::from(index)) else {
+                return Vec::new();
+            };
+            if link.is_wa8ded() {
+                host.close(reason)
+            } else if let Some(sessions) = sessions.as_mut().filter(|_| modem.runs_kiss()) {
+                let ports: BTreeSet<u8> = link.ports.iter().copied().collect();
+                sessions.close_on(&ports, reason)
+            } else {
+                Vec::new()
             }
         }
     }

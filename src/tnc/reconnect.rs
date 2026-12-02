@@ -16,6 +16,8 @@ pub enum Attempt {
     Stop,
     /// The port or socket dropped. The caller counts this and may try again.
     Again(TncError),
+    /// The operator turned the modem off. The COM port is already released.
+    Parked,
 }
 
 /// Sleep for one minute. `false` means shutdown arrived and the caller must stop.
@@ -71,7 +73,17 @@ pub fn fail_link(
     wait_retry(commands)
 }
 
-/// Stay up, red and idle, until shutdown. The other TFPCX modems keep running.
+/// Stay idle until the operator turns the modem on, or shutdown arrives.
+/// `true` means run the connect loop again.
+pub fn wait_power_on(commands: &mut mpsc::Receiver<TncCommand>) -> bool {
+    loop {
+        match commands.blocking_recv() {
+            None | Some(TncCommand::Shutdown) => return false,
+            Some(TncCommand::ModemPower { on: true, .. }) => return true,
+            Some(_) => {}
+        }
+    }
+}
 pub fn hold_until_shutdown(commands: &mut mpsc::Receiver<TncCommand>) {
     loop {
         match commands.blocking_recv() {

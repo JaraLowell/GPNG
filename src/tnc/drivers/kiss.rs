@@ -150,6 +150,8 @@ enum Drive {
     Stop,
     /// The COM handle was replaced. Drop any half-read KISS bytes.
     Recycled,
+    /// The operator turned the modem off. The COM port is already released.
+    Parked,
 }
 
 pub fn run(
@@ -170,6 +172,11 @@ pub fn run(
             &mut failures,
         ) {
             super::super::reconnect::Attempt::Stop => return Ok(()),
+            super::super::reconnect::Attempt::Parked => {
+                if !super::super::reconnect::wait_power_on(&mut commands) {
+                    return Ok(());
+                }
+            }
             super::super::reconnect::Attempt::Again(err) => {
                 if !super::super::reconnect::fail_link(
                     &events,
@@ -245,8 +252,9 @@ fn run_link(
     loop {
         while let Ok(cmd) = commands.try_recv() {
             match accept_command(&mut link, serial, tnc_cfg, events, &mut stream, cmd) {
-                Ok(true) => return super::super::reconnect::Attempt::Stop,
-                Ok(false) => {}
+                Ok(Drive::Stop) => return super::super::reconnect::Attempt::Stop,
+                Ok(Drive::Parked) => return super::super::reconnect::Attempt::Parked,
+                Ok(_) => {}
                 Err(err) => return super::super::reconnect::Attempt::Again(err),
             }
         }
@@ -257,8 +265,9 @@ fn run_link(
                 return super::super::reconnect::Attempt::Stop;
             }
             Ok(cmd) => match accept_command(&mut link, serial, tnc_cfg, events, &mut stream, cmd) {
-                Ok(true) => return super::super::reconnect::Attempt::Stop,
-                Ok(false) => {}
+                Ok(Drive::Stop) => return super::super::reconnect::Attempt::Stop,
+                Ok(Drive::Parked) => return super::super::reconnect::Attempt::Parked,
+                Ok(_) => {}
                 Err(err) => return super::super::reconnect::Attempt::Again(err),
             },
             Err(mpsc::error::TryRecvError::Empty) => {}
@@ -308,7 +317,25 @@ fn release_serial(link: &mut KissLink, tnc_cfg: &TncConfig) {
     link.prepare_close();
 }
 
-/// Close the radio, release the COM name, open it again, and rerun KISS.INI.
+/// Close script, then drop the COM handle. The modem stays down until powered on.
+fn park_kiss(
+    link: &mut KissLink,
+    serial: &SerialConfig,
+    tnc_cfg: &TncConfig,
+    events: &mpsc::Sender<TncEvent>,
+) {
+    if !link.is_tcp() {
+        release_serial(link, tnc_cfg);
+    }
+    drop(std::mem::replace(link, KissLink::Idle));
+    let label = kiss_badge(serial, tnc_cfg);
+    let _ = events.blocking_send(TncEvent::Modem {
+        index: 0,
+        label: label.clone(),
+        phase: super::super::LinkPhase::Off,
+    });
+    let _ = events.blocking_send(TncEvent::Status(format!("{label} off")));
+}
 fn recycle_serial(
     link: &mut KissLink,
     serial: &SerialConfig,
@@ -348,16 +375,14 @@ fn accept_command(
     events: &mpsc::Sender<TncEvent>,
     stream: &mut Vec<u8>,
     cmd: TncCommand,
-) -> Result<bool, TncError> {
-    let stop = match handle_command(link, serial, tnc_cfg, events, cmd)? {
-        Drive::Stop => true,
-        Drive::Stay => false,
+) -> Result<Drive, TncError> {
+    match handle_command(link, serial, tnc_cfg, events, cmd)? {
         Drive::Recycled => {
             stream.clear();
-            false
+            Ok(Drive::Stay)
         }
-    };
-    Ok(stop)
+        other => Ok(other),
+    }
 }
 
 fn apply_kiss_ini_serial(
@@ -512,6 +537,11 @@ fn handle_command(
             leave_kiss_and_close(link, tnc_cfg, events);
             return Ok(Drive::Stop);
         }
+        TncCommand::ModemPower { on: false, .. } => {
+            park_kiss(link, serial, tnc_cfg, events);
+            return Ok(Drive::Parked);
+        }
+        TncCommand::ModemPower { on: true, .. } => {}
     }
     Ok(Drive::Stay)
 }
