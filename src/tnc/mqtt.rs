@@ -77,6 +77,12 @@ pub enum MqttEvt {
     Phase(MqttPhase),
     /// Mount callsigns currently online. Not the stations heard behind them.
     Stations(Vec<String>),
+    /// A node we had not seen came online. `node` is its uuid, or the legacy callsign.
+    Joined {
+        node: String,
+        call: String,
+        country: String,
+    },
     /// Frame from another mount. The monitor lists it on port 12.
     Downlink(Vec<u8>),
     /// Frame this station originated. The monitor lists it as our traffic.
@@ -315,7 +321,7 @@ pub fn station_topic(mount: &str, country: &str, node: &str) -> String {
     )
 }
 
-fn split_topic(mount: &str, topic: &str) -> Option<(String, TopicLeaf)> {
+fn split_topic(mount: &str, topic: &str) -> Option<(String, String, TopicLeaf)> {
     let prefix = format!("{}/", mount_root(mount));
     let rest = topic.strip_prefix(&prefix)?;
     let mut parts = rest.split('/');
@@ -334,7 +340,7 @@ fn split_topic(mount: &str, topic: &str) -> Option<(String, TopicLeaf)> {
         "callsign" => TopicLeaf::Callsign,
         _ => return None,
     };
-    Some((node_key(node)?, leaf))
+    Some((country.to_ascii_uppercase(), node_key(node)?, leaf))
 }
 
 fn station_is(ours: &[String], call: &str) -> bool {
@@ -481,17 +487,24 @@ fn presence_update(node: &str, payload: &str) -> (bool, String) {
 #[derive(Default)]
 struct Heard {
     call: String,
+    country: String,
     online: bool,
 }
 
 /// `true` when the set of online callsigns changes. The name is kept while
 /// the node is offline, so the next `online` does not wait for another read.
-fn note_name(stations: &mut BTreeMap<String, Heard>, node: &str, call: &str) -> bool {
+fn note_name(
+    stations: &mut BTreeMap<String, Heard>,
+    node: &str,
+    country: &str,
+    call: &str,
+) -> bool {
     let call = topic_call(call);
     if call.is_empty() {
         return false;
     }
     let entry = stations.entry(node.to_string()).or_default();
+    entry.country = country.to_ascii_uppercase();
     if entry.call == call {
         return false;
     }
@@ -503,10 +516,12 @@ fn note_name(stations: &mut BTreeMap<String, Heard>, node: &str, call: &str) -> 
 fn note_presence(
     stations: &mut BTreeMap<String, Heard>,
     node: &str,
+    country: &str,
     online: bool,
     call: &str,
 ) -> bool {
     let entry = stations.entry(node.to_string()).or_default();
+    entry.country = country.to_ascii_uppercase();
     let before = if entry.online {
         entry.call.clone()
     } else {
@@ -525,6 +540,12 @@ fn note_presence(
         String::new()
     };
     before != after
+}
+
+fn named_online(stations: &BTreeMap<String, Heard>, node: &str) -> bool {
+    stations
+        .get(node)
+        .is_some_and(|node| node.online && !node.call.is_empty() && !node.country.is_empty())
 }
 
 fn station_list(stations: &BTreeMap<String, Heard>) -> Vec<String> {
@@ -877,7 +898,7 @@ fn on_publish(
             return;
         }
     }
-    let Some((node, leaf)) = split_topic(mount, topic) else {
+    let Some((country, node, leaf)) = split_topic(mount, topic) else {
         return;
     };
     if node.eq_ignore_ascii_case(our_node) {
@@ -887,15 +908,21 @@ fn on_publish(
     if !is_node_uuid(&node) && station_is(our_calls, &node) {
         return;
     }
+    let known = named_online(stations, &node);
     match leaf {
         TopicLeaf::Callsign => {
-            if note_name(stations, &node, &String::from_utf8_lossy(payload)) {
+            if note_name(
+                stations,
+                &node,
+                &country,
+                &String::from_utf8_lossy(payload),
+            ) {
                 let _ = events.try_send(MqttEvt::Stations(station_list(stations)));
             }
         }
         TopicLeaf::Status => {
             let (online, call) = presence_update(&node, &String::from_utf8_lossy(payload));
-            if note_presence(stations, &node, online, &call) {
+            if note_presence(stations, &node, &country, online, &call) {
                 let _ = events.try_send(MqttEvt::Stations(station_list(stations)));
             }
         }
@@ -905,7 +932,7 @@ fn on_publish(
             }
             // A callsign path is the station. A node path already learned the
             // name from the retained callsign topic.
-            if !is_node_uuid(&node) && note_presence(stations, &node, true, &node) {
+            if !is_node_uuid(&node) && note_presence(stations, &node, &country, true, &node) {
                 let _ = events.try_send(MqttEvt::Stations(station_list(stations)));
             }
             if for_us(payload, our_calls) {
@@ -914,6 +941,16 @@ fn on_publish(
             }
             let _ = events.try_send(MqttEvt::Downlink(payload.to_vec()));
         }
+    }
+    if !known && named_online(stations, &node) {
+        let Some(entry) = stations.get(&node) else {
+            return;
+        };
+        let _ = events.try_send(MqttEvt::Joined {
+            node,
+            call: entry.call.clone(),
+            country: entry.country.clone(),
+        });
     }
 }
 

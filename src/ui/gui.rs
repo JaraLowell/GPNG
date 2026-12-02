@@ -434,6 +434,9 @@ pub struct GpGuiApp {
     mqtt_phase: MqttPhase,
     /// Callsigns mounted on `GPng`, from their retained status.
     mqtt_stations: HashSet<String>,
+    /// Node ids already announced. A later online from the same uuid or
+    /// legacy callsign does not join the monitor again.
+    mqtt_known: HashSet<String>,
     /// Last local radio port a callsign was heard on. Port 12 is not stored here.
     radio_heard: HashMap<String, u8>,
     /// Frames just handed between MQTT and a radio, so the echo is not looped.
@@ -907,6 +910,7 @@ impl GpGuiApp {
             mqtt_events,
             mqtt_phase: MqttPhase::Off,
             mqtt_stations: HashSet::new(),
+            mqtt_known: HashSet::new(),
             radio_heard: HashMap::new(),
             mqtt_recent: VecDeque::new(),
             own_tx: Vec::new(),
@@ -14267,6 +14271,20 @@ impl GpGuiApp {
                 Ok(MqttEvt::Phase(phase)) => self.note_inet_phase(phase),
                 Ok(MqttEvt::Stations(list)) => {
                     self.mqtt_stations = list.into_iter().collect();
+                }
+                Ok(MqttEvt::Joined {
+                    node,
+                    call,
+                    country,
+                }) => {
+                    if self.mqtt_known.insert(node) {
+                        let line = if self.cfg.mqtt.local_only {
+                            format!("iNET {call} joined the server.")
+                        } else {
+                            format!("iNET {call} from {country} joined the server.")
+                        };
+                        self.log_event(line);
+                    }
                 }
                 Ok(MqttEvt::Downlink(raw)) => {
                     if let Some(frame) = ax25::parse_frame(&raw) {
