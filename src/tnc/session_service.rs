@@ -287,7 +287,11 @@ impl Modem {
     }
 
     fn runs_host(&self) -> bool {
-        matches!(self, Self::Host | Self::Switch { .. })
+        match self {
+            Self::Host => true,
+            Self::Switch { wa8ded, .. } => wa8ded.is_some(),
+            Self::Kiss => false,
+        }
     }
 
     fn is_switch(&self) -> bool {
@@ -312,7 +316,7 @@ impl Modem {
                 }
                 SessionCommand::UnprotoBroadcast { .. } => false,
                 SessionCommand::Disconnect { channel } | SessionCommand::Send { channel, .. } => {
-                    host.configs.contains_key(channel)
+                    host.holds(*channel)
                 }
                 SessionCommand::Configure(_) => false,
             },
@@ -326,6 +330,30 @@ fn kiss(sessions: &mut Option<KissSessions>) -> &mut KissSessions {
         .expect("KISS sessions exist only while a KISS radio is loaded")
 }
 
+/// Idle GUI channels are offered to every TFPCX radio. A channel already up
+/// on one radio is marked taken on the others. WA8DED is handed its own port
+/// number; the modem's hardware channels are mapped afterwards and are not
+/// the GUI channel numbers. `elsewhere` on the incoming config means iNET.
+fn share_switch_channels(
+    wa8ded: u8,
+    configs: &[ChannelConfig],
+    kiss_holds: &BTreeSet<u8>,
+    host_holds: &BTreeSet<u8>,
+) -> (Vec<ChannelConfig>, Vec<ChannelConfig>) {
+    let mut kiss = Vec::with_capacity(configs.len());
+    let mut host = Vec::with_capacity(configs.len());
+    for config in configs {
+        let mut kiss_cfg = config.clone();
+        kiss_cfg.elsewhere = config.elsewhere || host_holds.contains(&config.channel);
+        kiss.push(kiss_cfg);
+        let mut host_cfg = config.clone();
+        host_cfg.port = wa8ded;
+        host_cfg.elsewhere = config.elsewhere || kiss_holds.contains(&config.channel);
+        host.push(host_cfg);
+    }
+    (kiss, host)
+}
+
 async fn apply_session(
     modem: &Modem,
     sessions: &mut Option<KissSessions>,
@@ -335,16 +363,27 @@ async fn apply_session(
 ) -> Vec<Action> {
     if let Modem::Switch { wa8ded, .. } = modem {
         if let SessionCommand::Configure(configs) = &command {
-            host.allowed_port = wa8ded.unwrap_or(0);
-            let (kiss, host_configs): (Vec<_>, Vec<_>) = configs
-                .iter()
-                .cloned()
-                .partition(|config| *wa8ded != Some(config.port));
+            let kiss_holds = sessions
+                .as_ref()
+                .map(KissSessions::held_channels)
+                .unwrap_or_default();
+            let host_holds = host.held_channels();
+            // No WA8DED radio: the KISS sessions own every channel. Programming
+            // a hostmode modem here makes TFPCX warn once per I/Y command.
+            let (kiss, host_configs) = if let Some(wa8ded_port) = *wa8ded {
+                host.allowed_port = wa8ded_port;
+                share_switch_channels(wa8ded_port, configs, &kiss_holds, &host_holds)
+            } else {
+                (configs.clone(), Vec::new())
+            };
             let mut actions = if let Some(sessions) = sessions.as_mut() {
                 sessions.command(SessionCommand::Configure(kiss), Instant::now())
             } else {
                 Vec::new()
             };
+            if wa8ded.is_none() {
+                return actions;
+            }
             match host.command(SessionCommand::Configure(host_configs)) {
                 Ok(raw) => {
                     for command in raw {
@@ -419,7 +458,19 @@ impl HostSessions {
     }
 
     fn live(&self, ui: u8) -> bool {
+        self.holds(ui)
+    }
+
+    fn holds(&self, ui: u8) -> bool {
         self.connected.contains_key(&ui) || self.pending.contains_key(&ui)
+    }
+
+    fn held_channels(&self) -> BTreeSet<u8> {
+        self.connected
+            .keys()
+            .chain(self.pending.keys())
+            .copied()
+            .collect()
     }
 
     /// Modem channel for a GUI channel. Live circuits keep theirs; a free GUI
@@ -1055,4 +1106,360 @@ fn tagged_channel(text: &str) -> Option<u8> {
         return None;
     }
     text[..len].parse().ok()
+}
+
+#[cfg(test)]
+mod channel_map {
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    use super::super::ax25;
+    use super::{
+        share_switch_channels, Action, ChannelConfig, HostCode, HostSessions, KissSessions, Modem,
+        SessionCommand, SessionEvent, Settings, TncEvent,
+    };
+    use crate::config::{TncConfig, TncLink};
+
+    const KISS: u8 = 1;
+    const BAYCOM: u8 = 2;
+    const WA8DED: u8 = 3;
+    const INET: u8 = 12;
+
+    struct Desk {
+        kiss: KissSessions,
+        host: HostSessions,
+        inet: KissSessions,
+        up: BTreeMap<u8, u8>,
+        local: BTreeMap<u8, String>,
+        pool: BTreeMap<u8, String>,
+    }
+
+    impl Desk {
+        fn new() -> Self {
+            let mut pool = BTreeMap::new();
+            for channel in 1..=9 {
+                pool.insert(channel, "NL0MSK".to_string());
+            }
+            pool.insert(10, "NL0MSK-10".to_string());
+            let mut kiss = KissSessions::new(Settings::default());
+            kiss.listen_on_every_kiss_port();
+            let desk = Self {
+                kiss,
+                host: HostSessions::default(),
+                inet: KissSessions::new(Settings::default()),
+                up: BTreeMap::new(),
+                local: pool.clone(),
+                pool,
+            };
+            let mut desk = desk;
+            desk.configure();
+            desk
+        }
+
+        fn configure(&mut self) {
+            let radio: Vec<ChannelConfig> = (1..=10)
+                .map(|channel| ChannelConfig {
+                    channel,
+                    port: self
+                        .up
+                        .get(&channel)
+                        .copied()
+                        .filter(|port| *port != INET)
+                        .unwrap_or(KISS),
+                    local: self.local[&channel].clone(),
+                    elsewhere: self.up.get(&channel) == Some(&INET),
+                })
+                .collect();
+            let kiss_holds = self.kiss.held_channels();
+            let host_holds = self.host.held_channels();
+            let (kiss, host) =
+                share_switch_channels(WA8DED, &radio, &kiss_holds, &host_holds);
+            let actions = self.kiss.command(SessionCommand::Configure(kiss), Instant::now());
+            assert!(
+                !actions.iter().any(|action| matches!(
+                    action,
+                    Action::Event(SessionEvent::Error { .. })
+                )),
+                "kiss configure: {actions:?}"
+            );
+            self.host.allowed_port = WA8DED;
+            self.host
+                .command(SessionCommand::Configure(host))
+                .expect("wa8ded configure");
+            let inet: Vec<ChannelConfig> = (1..=10)
+                .map(|channel| ChannelConfig {
+                    channel,
+                    port: INET,
+                    local: self.local[&channel].clone(),
+                    elsewhere: self.up.get(&channel).is_some_and(|port| *port != INET),
+                })
+                .collect();
+            let actions = self.inet.command(SessionCommand::Configure(inet), Instant::now());
+            assert!(
+                !actions.iter().any(|action| matches!(
+                    action,
+                    Action::Event(SessionEvent::Error { .. })
+                )),
+                "inet configure: {actions:?}"
+            );
+        }
+
+        fn note(&mut self, event: &SessionEvent) {
+            let SessionEvent::Connected {
+                channel,
+                port,
+                local,
+                ..
+            } = event
+            else {
+                panic!("expected connect, got {event:?}");
+            };
+            self.up.insert(*channel, *port);
+            self.local.insert(*channel, local.clone());
+            self.configure();
+        }
+
+        fn kiss_in(&mut self, port: u8, from: &str, to: &str) -> SessionEvent {
+            let actions = self
+                .kiss
+                .receive(port, &ax25::build_sabm(to, from), Instant::now());
+            let event = connected(&actions);
+            self.note(&event);
+            event
+        }
+
+        fn inet_in(&mut self, from: &str, to: &str) -> SessionEvent {
+            let actions = self
+                .inet
+                .receive(INET, &ax25::build_sabm(to, from), Instant::now());
+            let event = connected(&actions);
+            self.note(&event);
+            event
+        }
+
+        fn kiss_refused(&mut self, port: u8, from: &str, to: &str) {
+            let before = self.kiss.held_channels();
+            let actions = self
+                .kiss
+                .receive(port, &ax25::build_sabm(to, from), Instant::now());
+            let frame = tx_frame(&actions).expect("a reply frame");
+            assert_eq!(frame.kind, ax25::Ax25FrameType::Dm);
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, Action::Event(SessionEvent::Connected { .. }))),
+                "a full call must not open another channel: {actions:?}"
+            );
+            assert_eq!(self.kiss.held_channels(), before);
+        }
+
+        /// Hardware channel the TNC would accept this call on: the lowest
+        /// modem channel programmed with it that is not already in a circuit.
+        fn modem_for(&self, call: &str) -> u8 {
+            let busy: Vec<u8> = self
+                .host
+                .held_channels()
+                .iter()
+                .filter_map(|gui| self.host.tnc_of_ui.get(gui).copied())
+                .collect();
+            self.host
+                .call_on_tnc
+                .iter()
+                .find(|(modem, programmed)| {
+                    programmed.eq_ignore_ascii_case(call)
+                        && !busy.contains(modem)
+                        && (self.host.tnc_of_ui.values().any(|mapped| mapped == *modem)
+                            || self.host.parked.contains(modem))
+                })
+                .map(|(modem, _)| *modem)
+                .unwrap_or_else(|| panic!("no modem channel for {call}; map {}", self.map_text()))
+        }
+
+        fn host_in(&mut self, from: &str, to: &str) -> (u8, SessionEvent) {
+            let modem = self.modem_for(to);
+            let (passthrough, actions) = self.host.event(TncEvent::HostFrame {
+                channel: modem,
+                code: HostCode::LinkStatus,
+                payload: format!("CONNECTED TO {from}").into_bytes(),
+            });
+            assert!(passthrough.is_none());
+            let event = connected(&actions);
+            self.note(&event);
+            (modem, event)
+        }
+
+        fn map_text(&self) -> String {
+            self.host
+                .tnc_of_ui
+                .iter()
+                .map(|(&gui, &modem)| {
+                    let call = self
+                        .host
+                        .call_on_tnc
+                        .get(&modem)
+                        .map(String::as_str)
+                        .unwrap_or("?");
+                    format!("{gui}->{modem} {call}")
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    }
+
+    fn connected(actions: &[Action]) -> SessionEvent {
+        let mut found = actions.iter().filter_map(|action| match action {
+            Action::Event(event @ SessionEvent::Connected { .. }) => Some(event.clone()),
+            _ => None,
+        });
+        let event = found.next().expect("connected event");
+        assert!(found.next().is_none(), "one connect at a time");
+        event
+    }
+
+    fn tx_frame(actions: &[Action]) -> Option<ax25::Ax25Frame> {
+        actions.iter().find_map(|action| match action {
+            Action::Transmit { frame, .. } => ax25::parse_frame(frame),
+            _ => None,
+        })
+    }
+
+    fn expect_link(event: &SessionEvent, channel: u8, port: u8, local: &str, remote: &str) {
+        match event {
+            SessionEvent::Connected {
+                channel: got_channel,
+                port: got_port,
+                local: got_local,
+                remote: got_remote,
+                outgoing,
+                ..
+            } => {
+                assert_eq!(*got_channel, channel, "gui channel");
+                assert_eq!(*got_port, port, "port");
+                assert_eq!(got_local, local, "on-air call");
+                assert_eq!(got_remote, remote, "peer");
+                assert!(!*outgoing);
+            }
+            other => panic!("expected connect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ten_gui_channels_follow_the_call_on_every_modem() {
+        let mut desk = Desk::new();
+        // Idle WA8DED hardware matches the GUI only while nothing else is up.
+        // Channel 10 is the BBS, so the TNC is told CALL-10 there.
+        for channel in 1..=9 {
+            assert_eq!(desk.host.tnc_of_ui.get(&channel), Some(&channel));
+            assert_eq!(
+                desk.host.call_on_tnc.get(&channel).map(String::as_str),
+                Some("NL0MSK")
+            );
+        }
+        assert_eq!(desk.host.tnc_of_ui.get(&10), Some(&10));
+        assert_eq!(
+            desk.host.call_on_tnc.get(&10).map(String::as_str),
+            Some("NL0MSK-10")
+        );
+
+        let inet = desk.inet_in("NL1ACC", "NL0MSK");
+        expect_link(&inet, 1, INET, "NL0MSK", "NL1ACC");
+        // GUI 1 is iNET. The TNC must not keep hardware channel 1 as GUI 1.
+        assert_eq!(desk.host.tnc_of_ui.get(&1), None);
+        assert_eq!(desk.host.tnc_of_ui.get(&2), Some(&1));
+        assert_eq!(desk.host.tnc_of_ui.get(&10), Some(&9));
+        assert_eq!(
+            desk.host.call_on_tnc.get(&9).map(String::as_str),
+            Some("NL0MSK-10")
+        );
+
+        let kiss = desk.kiss_in(KISS, "NL2ACC", "NL0MSK");
+        expect_link(&kiss, 2, KISS, "NL0MSK", "NL2ACC");
+        let bay = desk.kiss_in(BAYCOM, "NL3ACC", "NL0MSK");
+        expect_link(&bay, 3, BAYCOM, "NL0MSK", "NL3ACC");
+        // Same station, same KISS radio: the next GUI channel, and SSID -1.
+        let again = desk.kiss_in(KISS, "NL2ACC", "NL0MSK");
+        expect_link(&again, 4, KISS, "NL0MSK-1", "NL2ACC");
+        // Same station on BayCom does not take that SSID. It is another radio.
+        let other = desk.kiss_in(BAYCOM, "NL2ACC", "NL0MSK");
+        expect_link(&other, 5, BAYCOM, "NL0MSK", "NL2ACC");
+
+        let (modem, wa) = desk.host_in("NL4ACC", "NL0MSK");
+        expect_link(&wa, 6, WA8DED, "NL0MSK", "NL4ACC");
+        assert_ne!(modem, 6, "wa8ded hardware channel is not the gui channel");
+        assert_eq!(modem, 1);
+        let (modem, wa_again) = desk.host_in("NL4ACC", "NL0MSK");
+        expect_link(&wa_again, 7, WA8DED, "NL0MSK-1", "NL4ACC");
+        assert_ne!(modem, 7);
+        let (modem, bbs) = desk.host_in("NL5BBS", "NL0MSK-10");
+        expect_link(&bbs, 10, WA8DED, "NL0MSK-10", "NL5BBS");
+        assert_ne!(modem, 10, "bbs stays gui channel 10, on a lower tnc channel");
+        assert_eq!(desk.pool[&10], "NL0MSK-10");
+
+        let inet_again = desk.inet_in("NL1ACC", "NL0MSK");
+        expect_link(&inet_again, 8, INET, "NL0MSK-1", "NL1ACC");
+        let last = desk.kiss_in(KISS, "NL8ACC", "NL0MSK");
+        expect_link(&last, 9, KISS, "NL0MSK", "NL8ACC");
+        // Every NL0MSK channel is up. Channel 10 is the BBS and is not a substitute.
+        desk.kiss_refused(KISS, "NL9ACC", "NL0MSK");
+        assert_eq!(desk.up[&10], WA8DED);
+        assert_eq!(desk.local[&10], "NL0MSK-10");
+        assert_eq!(desk.up.len(), 10);
+    }
+
+    #[test]
+    fn wa8ded_refuses_a_call_whose_gui_channels_are_on_other_radios() {
+        let mut desk = Desk::new();
+        for n in 1..=9 {
+            let event = desk.kiss_in(KISS, &format!("N{n}ABC"), "NL0MSK");
+            expect_link(&event, n, KISS, "NL0MSK", &format!("N{n}ABC"));
+        }
+        let parked = desk.modem_for("NL0MSK");
+        assert!(desk.host.parked.contains(&parked), "map {}", desk.map_text());
+        let (passthrough, actions) = desk.host.event(TncEvent::HostFrame {
+            channel: parked,
+            code: HostCode::LinkStatus,
+            payload: b"CONNECTED TO NL9ZZZ".to_vec(),
+        });
+        assert!(passthrough.is_none());
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::HostCommand { channel, data }
+                    if *channel == parked && data.as_slice() == b"D"
+            )),
+            "tnc should be told to refuse: {actions:?}"
+        );
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Warning(text) if text.contains("no free channel")
+            )),
+            "{actions:?}"
+        );
+        let (modem, bbs) = desk.host_in("NL5BBS", "NL0MSK-10");
+        expect_link(&bbs, 10, WA8DED, "NL0MSK-10", "NL5BBS");
+        assert_ne!(modem, 10);
+        for n in 1..=9 {
+            assert_eq!(desk.up[&n], KISS, "channel {n} stays on kiss");
+        }
+    }
+
+    #[test]
+    fn three_kiss_links_do_not_open_a_wa8ded_modem() {
+        let mut cfg = TncConfig::default();
+        cfg.protocol = "tfpcx".into();
+        cfg.links = (0..3)
+            .map(|port| TncLink {
+                protocol: "kiss".into(),
+                ports: vec![port],
+                transport: "tcp".into(),
+                tcp_host: "127.0.0.1".into(),
+                tcp_port: 8100,
+                ..TncLink::default()
+            })
+            .collect();
+        let modem = Modem::from_config(&cfg);
+        assert!(modem.runs_kiss());
+        assert!(!modem.runs_host());
+    }
 }

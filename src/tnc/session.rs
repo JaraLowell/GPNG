@@ -43,10 +43,11 @@ pub(super) fn same_endpoint(left: &ChannelConfig, right: &ChannelConfig) -> bool
 /// Call this station answers with for one more link to `peer`.
 ///
 /// `circuits` are `(our call, their call)`. The same two calls in either
-/// order are one pair. The first link of that pair keeps the pool name.
-/// The next link of the same pair is that call with SSID +1, then the
-/// lowest number still free. A different station stays on the pool name.
-/// `None` when SSIDs 0..=15 are already in use for this pair.
+/// order are one pair. The first link of that pair keeps the pool name,
+/// including when that name is already `CALL-10` on the BBS channel.
+/// The next link of the same pair takes the next free SSID after that
+/// number, then wraps through 0..=15. A different station stays on the
+/// pool name. `None` when SSIDs 0..=15 are already in use for this pair.
 pub(crate) fn air_call_for_pair(
     pool: &str,
     peer: &str,
@@ -69,10 +70,28 @@ fn pair_ssid(pool: &str, peer: &str, circuits: &[(&str, &str)]) -> Option<u8> {
             used[ssid as usize] = true;
         }
     }
-    let mut n = 0u8;
-    while n < 16 && used[n as usize] {
-        n += 1;
+    let prefer = numeric_ssid(pool).unwrap_or(0);
+    if !used[usize::from(prefer)] {
+        return Some(prefer);
     }
+    let mut n = if prefer == 15 { 0 } else { prefer + 1 };
+    for _ in 0..16 {
+        if !used[usize::from(n)] {
+            return Some(n);
+        }
+        n = if n == 15 { 0 } else { n + 1 };
+    }
+    None
+}
+
+/// SSID on the air. A bare call is 0. `CALL-10` is 10, not "the pool's first slot".
+fn numeric_ssid(call: &str) -> Option<u8> {
+    let base = crate::cipher::base_call(call);
+    if call.eq_ignore_ascii_case(&base) {
+        return Some(0);
+    }
+    let (_, ssid) = call.rsplit_once('-')?;
+    let n: u8 = ssid.parse().ok()?;
     (n <= 15).then_some(n)
 }
 
@@ -90,29 +109,26 @@ fn our_call_in_circuit<'a>(pool: &str, peer: &str, a: &'a str, b: &'a str) -> Op
     }
 }
 
-/// SSID this call occupies in `pool`. The configured pool name is 0,
-/// including when that name itself has no numeric suffix.
+/// SSID this call occupies against `pool`. `CALL-10` occupies 10 even when
+/// the pool itself is `CALL-10`, so a BBS does not consume the bare call.
 fn occupied_ssid(call: &str, pool: &str) -> Option<u8> {
     let base = crate::cipher::base_call(pool);
     if !crate::cipher::base_call(call).eq_ignore_ascii_case(&base) {
         return None;
     }
-    if call.eq_ignore_ascii_case(pool) || call.eq_ignore_ascii_case(&base) {
-        return Some(0);
-    }
-    let (_, ssid) = call.split_once('-')?;
-    let n: u8 = ssid.parse().ok()?;
-    (n <= 15).then_some(n)
+    numeric_ssid(call)
 }
 
 fn call_with_ssid(pool: &str, ssid: u8) -> String {
     let base = crate::cipher::base_call(pool);
-    if ssid == 0 {
-        if pool.eq_ignore_ascii_case(&base) {
+    if ssid == numeric_ssid(pool).unwrap_or(0) {
+        if ssid == 0 && pool.eq_ignore_ascii_case(&base) {
             base
         } else {
             pool.to_ascii_uppercase()
         }
+    } else if ssid == 0 {
+        base
     } else {
         format!("{base}-{ssid}")
     }
@@ -190,6 +206,7 @@ pub enum SessionEvent {
     },
 }
 
+#[derive(Debug)]
 pub(super) enum Action {
     Transmit {
         port: u8,
@@ -311,19 +328,6 @@ impl Link {
         self.retries = 0;
         self.activity = now;
         self.awaiting_write = false;
-    }
-
-    /// I frames the peer has not acknowledged, oldest first.
-    ///
-    /// A SABM starts the sequence numbers again at 0. Those frames were never
-    /// accepted, so they are sent again instead of being dropped.
-    fn take_unacked(&mut self) -> VecDeque<Packet> {
-        let mut pending = VecDeque::new();
-        if let Some(cur) = self.inflight.take() {
-            pending.push_back(cur.packet);
-        }
-        pending.append(&mut self.queued);
-        pending
     }
 
     fn tx(&self, frame: Vec<u8>, out: &mut Vec<Action>) {
@@ -483,6 +487,10 @@ impl KissSessions {
     /// A connect request on one TFPCX radio can use a channel set up for another.
     pub fn listen_on_every_kiss_port(&mut self) {
         self.any_kiss_port = true;
+    }
+
+    pub(super) fn held_channels(&self) -> BTreeSet<u8> {
+        self.links.keys().copied().collect()
     }
 
     pub fn command(&mut self, command: SessionCommand, now: Instant) -> Vec<Action> {
@@ -748,35 +756,27 @@ impl KissSessions {
         let channel = self.find(port, &frame.dest, &frame.src);
         if frame.kind == Ax25FrameType::Sabm && frame.command {
             if let Some(ch) = channel {
-                let link = self.links.get_mut(&ch).expect("matched link");
-                if link.state == State::Disconnecting || link.local_peer.is_some() {
+                let state = self.links[&ch].state;
+                let local_peer = self.links[&ch].local_peer.is_some();
+                if state == State::Disconnecting || local_peer {
                     reply(&frame, port, false, &mut out);
                     return out;
                 }
-                let was_connected = link.state == State::Connected;
-                // The peer's SABM never acknowledged the I frames already
-                // sent. Keep them and transmit again from N(S) = 0.
-                let unacked = if was_connected {
-                    link.take_unacked()
-                } else {
-                    VecDeque::new()
-                };
-                link.reset(now);
-                link.queued = unacked;
-                link.state = State::Connected;
-                link.via = ax25::reply_via(&frame.via);
-                reply(&frame, port, true, &mut out);
-                if was_connected {
-                    out.push(Action::Event(SessionEvent::Reset {
-                        channel: ch,
-                        reason: "peer reset the link".into(),
-                    }));
+                // Still waiting for the first UA. A repeated SABM finishes that
+                // same circuit. Once it is up, a further SABM is another
+                // connection and falls through to the next free channel.
+                if state == State::Connecting {
+                    let link = self.links.get_mut(&ch).expect("matched link");
+                    link.reset(now);
+                    link.state = State::Connected;
+                    link.via = ax25::reply_via(&frame.via);
+                    reply(&frame, port, true, &mut out);
                     link.connected(true, &mut out);
-                } else {
-                    link.connected(true, &mut out);
+                    link.send_next(now, &mut out);
+                    return out;
                 }
-                link.send_next(now, &mut out);
-            } else if let Some(mut config) = self.incoming_config(port, &frame.dest) {
+            }
+            if let Some(mut config) = self.incoming_config(port, &frame.dest) {
                 let circuits = self.pair_circuits(port);
                 let refs: Vec<(&str, &str)> = circuits
                     .iter()
@@ -1193,4 +1193,64 @@ pub(super) fn validate_via(via: Vec<String>) -> Result<Vec<String>, String> {
         return Err("AX.25 supports at most eight digipeaters".into());
     }
     via.iter().map(|v| canonical_call(v)).collect()
+}
+
+#[cfg(test)]
+mod ssid_tests {
+    use super::air_call_for_pair;
+
+    #[test]
+    fn repeated_pair_steps_ssid_and_bbs_keeps_dash_10() {
+        assert_eq!(air_call_for_pair("NL0MSK", "NL1ACC", &[]).as_deref(), Some("NL0MSK"));
+        let first = [("NL0MSK", "NL1ACC")];
+        assert_eq!(
+            air_call_for_pair("NL0MSK", "NL1ACC", &first).as_deref(),
+            Some("NL0MSK-1")
+        );
+        // A different station still gets the pool name.
+        assert_eq!(
+            air_call_for_pair("NL0MSK", "NL2ACC", &first).as_deref(),
+            Some("NL0MSK")
+        );
+        // The BBS pool is CALL-10. The same station already on the bare call
+        // does not push the BBS off -10, and the reverse does not consume SSID 0.
+        let personal = [("NL0MSK", "NL1ACC")];
+        assert_eq!(
+            air_call_for_pair("NL0MSK-10", "NL1ACC", &personal).as_deref(),
+            Some("NL0MSK-10")
+        );
+        let bbs = [("NL0MSK-10", "NL1ACC")];
+        assert_eq!(
+            air_call_for_pair("NL0MSK", "NL1ACC", &bbs).as_deref(),
+            Some("NL0MSK")
+        );
+        assert_eq!(
+            air_call_for_pair("NL0MSK-10", "NL1ACC", &bbs).as_deref(),
+            Some("NL0MSK-11")
+        );
+
+        let mut circuits: Vec<(String, String)> = (0..=15)
+            .map(|n| {
+                let call = if n == 0 {
+                    "NL0MSK".to_string()
+                } else {
+                    format!("NL0MSK-{n}")
+                };
+                (call, "NL1ACC".to_string())
+            })
+            .collect();
+        let refs: Vec<(&str, &str)> = circuits
+            .iter()
+            .map(|(ours, theirs)| (ours.as_str(), theirs.as_str()))
+            .collect();
+        assert_eq!(air_call_for_pair("NL0MSK", "NL1ACC", &refs), None);
+        // Either direction is the same pair.
+        circuits[0].0 = "NL1ACC".into();
+        circuits[0].1 = "NL0MSK".into();
+        let refs: Vec<(&str, &str)> = circuits
+            .iter()
+            .map(|(ours, theirs)| (ours.as_str(), theirs.as_str()))
+            .collect();
+        assert_eq!(air_call_for_pair("NL0MSK", "NL1ACC", &refs), None);
+    }
 }

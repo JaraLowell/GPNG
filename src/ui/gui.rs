@@ -1390,6 +1390,7 @@ impl GpGuiApp {
                     }
                 }
                 TncEvent::Warning(m) => {
+                    let m = self.with_radio_names(&m);
                     self.status = m.clone();
                     self.last_error = m.clone();
                     // Keep real failures; skip routine serial `KISS.INI:` bring-up noise.
@@ -1483,7 +1484,9 @@ impl GpGuiApp {
                             let port = self.heard_text_port(channel);
                             self.push_mon_line(
                                 PadKind::System,
-                                format!("WA8DED port {port}: channel {channel} {line}"),
+                                self.with_radio_names(&format!(
+                                    "WA8DED port {port}: channel {channel} {line}"
+                                )),
                             );
                             continue;
                         }
@@ -1537,7 +1540,9 @@ impl GpGuiApp {
                                 } else {
                                     self.push_mon_line(
                                         PadKind::System,
-                                        super::session::kiss_monitor_fallback(channel, &payload),
+                                        self.with_radio_names(&super::session::kiss_monitor_fallback(
+                                            channel, &payload,
+                                        )),
                                     );
                                 }
                                 continue;
@@ -1960,9 +1965,10 @@ impl GpGuiApp {
     /// Call this station uses for a new link with `peer` on `port`.
     ///
     /// The bare pool name while this from↔to pair (either direction) is free
-    /// on that radio, even when the free channel is 2 or 3. The first extra
-    /// link of that same pair on the same radio is `NAME-1`, the next free
-    /// number after that. A link on another radio does not take a number.
+    /// on that radio, even when the free channel is 2 or 3. The next link of
+    /// that same pair takes the next free SSID after the pool's own number
+    /// (`NAME-1` when the pool is the bare call, `NAME-11` when it is `NAME-10`).
+    /// A link on another radio does not take a number.
     /// The number stays on that channel until it disconnects.
     fn air_call_for_peer(
         &self,
@@ -2540,7 +2546,7 @@ impl GpGuiApp {
         let Some(frame) = ax25::parse_frame(raw) else {
             self.push_mon_line(
                 PadKind::System,
-                super::session::kiss_monitor_fallback(port, raw),
+                self.with_radio_names(&super::session::kiss_monitor_fallback(port, raw)),
             );
             return;
         };
@@ -5890,6 +5896,30 @@ impl GpGuiApp {
             .monitor_alias(port)
             .map(str::to_string)
             .unwrap_or_else(|| format!("port {port}"))
+    }
+
+    /// `port 2` becomes the radio alias when that port has one. `KISS port 2`
+    /// then reads `KISS Lora`. An unnamed radio stays `port 2`.
+    fn with_radio_names(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        while i < text.len() {
+            if let Some((port, end)) = port_word(text, i) {
+                let place = self.channel_place(port);
+                if place != format!("port {port}") {
+                    out.push_str(&place);
+                    i = end;
+                    continue;
+                }
+            }
+            let ch = text[i..].chars().next().unwrap_or('\0');
+            if ch == '\0' {
+                break;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
     }
 
     fn cstatus_line(&self, n: u8, io: bool) -> String {
@@ -9539,6 +9569,39 @@ fn format_channel_state_line(
     line
 }
 
+/// `port 2` at `text[i..]`, when `2` is a radio number and not part of a longer token.
+fn port_word(text: &str, i: usize) -> Option<(u8, usize)> {
+    if i > 0 {
+        let prev = text[..i].chars().next_back()?;
+        if prev.is_ascii_alphanumeric() {
+            return None;
+        }
+    }
+    let rest = text.get(i..)?;
+    let rest = rest.get(4..).filter(|_| rest[..4].eq_ignore_ascii_case("port"))?;
+    let spaces = rest.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+    if spaces == 0 {
+        return None;
+    }
+    let after = &rest[spaces..];
+    let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 || digits > 2 {
+        return None;
+    }
+    let port: u8 = after[..digits].parse().ok()?;
+    if port > 15 {
+        return None;
+    }
+    if after[digits..]
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some((port, i + 4 + spaces + digits))
+}
+
 /// Comma-separated phrases for setup display / edit (`fm DB0SGL, ctl UI`).
 fn join_csv_phrases(parts: &[String]) -> String {
     parts.join(", ")
@@ -12888,7 +12951,9 @@ impl GpGuiApp {
                 self.status = if show_port {
                     match e.port {
                         Some(MQTT_PORT) => format!("MHeard: {} on {MQTT_NAME}", e.call),
-                        Some(port) => format!("MHeard: {} on port {port}", e.call),
+                        Some(port) => {
+                            format!("MHeard: {} on {}", e.call, self.channel_place(port))
+                        }
                         None => format!("MHeard: {}", e.call),
                     }
                 } else {
