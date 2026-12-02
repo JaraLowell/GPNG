@@ -1,8 +1,9 @@
 //! Calls TFPCX has already heard, and the logical port they were on.
 //!
 //! The table stays in memory while the switch is running. It is loaded from
-//! `data/TFPCX.HOSTS` at start and written back when the switch closes.
-//! Our own calls are never stored. A station not heard for four days is dropped.
+//! `data/LOG/TFPCX.HOSTS` at start and written back when the switch closes.
+//! A file still in `data/` is moved there on the first open. Our own calls
+//! are never stored. A station not heard for four days is dropped.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -33,7 +34,7 @@ struct Heard {
     seen: DateTime<Local>,
 }
 
-/// Heard stations. `CALL port yyyy-mm-dd HH:MM` lines in `data/TFPCX.HOSTS`.
+/// Heard stations. `CALL port yyyy-mm-dd HH:MM` lines in `data/LOG/TFPCX.HOSTS`.
 #[derive(Debug, Clone)]
 pub struct KnownHosts {
     path: PathBuf,
@@ -282,8 +283,12 @@ fn base(call: &str) -> &str {
     call.split('-').next().unwrap_or(call)
 }
 
+pub fn path_in(log_dir: &std::path::Path) -> PathBuf {
+    crate::paths::adopt_log_file(log_dir, "TFPCX.HOSTS")
+}
+
 pub fn default_path() -> PathBuf {
-    PathBuf::from("data/TFPCX.HOSTS")
+    path_in(&crate::paths::data_dir().join("LOG"))
 }
 
 /// Wire port `0, 1, …` lines up with the logical ports the operator chose.

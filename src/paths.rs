@@ -4,10 +4,11 @@
 //!
 //! ```text
 //! Config.toml
-//! data/           ICONS.GP, *.GPI, MHEARD.json, KISS.INI, WA8DED.INI, sounds
+//! data/           ICONS.GP, *.GPI, KISS.INI, WA8DED.INI, sounds
 //! data/LOCALES/   ISO UI + //Help packs (en.toml, de.toml, …);
 //!                 offline map packs (MAP_COUNTRIES/REGIONS/PLACES.json)
 //! data/LOG/       gpng.log (this run), lastlog.log (the run before it),
+//!                 MHEARD.json, TFPCX.HOSTS, inet.json,
 //!                 `<base call>.GPL` (journal), PADS/
 //! ```
 //!
@@ -74,6 +75,32 @@ pub fn data_file(name: &str) -> PathBuf {
         }
     }
     data_dir().join(name)
+}
+
+/// A file this station writes for itself. It lives in `log_dir`.
+///
+/// A copy still sitting in `data/` is moved when the log copy is absent.
+/// The name in the log folder is the one passed here (`MHEARD.json`).
+pub fn adopt_log_file(log_dir: &Path, name: &str) -> PathBuf {
+    let dest = log_dir.join(name);
+    if dest.is_file() {
+        return dest;
+    }
+    let legacy = data_file(name);
+    if legacy.is_file() && legacy != dest {
+        if let Some(parent) = dest.parent() {
+            let _ = ensure_dir(parent);
+        }
+        if std::fs::rename(&legacy, &dest).is_ok() {
+            return dest;
+        }
+        if std::fs::copy(&legacy, &dest).is_ok() {
+            let _ = std::fs::remove_file(&legacy);
+            return dest;
+        }
+        return legacy;
+    }
+    dest
 }
 
 /// File in `dir` whose name matches `name`, ignoring ASCII case.

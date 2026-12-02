@@ -1,6 +1,7 @@
-//! MHeard — stations heard (APRS / AX.25 UI), persisted as JSON.
+//! MHeard — stations heard (APRS / AX.25 UI), persisted as JSON in the log folder.
 //!
-//! The pane is a sheet: Date, Time, Port (when TFPCX has more than one
+//! The file is `data/LOG/MHEARD.json`. A copy still in `data/` is moved there
+//! on the first open. The pane is a sheet: Date, Time, Port (when TFPCX has more than one
 //! radio), From, To, Packets, Last Payload, and Via. Packet counts stay
 //! short (`30`, `1.3k`, `26m`). The payload is stored as one line (line
 //! breaks become spaces) and kept in full. The sheet clips it to the
@@ -150,6 +151,10 @@ pub struct MheardList {
 impl MheardList {
     pub fn load_default() -> Self {
         Self::load_from(default_mheard_path())
+    }
+
+    pub fn load_in(log_dir: &std::path::Path) -> Self {
+        Self::load_from(crate::paths::adopt_log_file(log_dir, "MHEARD.json"))
     }
 
     pub fn load_from(path: PathBuf) -> Self {
@@ -555,6 +560,6 @@ pub fn clip_last_msg(msg: &str) -> String {
 }
 
 pub fn default_mheard_path() -> PathBuf {
-    crate::paths::data_file("MHEARD.json")
+    crate::paths::adopt_log_file(&crate::paths::data_dir().join("LOG"), "MHEARD.json")
 }
 

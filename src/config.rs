@@ -1640,6 +1640,10 @@ pub struct TncConfig {
     /// Station calls TFPCX must not write into the known-host file (not in TOML).
     #[serde(skip)]
     pub runtime_own_calls: Vec<String>,
+    /// Log folder for files this station keeps (`MHEARD.json`, `TFPCX.HOSTS`).
+    /// Not stored. Empty uses `data/LOG`.
+    #[serde(skip)]
+    pub runtime_log_dir: PathBuf,
     /// TFPCX hardware links. Empty unless protocol is `tfpcx`. At most three are used.
     pub links: Vec<TncLink>,
 }
@@ -1699,6 +1703,7 @@ impl Default for TncConfig {
             channel_ports: Vec::new(),
             runtime_mycall: String::new(),
             runtime_own_calls: Vec::new(),
+            runtime_log_dir: PathBuf::new(),
             links: Vec::new(),
         }
     }

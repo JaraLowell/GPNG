@@ -77,7 +77,9 @@ fn main() -> Result<()> {
 
     let radio = RadioLink::new(rt.handle().clone());
     let ui_result = if tui {
-        let (events, cmd_tx) = radio.open(cfg.serial.clone(), cfg.tnc.clone());
+        let mut tnc = cfg.tnc.clone();
+        tnc.runtime_log_dir = cfg.paths.log_dir.clone();
+        let (events, cmd_tx) = radio.open(cfg.serial.clone(), tnc);
         ui::run_tui(cfg, events, cmd_tx)
     } else {
         ui::run_gui(cfg, config_path, radio.clone())

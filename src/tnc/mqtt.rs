@@ -548,6 +548,19 @@ fn named_online(stations: &BTreeMap<String, Heard>, node: &str) -> bool {
         .is_some_and(|node| node.online && !node.call.is_empty() && !node.country.is_empty())
 }
 
+/// `true` when the UI has not been told about this id in the last half hour.
+fn note_due(noted: &mut BTreeMap<String, Instant>, node: &str) -> bool {
+    let now = Instant::now();
+    if noted
+        .get(node)
+        .is_some_and(|at| now.saturating_duration_since(*at) < Duration::from_secs(30 * 60))
+    {
+        return false;
+    }
+    noted.insert(node.to_string(), now);
+    true
+}
+
 fn station_list(stations: &BTreeMap<String, Heard>) -> Vec<String> {
     let mut calls: Vec<String> = stations
         .values()
@@ -663,6 +676,9 @@ async fn run(
     let (client, mut eventloop) = AsyncClient::new(opts, 64);
     let mut sessions = KissSessions::new(Settings::default());
     let mut stations: BTreeMap<String, Heard> = BTreeMap::new();
+    // Last time we told the UI this id is online. Often enough to refresh
+    // last-seen, not on every frame.
+    let mut noted: BTreeMap<String, Instant> = BTreeMap::new();
     let mut status_call = mount_call.clone();
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -792,6 +808,7 @@ async fn run(
                             &publish.payload,
                             &mut sessions,
                             &mut stations,
+                            &mut noted,
                             &client,
                             &ax25_topic,
                             &events,
@@ -888,6 +905,7 @@ fn on_publish(
     payload: &[u8],
     sessions: &mut KissSessions,
     stations: &mut BTreeMap<String, Heard>,
+    noted: &mut BTreeMap<String, Instant>,
     client: &AsyncClient,
     ax25_topic: &str,
     events: &mpsc::Sender<MqttEvt>,
@@ -908,7 +926,6 @@ fn on_publish(
     if !is_node_uuid(&node) && station_is(our_calls, &node) {
         return;
     }
-    let known = named_online(stations, &node);
     match leaf {
         TopicLeaf::Callsign => {
             if note_name(
@@ -942,7 +959,7 @@ fn on_publish(
             let _ = events.try_send(MqttEvt::Downlink(payload.to_vec()));
         }
     }
-    if !known && named_online(stations, &node) {
+    if named_online(stations, &node) && note_due(noted, &node) {
         let Some(entry) = stations.get(&node) else {
             return;
         };

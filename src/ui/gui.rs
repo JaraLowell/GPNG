@@ -21,7 +21,7 @@
 //! side has Mode/Buffers on row 1 and Packets/Mycall on row 2 (Monitor).
 //! Buffers, Not disp, Not sent, Tries, and Unack come from the modem driver.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -434,9 +434,13 @@ pub struct GpGuiApp {
     mqtt_phase: MqttPhase,
     /// Callsigns mounted on `GPng`, from their retained status.
     mqtt_stations: HashSet<String>,
-    /// Node ids already announced. A later online from the same uuid or
-    /// legacy callsign does not join the monitor again.
-    mqtt_known: HashSet<String>,
+    /// Node ids already announced, with the unix time they were last seen.
+    /// Loaded from `data/LOG/inet.json`. The same uuid does not join the
+    /// monitor again. An id not seen for five days is dropped.
+    mqtt_known: BTreeMap<String, i64>,
+    /// Next time to drop ids that have not been seen for five days.
+    /// The first pass waits so stations still arriving after start are kept.
+    mqtt_known_sweep: Instant,
     /// Last local radio port a callsign was heard on. Port 12 is not stored here.
     radio_heard: HashMap<String, u8>,
     /// Frames just handed between MQTT and a radio, so the echo is not looped.
@@ -647,6 +651,24 @@ pub struct GpGuiApp {
     window_dirty_at: Instant,
     /// ALT-Enter exclusive fullscreen (title bar off). Session-only.
     fullscreen: bool,
+}
+
+/// How often quiet station ids are dropped from `inet.json`.
+const INET_SWEEP: Duration = Duration::from_secs(2 * 60 * 60);
+/// An id last seen longer ago than this is removed.
+const INET_KEEP_SECS: i64 = 5 * 24 * 60 * 60;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InetKnown {
+    node: String,
+    seen: i64,
+}
+
+fn inet_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|dur| dur.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 impl GpGuiApp {
@@ -910,7 +932,8 @@ impl GpGuiApp {
             mqtt_events,
             mqtt_phase: MqttPhase::Off,
             mqtt_stations: HashSet::new(),
-            mqtt_known: HashSet::new(),
+            mqtt_known: Self::load_inet_known(&log_dir),
+            mqtt_known_sweep: Instant::now() + INET_SWEEP,
             radio_heard: HashMap::new(),
             mqtt_recent: VecDeque::new(),
             own_tx: Vec::new(),
@@ -976,7 +999,7 @@ impl GpGuiApp {
             editor: GpEditor::default(),
             editor_held: false,
             editor_resume: false,
-            mheard: MheardList::load_default(),
+            mheard: MheardList::load_in(&log_dir),
             mheard_selected: None,
             mheard_scroll_top: false,
             mheard_spy_pick: false,
@@ -5847,13 +5870,26 @@ impl GpGuiApp {
             .channel_link_port
             .get(n as usize)
             .and_then(|port| *port);
+        let place = port.map(|port| self.channel_place(port));
         Some(format_channel_state_line(
             n,
             &my,
             self.link_is_outgoing(n),
             peer,
-            port,
+            place.as_deref(),
         ))
+    }
+
+    /// Name on a `//CS` row. A radio alias or iNET replaces the port number.
+    fn channel_place(&self, port: u8) -> String {
+        if port == MQTT_PORT {
+            return MQTT_NAME.to_string();
+        }
+        self.cfg
+            .tnc
+            .monitor_alias(port)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("port {port}"))
     }
 
     fn cstatus_line(&self, n: u8, io: bool) -> String {
@@ -9486,18 +9522,19 @@ impl GpGuiApp {
 ///
 /// `       Chan   1: NL1STK     <--  NL0MSK`
 /// The call column is nine characters. Channel 10 lines up on the colon.
-/// A known radio port is added at the end. Without one, the line is unchanged.
+/// A named radio is added as that alias. An unnamed radio stays `port N`.
 fn format_channel_state_line(
     n: u8,
     mycall: &str,
     outgoing: bool,
     peer: &str,
-    port: Option<u8>,
+    place: Option<&str>,
 ) -> String {
     let arrow = if outgoing { "-->" } else { "<--" };
     let mut line = format!("       Chan  {n:>2}: {mycall:<9}  {arrow}  {peer}");
-    if let Some(port) = port {
-        line.push_str(&format!(" port {port}"));
+    if let Some(place) = place.filter(|place| !place.is_empty()) {
+        line.push(' ');
+        line.push_str(place);
     }
     line
 }
@@ -11063,9 +11100,9 @@ impl GpGuiApp {
     fn open_chosen_radio(&mut self) {
         apply_configured_paclen(&mut self.cfg);
         if !self.radio.is_open() {
-            let (events, cmd_tx) = self
-                .radio
-                .open(self.cfg.serial.clone(), self.cfg.tnc.clone());
+            let mut tnc = self.cfg.tnc.clone();
+            tnc.runtime_log_dir = self.cfg.paths.log_dir.clone();
+            let (events, cmd_tx) = self.radio.open(self.cfg.serial.clone(), tnc);
             self.events = events;
             self.cmd_tx = cmd_tx;
         }
@@ -14054,6 +14091,72 @@ impl GpGuiApp {
         self.log_event(line);
     }
 
+    /// Nodes already announced. `data/LOG/inet.json`, next to the other logs.
+    /// Each row is the station id and the unix time it was last seen.
+    fn inet_known_path(log_dir: &std::path::Path) -> std::path::PathBuf {
+        log_dir.join("inet.json")
+    }
+
+    fn load_inet_known(log_dir: &std::path::Path) -> BTreeMap<String, i64> {
+        let Ok(raw) = std::fs::read_to_string(Self::inet_known_path(log_dir)) else {
+            return BTreeMap::new();
+        };
+        if let Ok(rows) = serde_json::from_str::<Vec<InetKnown>>(&raw) {
+            return rows
+                .into_iter()
+                .filter(|row| !row.node.is_empty())
+                .map(|row| (row.node, row.seen))
+                .collect();
+        }
+        // The first file was only the ids. Treat them as seen now, so this
+        // start does not delete the list before the radios have checked in.
+        let now = inet_unix();
+        serde_json::from_str::<Vec<String>>(&raw)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|node| !node.is_empty())
+            .map(|node| (node, now))
+            .collect()
+    }
+
+    fn store_inet_known(&self) {
+        let path = Self::inet_known_path(&self.cfg.paths.log_dir);
+        if let Some(parent) = path.parent() {
+            let _ = crate::paths::ensure_dir(parent);
+        }
+        let rows: Vec<InetKnown> = self
+            .mqtt_known
+            .iter()
+            .map(|(node, seen)| InetKnown {
+                node: node.clone(),
+                seen: *seen,
+            })
+            .collect();
+        let Ok(raw) = serde_json::to_string_pretty(&rows) else {
+            return;
+        };
+        let _ = std::fs::write(path, raw);
+    }
+
+    /// Drop ids last seen more than five days ago. The first pass is two
+    /// hours after start, then every two hours, so a station that is slow
+    /// to appear is not removed and then announced again.
+    fn sweep_inet_known(&mut self) {
+        if Instant::now() < self.mqtt_known_sweep {
+            return;
+        }
+        self.mqtt_known_sweep = Instant::now() + INET_SWEEP;
+        let cutoff = inet_unix().saturating_sub(INET_KEEP_SECS);
+        let before = self.mqtt_known.len();
+        self.mqtt_known.retain(|_, seen| *seen >= cutoff);
+        if self.mqtt_known.len() != before {
+            self.store_inet_known();
+        } else if !self.mqtt_known.is_empty() {
+            // Keep the newer last-seen times, even when nobody was dropped.
+            self.store_inet_known();
+        }
+    }
+
     fn note_inet_phase(&mut self, phase: MqttPhase) {
         match phase {
             MqttPhase::On => {
@@ -14265,6 +14368,7 @@ impl GpGuiApp {
     }
 
     fn poll_mqtt(&mut self) {
+        self.sweep_inet_known();
         self.poll_mqtt_retry();
         loop {
             match self.mqtt_events.try_recv() {
@@ -14277,7 +14381,10 @@ impl GpGuiApp {
                     call,
                     country,
                 }) => {
-                    if self.mqtt_known.insert(node) {
+                    let fresh = !self.mqtt_known.contains_key(&node);
+                    self.mqtt_known.insert(node, inet_unix());
+                    if fresh {
+                        self.store_inet_known();
                         let line = if self.cfg.mqtt.local_only {
                             format!("iNET {call} joined the server.")
                         } else {

@@ -36,7 +36,12 @@ pub fn run(
     mut commands: mpsc::Receiver<TncCommand>,
 ) -> Result<(), TncError> {
     let links = tnc_cfg.validated_links().map_err(TncError::Protocol)?;
-    let mut hosts = KnownHosts::load(known_hosts::default_path(), &tnc_cfg.runtime_own_calls);
+    let hosts_path = if tnc_cfg.runtime_log_dir.as_os_str().is_empty() {
+        known_hosts::default_path()
+    } else {
+        known_hosts::path_in(&tnc_cfg.runtime_log_dir)
+    };
+    let mut hosts = KnownHosts::load(hosts_path, &tnc_cfg.runtime_own_calls);
     for call in &tnc_cfg.runtime_own_calls {
         hosts.own(call);
     }
