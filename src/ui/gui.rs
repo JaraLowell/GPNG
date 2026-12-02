@@ -81,7 +81,7 @@ use super::editor::{
     show_channel_text, GpEditor,
 };
 use super::icons::{
-    icon_file_label, list_icon_files, resolve_icon_path, toolbar_for, toolbar_for_channel,
+    icon_file_label, list_icon_files, resolve_icon_path, toolbar_fitted,
     IconEdit, IconLibrary, ICON_HEIGHT, ICON_SLOT_LABELS, ICON_WIDTH, VGA16_RGB,
 };
 use super::layout::ActivePane;
@@ -607,6 +607,9 @@ pub struct GpGuiApp {
     /// Confirm dialog: Start Spy for {call}?
     show_mheard_spy_confirm: bool,
     mheard_spy_pending: String,
+    /// Confirm dialog: Delete {call} from the MHeard list and its file.
+    show_mheard_delete: bool,
+    mheard_delete_call: String,
     /// Last Auto Clean pass. `None` runs on the next tick when the day count is set.
     mheard_clean_at: Option<Instant>,
     /// Day count when Setup opened. A new count is applied only when Setup closes.
@@ -640,6 +643,8 @@ pub struct GpGuiApp {
     icon_editor: Option<IconEdit>,
     show_tnc: bool,
     tnc_cmd: String,
+    /// Physical radio for the ESC command while TFPCX is on. Not iNET.
+    tnc_cmd_port: Option<u8>,
     /// Wall-clock beacon. Not the paint loop: a covered window stops painting.
     beacon_sched: BeaconSchedule,
     /// UI beacons already repeated, so a second radio hearing the same one
@@ -1005,6 +1010,8 @@ impl GpGuiApp {
             mheard_spy_pick: false,
             show_mheard_spy_confirm: false,
             mheard_spy_pending: String::new(),
+            show_mheard_delete: false,
+            mheard_delete_call: String::new(),
             mheard_clean_at: None,
             mheard_clean_opened: 0,
             bell_wav: default_bell_wav(),
@@ -1027,6 +1034,7 @@ impl GpGuiApp {
             icon_editor: None,
             show_tnc: false,
             tnc_cmd: String::new(),
+            tnc_cmd_port: None,
             beacon_sched,
             digipeat_seen: VecDeque::new(),
             window_dirty: false,
@@ -1390,7 +1398,6 @@ impl GpGuiApp {
                     }
                 }
                 TncEvent::Warning(m) => {
-                    let m = self.with_radio_names(&m);
                     self.status = m.clone();
                     self.last_error = m.clone();
                     // Keep real failures; skip routine serial `KISS.INI:` bring-up noise.
@@ -1484,9 +1491,10 @@ impl GpGuiApp {
                             let port = self.heard_text_port(channel);
                             self.push_mon_line(
                                 PadKind::System,
-                                self.with_radio_names(&format!(
-                                    "WA8DED port {port}: channel {channel} {line}"
-                                )),
+                                format!(
+                                    "WA8DED {}: channel {channel} {line}",
+                                    self.radio_face(port)
+                                ),
                             );
                             continue;
                         }
@@ -1540,9 +1548,10 @@ impl GpGuiApp {
                                 } else {
                                     self.push_mon_line(
                                         PadKind::System,
-                                        self.with_radio_names(&super::session::kiss_monitor_fallback(
-                                            channel, &payload,
-                                        )),
+                                        super::session::kiss_monitor_fallback(
+                                            &self.radio_face(channel),
+                                            &payload,
+                                        ),
                                     );
                                 }
                                 continue;
@@ -1670,6 +1679,7 @@ impl GpGuiApp {
         if !matches!(pane, ActivePane::Mh) {
             self.mheard_spy_pick = false;
             self.show_mheard_spy_confirm = false;
+            self.show_mheard_delete = false;
         } else if !matches!(self.active, ActivePane::Mh) {
             self.mheard_scroll_top = true;
         }
@@ -2546,7 +2556,7 @@ impl GpGuiApp {
         let Some(frame) = ax25::parse_frame(raw) else {
             self.push_mon_line(
                 PadKind::System,
-                self.with_radio_names(&super::session::kiss_monitor_fallback(port, raw)),
+                super::session::kiss_monitor_fallback(&self.radio_face(port), raw),
             );
             return;
         };
@@ -2889,7 +2899,7 @@ impl GpGuiApp {
         }
     }
 
-    /// `//MHeard` port cell: `0    Serial-link`, `0    Network-link`, or `iNET Network-link`.
+    /// `//MHeard` port cell: `fm1  Serial-link`, `Lora Network-link`, or `iNET Network-link`.
     fn mheard_port_label(&self, port: Option<u8>) -> String {
         use mheard::PortLink;
         if port == Some(MQTT_PORT) {
@@ -2910,18 +2920,18 @@ impl GpGuiApp {
         } else {
             PortLink::Serial
         };
-        let alias = port.and_then(|port| self.cfg.tnc.monitor_alias(port));
-        mheard::remote_port_label(port, alias, link)
+        let alias = port.map(|port| self.radio_face(port));
+        mheard::remote_port_label(port, alias.as_deref(), link)
     }
 
     /// Port column on MHeard when TFPCX is running more than one radio.
     fn mheard_shows_port(&self) -> bool {
         if self.mqtt_phase == MqttPhase::On
-            || self
-                .mheard
-                .entries
-                .iter()
-                .any(|entry| entry.port == Some(MQTT_PORT))
+            || self.mheard.entries.iter().any(|entry| {
+                entry.port == Some(MQTT_PORT)
+                    || entry.radios.len() > 1
+                    || entry.radios.iter().any(|radio| radio.port == Some(MQTT_PORT))
+            })
         {
             return true;
         }
@@ -2967,25 +2977,17 @@ impl GpGuiApp {
         if port == ALL_RADIOS {
             return ax25::mark_monitor_all(line);
         }
-        if port == MQTT_PORT {
-            return ax25::apply_monitor_alias(line, MQTT_NAME);
-        }
-        match self.cfg.tnc.monitor_alias(port) {
-            Some(alias) => ax25::apply_monitor_alias(line, alias),
-            None => line.to_string(),
+        let name = self.radio_face(port);
+        if name.eq_ignore_ascii_case(&format!("fm{port}")) {
+            line.to_string()
+        } else {
+            ax25::apply_monitor_alias(line, &name)
         }
     }
 
-    /// Name of this radio on the connect list. `fm` stays `fm0`, `fm1`, ….
+    /// Name of this radio on screen. The alias, or `fm` plus the port number.
     fn radio_face(&self, port: u8) -> String {
-        if port == MQTT_PORT {
-            return MQTT_NAME.into();
-        }
-        self.cfg
-            .tnc
-            .monitor_alias(port)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("fm{port}"))
+        crate::tnc::radio_name(&self.cfg.tnc, port)
     }
 
     fn push_kiss_mon_frame(
@@ -5886,40 +5888,9 @@ impl GpGuiApp {
         ))
     }
 
-    /// Name on a `//CS` row. A radio alias or iNET replaces the port number.
+    /// Name on a `//CS` row. The same name as everywhere else: the alias, or `fm` plus the port.
     fn channel_place(&self, port: u8) -> String {
-        if port == MQTT_PORT {
-            return MQTT_NAME.to_string();
-        }
-        self.cfg
-            .tnc
-            .monitor_alias(port)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("port {port}"))
-    }
-
-    /// `port 2` becomes the radio alias when that port has one. `KISS port 2`
-    /// then reads `KISS Lora`. An unnamed radio stays `port 2`.
-    fn with_radio_names(&self, text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut i = 0;
-        while i < text.len() {
-            if let Some((port, end)) = port_word(text, i) {
-                let place = self.channel_place(port);
-                if place != format!("port {port}") {
-                    out.push_str(&place);
-                    i = end;
-                    continue;
-                }
-            }
-            let ch = text[i..].chars().next().unwrap_or('\0');
-            if ch == '\0' {
-                break;
-            }
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-        out
+        self.radio_face(port)
     }
 
     fn cstatus_line(&self, n: u8, io: bool) -> String {
@@ -6380,6 +6351,7 @@ impl GpGuiApp {
             || self.session.show_spy_dialog
             || self.show_name_dialog
             || self.show_mheard_spy_confirm
+            || self.show_mheard_delete
             || self
                 .autobin
                 .as_ref()
@@ -7467,6 +7439,7 @@ impl GpGuiApp {
         self.mheard_selected = None;
         self.mheard_spy_pick = false;
         self.show_mheard_spy_confirm = false;
+        self.show_mheard_delete = false;
         self.mheard_spy_pending.clear();
         match self.mheard.clear() {
             Ok(()) => self.status = format!("MHeard list cleared ({n})"),
@@ -8500,17 +8473,40 @@ impl GpGuiApp {
             return;
         }
         let mut text = self.tnc_cmd.clone();
+        let ports = self.tnc_command_ports();
         let mut open = true;
         let mut applied = false;
+        let mut picked = None;
         centered_popup("TNC command", egui::Id::new("gp_tnc_cmd"), &mut open).show(ctx, |ui| {
             ui.set_min_width(320.0);
             ui.label(RichText::new("Command for the TNC").font(menu_font(16.0)));
+            if ports.len() > 1 {
+                let selected = self
+                    .tnc_cmd_port
+                    .filter(|port| ports.contains(port))
+                    .unwrap_or(ports[0]);
+                let label = self.radio_face(selected);
+                ui.label(RichText::new("Radio").font(menu_font(16.0)));
+                name_selector(ui, "tnc_cmd_radio", &label, |ui| {
+                    for &port in &ports {
+                        let name = self.radio_face(port);
+                        let row = name_select_row(ui, &name, port == selected, false);
+                        if row.clicked() {
+                            picked = Some(port);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            }
             let edit = retro::field(ui, &mut text, ui.available_width(), "", menu_font(17.0));
             edit.request_focus();
             if retro::apply(ui, false, menu_font(20.0)) {
                 applied = true;
             }
         });
+        if let Some(port) = picked {
+            self.tnc_cmd_port = Some(port);
+        }
         self.tnc_cmd = text;
         if applied {
             let cmd = std::mem::take(&mut self.tnc_cmd);
@@ -8518,6 +8514,27 @@ impl GpGuiApp {
             self.send_tnc_command(&cmd);
         } else if !open {
             self.show_tnc = false;
+        }
+    }
+
+    /// Physical TFPCX radios. Empty when TFPCX is off. iNET is not a TNC port.
+    fn tnc_command_ports(&self) -> Vec<u8> {
+        if self.cfg.tnc.protocol_kind() != HostProtocol::Tfpcx {
+            return Vec::new();
+        }
+        self.tfpcx_radio_ports()
+    }
+
+    fn default_tnc_command_port(&self) -> Option<u8> {
+        let ports = self.tnc_command_ports();
+        if ports.is_empty() {
+            return None;
+        }
+        let prefer = self.cfg.tnc.kiss_tx_port();
+        if ports.contains(&prefer) {
+            Some(prefer)
+        } else {
+            ports.first().copied()
         }
     }
 
@@ -8536,11 +8553,30 @@ impl GpGuiApp {
                 self.log_event(format!("monitor mode → {}", self.monitor_mode));
             }
         }
-        if self.software_ax25() {
-            self.send_kiss_esc(cmd);
+        if self.cfg.tnc.protocol_kind() == HostProtocol::Tfpcx {
+            let port = self
+                .tnc_cmd_port
+                .filter(|port| self.tnc_command_ports().contains(port))
+                .or_else(|| self.default_tnc_command_port());
+            let Some(port) = port else {
+                self.status = "TNC command — no radio".into();
+                return;
+            };
+            let name = self.radio_face(port);
+            if self.cfg.tnc.wa8ded_logical_port() == Some(port) {
+                self.tx_modem_line(0, cmd);
+                self.status = format!("TNC {name}: {cmd}");
+                self.last_link_status = self.status.clone();
+                return;
+            }
+            self.send_kiss_esc(cmd, Some(port));
             return;
         }
-        // WA8DED and TFPCX: the line is a hostmode command. The driver applies it.
+        if self.software_ax25() {
+            self.send_kiss_esc(cmd, None);
+            return;
+        }
+        // WA8DED: the line is a hostmode command. The driver applies it.
         self.tx_modem_line(0, cmd);
         self.status = format!("TNC: {cmd}");
         self.last_link_status = self.status.clone();
@@ -8548,7 +8584,8 @@ impl GpGuiApp {
 
     /// Esc `W 30` on KISS: send the TAPR frame for that `[params]` letter and
     /// store the new arg on the same line. A bare `W` shows the stored value.
-    fn send_kiss_esc(&mut self, cmd: &str) {
+    /// `port` is the TFPCX radio. `None` is the one connected radio.
+    fn send_kiss_esc(&mut self, cmd: &str, port: Option<u8>) {
         match parse_kiss_esc(cmd) {
             EscKiss::Ignore => {
                 let path = resolve_kiss_ini(&self.cfg.tnc.kiss_ini);
@@ -8591,11 +8628,11 @@ impl GpGuiApp {
                     None => format!("KISS.INI [params] has no Esc {letter}"),
                 };
             }
-            EscKiss::Set { letter, value } => self.set_kiss_param(letter, value),
+            EscKiss::Set { letter, value } => self.set_kiss_param(letter, value, port),
         }
     }
 
-    fn set_kiss_param(&mut self, letter: char, value: u8) {
+    fn set_kiss_param(&mut self, letter: char, value: u8, port: Option<u8>) {
         let path = resolve_kiss_ini(&self.cfg.tnc.kiss_ini);
         let Some(params) = load_kiss_params(&path) else {
             self.status = "KISS.INI has no [params] section".into();
@@ -8622,6 +8659,7 @@ impl GpGuiApp {
             if let Err(e) = self.cmd_tx.try_send(TncCommand::KissParam {
                 cmd: kiss_cmd,
                 arg: value,
+                port,
             }) {
                 self.status = format!("{name}={value} stored but not queued: {e}");
                 return;
@@ -8641,8 +8679,14 @@ impl GpGuiApp {
         } else {
             "kiss"
         };
+        let radio = port.map(|port| self.radio_face(port));
         self.status = if sent {
-            format!("{driver} {name}={value} (Esc {letter}, cmd {kiss_cmd})")
+            match radio {
+                Some(radio) => {
+                    format!("{driver} {radio} {name}={value} (Esc {letter}, cmd {kiss_cmd})")
+                }
+                None => format!("{driver} {name}={value} (Esc {letter}, cmd {kiss_cmd})"),
+            }
         } else {
             format!("{driver} {name}={value} stored — link is not open")
         };
@@ -8773,6 +8817,14 @@ impl GpGuiApp {
             }
             if eat_key(ctx, none, egui::Key::Enter) {
                 self.run_find();
+            }
+            return;
+        }
+        if self.show_mheard_delete {
+            if eat_key(ctx, none, egui::Key::Y) || eat_key(ctx, none, egui::Key::Enter) {
+                self.confirm_mheard_delete();
+            } else if eat_key(ctx, none, egui::Key::N) || eat_key(ctx, none, egui::Key::Escape) {
+                self.show_mheard_delete = false;
             }
             return;
         }
@@ -8994,6 +9046,11 @@ impl GpGuiApp {
             return;
         }
 
+        if matches!(self.active, ActivePane::Mh) && eat_key(ctx, none, egui::Key::Delete) {
+            self.ask_mheard_delete();
+            return;
+        }
+
         if matches!(self.active, ActivePane::Check | ActivePane::List) {
             let list = matches!(self.active, ActivePane::List);
             if eat_key(ctx, none, egui::Key::Escape) {
@@ -9065,6 +9122,7 @@ impl GpGuiApp {
         if eat_key(ctx, none, egui::Key::Escape) {
             self.show_tnc = true;
             self.tnc_cmd.clear();
+            self.tnc_cmd_port = self.default_tnc_command_port();
         }
     }
 
@@ -9072,24 +9130,16 @@ impl GpGuiApp {
         match self.active {
             ActivePane::Mh => self.connect_from_mheard(),
             ActivePane::Channel(n) => self.open_connect_dialog_for_channel(n),
-            _ => {
-                if let Some(ch) = self.first_free_channel() {
-                    self.open_connect_dialog_for_channel(ch);
-                } else {
-                    self.status = "no free channel for Connect".into();
-                }
-            }
+            _ => self.connect_on_first_free(),
         }
     }
 
     fn hotkey_mycall(&mut self) {
-        let Some(ch) = self.active_channel() else {
-            self.status = "Mycall — select a channel".into();
-            return;
-        };
-        if self.channel_linked(ch) {
-            self.status = "Mycall — only while disconnected".into();
-            return;
+        if let Some(ch) = self.active_channel() {
+            if self.channel_linked(ch) {
+                self.status = "Mycall — only while disconnected".into();
+                return;
+            }
         }
         self.open_mycall_dialog();
     }
@@ -9552,7 +9602,7 @@ impl GpGuiApp {
 ///
 /// `       Chan   1: NL1STK     <--  NL0MSK`
 /// The call column is nine characters. Channel 10 lines up on the colon.
-/// A named radio is added as that alias. An unnamed radio stays `port N`.
+/// A named radio is added as that alias. An unnamed radio is `fm` plus the port.
 fn format_channel_state_line(
     n: u8,
     mycall: &str,
@@ -9569,40 +9619,6 @@ fn format_channel_state_line(
     line
 }
 
-/// `port 2` at `text[i..]`, when `2` is a radio number and not part of a longer token.
-fn port_word(text: &str, i: usize) -> Option<(u8, usize)> {
-    if i > 0 {
-        let prev = text[..i].chars().next_back()?;
-        if prev.is_ascii_alphanumeric() {
-            return None;
-        }
-    }
-    let rest = text.get(i..)?;
-    let rest = rest.get(4..).filter(|_| rest[..4].eq_ignore_ascii_case("port"))?;
-    let spaces = rest.chars().take_while(|c| *c == ' ' || *c == '\t').count();
-    if spaces == 0 {
-        return None;
-    }
-    let after = &rest[spaces..];
-    let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digits == 0 || digits > 2 {
-        return None;
-    }
-    let port: u8 = after[..digits].parse().ok()?;
-    if port > 15 {
-        return None;
-    }
-    if after[digits..]
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric())
-    {
-        return None;
-    }
-    Some((port, i + 4 + spaces + digits))
-}
-
-/// Comma-separated phrases for setup display / edit (`fm DB0SGL, ctl UI`).
 fn join_csv_phrases(parts: &[String]) -> String {
     parts.join(", ")
 }
@@ -10215,6 +10231,7 @@ impl eframe::App for GpGuiApp {
                 self.mycall_dialog(ctx);
                 self.spy_dialog(ctx);
                 self.mheard_spy_confirm_dialog(ctx);
+                self.mheard_delete_dialog(ctx);
                 self.connect_dialog(ctx);
                 self.connect_names_window(ctx);
                 self.name_dialog(ctx);
@@ -12766,6 +12783,18 @@ impl GpGuiApp {
                 let geo_line = geo.station_detail_line(e.locator.as_deref(), e.lat, e.lon, qth_ll);
                 let mut row = HeardSheetRow::from_station(e, geo_line);
                 row.port = sheet_port_label(&self.cfg.tnc, e.port);
+                row.others = e
+                    .other_radios()
+                    .into_iter()
+                    .map(|radio| HeardRadioLine {
+                        date: radio.date.clone(),
+                        time: radio.time.clone(),
+                        port: sheet_port_label(&self.cfg.tnc, radio.port),
+                        to: radio.to.clone(),
+                        packets: mheard::format_packet_count(radio.packets),
+                        payload: radio.last_msg.clone(),
+                    })
+                    .collect();
                 (i, row)
             })
             .collect();
@@ -12827,7 +12856,7 @@ impl GpGuiApp {
                         Rect::from_min_size(ui.cursor().min, Vec2::new(text.width(), head_h));
                     ui.allocate_rect(header, Sense::hover());
                     paint_mheard_sheet_header(ui.painter(), header, &cols, &head_font, text_fg, bg);
-                    paint_mheard_sheet_grid(ui.painter(), header.min, &cols, head_h, false, rule);
+                    paint_mheard_sheet_grid(ui.painter(), header.min, &cols, head_h, 1, false, rule);
 
                     let body = Rect::from_min_max(
                         Pos2::new(text.left(), header.bottom()),
@@ -12866,11 +12895,9 @@ impl GpGuiApp {
                                         Color32::TRANSPARENT
                                     };
                                     let fg = if is_sel { bg } else { text_fg };
-                                    let text_h = if row.geo_line.is_some() {
-                                        row_h * 2.0
-                                    } else {
-                                        row_h
-                                    };
+                                    let body_rows = 1 + row.others.len();
+                                    let text_h = row_h
+                                        * (body_rows + usize::from(row.geo_line.is_some())) as f32;
                                     let (block_rect, resp) = ui.allocate_exact_size(
                                         Vec2::new(body.width(), text_h + MHEARD_STATION_GAP),
                                         Sense::click(),
@@ -12895,6 +12922,23 @@ impl GpGuiApp {
                                         &row_font,
                                         fg,
                                     );
+                                    for (n, other) in row.others.iter().enumerate() {
+                                        let line = Rect::from_min_size(
+                                            Pos2::new(
+                                                content.left(),
+                                                content.top() + row_h * (n + 1) as f32,
+                                            ),
+                                            Vec2::new(content.width(), row_h),
+                                        );
+                                        paint_mheard_radio_line(
+                                            ui.painter(),
+                                            line,
+                                            &cols,
+                                            other,
+                                            &row_font,
+                                            fg,
+                                        );
+                                    }
                                     let has_geo = row.geo_line.is_some();
                                     if let Some(geo_line) = row.geo_line.as_deref() {
                                         let table_w: f32 = cols.iter().map(|c| c.width).sum();
@@ -12908,7 +12952,12 @@ impl GpGuiApp {
                                             ui.painter(),
                                         );
                                         ui.painter().text(
-                                            Pos2::new(x, content.top() + row_h + row_h * 0.5),
+                                            Pos2::new(
+                                                x,
+                                                content.top()
+                                                    + row_h * body_rows as f32
+                                                    + row_h * 0.5,
+                                            ),
                                             egui::Align2::LEFT_CENTER,
                                             clipped,
                                             row_font.clone(),
@@ -12920,6 +12969,7 @@ impl GpGuiApp {
                                         content.min,
                                         &cols,
                                         row_h,
+                                        body_rows,
                                         has_geo,
                                         if is_sel { rule_sel } else { rule },
                                     );
@@ -12945,6 +12995,10 @@ impl GpGuiApp {
             });
         });
 
+        if self.show_mheard_delete {
+            return;
+        }
+        let pressed = ui.input(|input| input.pointer.primary_clicked());
         if let Some(i) = clicked {
             self.mheard_selected = Some(i);
             if let Some(e) = self.mheard.entries.get(i) {
@@ -12963,6 +13017,8 @@ impl GpGuiApp {
                     self.open_mheard_spy_confirm(e.call.clone());
                 }
             }
+        } else if pressed {
+            self.mheard_selected = None;
         }
     }
 
@@ -13982,6 +14038,17 @@ impl GpGuiApp {
         (1..=self.channels).find(|&n| !self.channel_connected(n))
     }
 
+    /// Connect from Monitor, the map, or any other non-channel: open the
+    /// dialog on the first free channel, and show that channel.
+    fn connect_on_first_free(&mut self) {
+        let Some(ch) = self.first_free_channel() else {
+            self.status = "no free channel for Connect".into();
+            return;
+        };
+        self.select(ActivePane::Channel(ch));
+        self.open_connect_dialog_for_channel(ch);
+    }
+
     /// `CALL`, `CALL,VIA`, or a `NAMES.GP` call / ident / name.
     fn resolve_connect_target(
         &self,
@@ -14038,6 +14105,9 @@ impl GpGuiApp {
         };
         if heard_port == Some(MQTT_PORT) && self.mqtt_phase == MqttPhase::On {
             self.connect_force_port = Some(MQTT_PORT);
+        } else if let Some(port) = heard_port.filter(|port| self.tfpcx_radio_ports().contains(port))
+        {
+            self.connect_force_port = Some(port);
         }
         match self.resolve_connect_target(&call) {
             Ok((dest, vias, down)) => self.begin_connect(ch, &dest, &vias, down),
@@ -14604,6 +14674,22 @@ impl GpGuiApp {
         outgoing_digipeat(self.cfg.session.digipeater, self.cfg.primary_mycall(), via)
     }
 
+    /// Radio for this connect. A picked port wins. TFPCX ignores a port that
+    /// belongs to no modem (`kiss_port` 0 while the radios are 1, 2, 3) and
+    /// uses the first real radio, so the line can show that radio's alias.
+    fn connect_radio_port(&self, channel: u8, forced: Option<u8>) -> u8 {
+        let port = forced.unwrap_or_else(|| self.cfg.tnc.channel_port(channel));
+        if port == MQTT_PORT || self.cfg.tnc.protocol_kind() != HostProtocol::Tfpcx {
+            return port;
+        }
+        let radios = self.tfpcx_radio_ports();
+        if radios.is_empty() || radios.contains(&port) {
+            port
+        } else {
+            self.cfg.tnc.kiss_tx_port()
+        }
+    }
+
     fn begin_connect(&mut self, channel: u8, dest: &str, vias: &[String], downlinks: Vec<String>) {
         let forced = self.connect_force_port.take();
         if !(1..=self.channels).contains(&channel) || self.channel_connected(channel) {
@@ -14612,7 +14698,7 @@ impl GpGuiApp {
         }
         // An idle channel takes the radio chosen for this connect. A live
         // channel keeps the radio it is already using.
-        let port = forced.unwrap_or_else(|| self.cfg.tnc.channel_port(channel));
+        let port = self.connect_radio_port(channel, forced);
         if port == MQTT_PORT && self.mqtt_phase != MqttPhase::On {
             self.status = "iNet is off".into();
             return;
@@ -14681,22 +14767,11 @@ impl GpGuiApp {
         self.session.spy_slot = None;
         self.active = ActivePane::Channel(channel);
         self.push_mqtt_config();
-        let where_ = if port == MQTT_PORT {
-            let face = self.radio_face(port);
-            if vias.is_empty() {
-                face
-            } else {
-                format!("{face} via {}", vias.join(" "))
-            }
-        } else if self.cfg.tnc.protocol_kind() == HostProtocol::Tfpcx {
-            let face = self.radio_face(port);
-            if vias.is_empty() {
-                face
-            } else {
-                format!("{face} via {}", vias.join(" "))
-            }
+        let face = self.radio_face(port);
+        let where_ = if vias.is_empty() {
+            face
         } else {
-            format!("port {port}")
+            format!("{face} via {}", vias.join(" "))
         };
         self.status = format!("Connecting {local} to {dest} on {where_}");
         self.pads[idx].push(PadKind::System, format!("*** {}", self.status));
@@ -15311,6 +15386,60 @@ impl GpGuiApp {
         }
     }
 
+    fn ask_mheard_delete(&mut self) {
+        let Some(i) = self.mheard_selected else {
+            return;
+        };
+        let Some(call) = self.mheard.entries.get(i).map(|entry| entry.call.clone()) else {
+            self.mheard_selected = None;
+            return;
+        };
+        self.mheard_delete_call = call;
+        self.show_mheard_delete = true;
+    }
+
+    fn confirm_mheard_delete(&mut self) {
+        let call = std::mem::take(&mut self.mheard_delete_call);
+        self.show_mheard_delete = false;
+        self.mheard_selected = None;
+        match self.mheard.remove_call(&call) {
+            Ok(true) => self.status = format!("MHeard: {call} deleted"),
+            Ok(false) => self.status = format!("MHeard: {call} was not on the list"),
+            Err(err) => self.status = err,
+        }
+    }
+
+    fn mheard_delete_dialog(&mut self, ctx: &Context) {
+        if !self.show_mheard_delete {
+            return;
+        }
+        let call = self.mheard_delete_call.clone();
+        let mut open = true;
+        centered_popup(
+            format!("Delete {call}"),
+            egui::Id::new("gp_mheard_delete"),
+            &mut open,
+        )
+        .show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(
+                RichText::new(format!("Delete {call}"))
+                    .color(Color32::BLACK)
+                    .font(menu_font(18.0)),
+            );
+            if retro::choice(ui, "Yes", menu_font(17.0)) {
+                self.confirm_mheard_delete();
+            }
+            if retro::choice(ui, "No", menu_font(17.0)) {
+                self.show_mheard_delete = false;
+            }
+        });
+        if !open {
+            self.show_mheard_delete = false;
+        }
+    }
+
     fn kill_spy_call(&mut self) {
         let slot = match self.active {
             ActivePane::Spy(n) => n,
@@ -15457,12 +15586,14 @@ impl GpGuiApp {
             return;
         }
 
-        let toolbar = match self.active {
-            ActivePane::Channel(n) => toolbar_for_channel(self.channel_connected(n)),
-            other => toolbar_for(other),
-        };
-        let n = toolbar.len().max(1);
         let ppp = ui.ctx().pixels_per_point();
+        let slots = icon_slots_fit(width, ppp);
+        let channel_busy = match self.active {
+            ActivePane::Channel(n) => self.channel_connected(n),
+            _ => false,
+        };
+        let toolbar = toolbar_fitted(self.active, channel_busy, slots);
+        let n = toolbar.len().max(1);
         let size = icon_display_size(ppp);
         let icon_w = size.x;
         let icon_h = size.y;
@@ -15475,7 +15606,7 @@ impl GpGuiApp {
         let mut clicked: Option<&'static str> = None;
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
             let mut x = start_x;
-            for &icon_idx in toolbar {
+            for &icon_idx in &toolbar {
                 let label = ICON_SLOT_LABELS.get(icon_idx).copied().unwrap_or("?");
                 let cell = Rect::from_min_size(Pos2::new(x, y), Vec2::new(icon_w, icon_h));
                 let id = ui.id().with(("icon", icon_idx, label));
@@ -15557,13 +15688,7 @@ impl GpGuiApp {
                 "CONNECT" => match self.active {
                     ActivePane::Mh => self.connect_from_mheard(),
                     ActivePane::Channel(n) => self.open_connect_dialog_for_channel(n),
-                    _ => {
-                        if let Some(ch) = self.first_free_channel() {
-                            self.open_connect_dialog_for_channel(ch);
-                        } else {
-                            self.status = "no free channel for Connect".into();
-                        }
-                    }
+                    _ => self.connect_on_first_free(),
                 },
                 "DISCONNECT" => {
                     if let ActivePane::Channel(n) = self.active {
@@ -16244,8 +16369,20 @@ struct HeardSheetRow {
     packets: String,
     payload: String,
     via: String,
-    /// Optional second line: `GRID  Region  Country  N Km from QTH`.
+    /// Other radios under this station. From stays blank; date and time are that radio's.
+    others: Vec<HeardRadioLine>,
+    /// Locator line under the radio lines: `GRID  Region  Country  N Km from QTH`.
     geo_line: Option<String>,
+}
+
+/// A further radio for one station. From stays blank.
+struct HeardRadioLine {
+    date: String,
+    time: String,
+    port: String,
+    to: String,
+    packets: String,
+    payload: String,
 }
 
 impl HeardSheetRow {
@@ -16262,6 +16399,7 @@ impl HeardSheetRow {
             packets: mheard::format_packet_count(e.packets),
             payload: e.last_msg.clone(),
             via: e.via.clone(),
+            others: Vec::new(),
             geo_line,
         }
     }
@@ -16368,13 +16506,51 @@ fn paint_mheard_sheet_row(
     font: &FontId,
     fg: Color32,
 ) {
+    paint_mheard_sheet_cells(painter, rect, cols, |key| row.cell(key), font, fg);
+}
+
+/// Extra radio under a station. From and Via stay empty.
+fn paint_mheard_radio_line(
+    painter: &egui::Painter,
+    rect: Rect,
+    cols: &[HeardSheetCol],
+    line: &HeardRadioLine,
+    font: &FontId,
+    fg: Color32,
+) {
+    paint_mheard_sheet_cells(
+        painter,
+        rect,
+        cols,
+        |key| match key {
+            "date" => line.date.as_str(),
+            "time" => line.time.as_str(),
+            "port" => line.port.as_str(),
+            "to" => line.to.as_str(),
+            "packets" => line.packets.as_str(),
+            "payload" => line.payload.as_str(),
+            _ => "",
+        },
+        font,
+        fg,
+    );
+}
+
+fn paint_mheard_sheet_cells<'a>(
+    painter: &egui::Painter,
+    rect: Rect,
+    cols: &[HeardSheetCol],
+    mut cell: impl FnMut(&str) -> &'a str,
+    font: &FontId,
+    fg: Color32,
+) {
     let mut x = rect.left();
     for col in cols {
-        let cell = Rect::from_min_size(
+        let area = Rect::from_min_size(
             Pos2::new(x, rect.top()),
             Vec2::new(col.width, rect.height()),
         );
-        let raw = row.cell(col.key);
+        let raw = cell(col.key);
         let clip = matches!(col.key, "payload" | "via");
         let text = if clip {
             clip_sheet_cell(raw, col.width, font, painter)
@@ -16387,9 +16563,9 @@ fn paint_mheard_sheet_row(
             egui::Align2::LEFT_CENTER
         };
         let pos = if col.key == "packets" {
-            Pos2::new(cell.right() - 4.0, cell.center().y)
+            Pos2::new(area.right() - 4.0, area.center().y)
         } else {
-            Pos2::new(cell.left() + 4.0, cell.center().y)
+            Pos2::new(area.left() + 4.0, area.center().y)
         };
         painter.text(pos, align, text, font.clone(), fg);
         x += col.width;
@@ -16403,25 +16579,29 @@ fn paint_mheard_sheet_grid(
     origin: Pos2,
     cols: &[HeardSheetCol],
     row_h: f32,
+    body_rows: usize,
     has_geo: bool,
     rule: Stroke,
 ) {
     let width: f32 = cols.iter().map(|c| c.width).sum();
+    let body_rows = body_rows.max(1);
     if width <= 0.0 || row_h <= 0.0 {
         return;
     }
     let left = origin.x;
     let right = left + width;
     let top = origin.y;
-    let bottom = top + if has_geo { row_h * 2.0 } else { row_h };
+    let lines = body_rows + usize::from(has_geo);
+    let bottom = top + row_h * lines as f32;
     painter.line_segment([Pos2::new(left, top), Pos2::new(right, top)], rule);
     painter.line_segment([Pos2::new(left, bottom), Pos2::new(right, bottom)], rule);
     painter.line_segment([Pos2::new(left, top), Pos2::new(left, bottom)], rule);
     painter.line_segment([Pos2::new(right, top), Pos2::new(right, bottom)], rule);
-    if has_geo {
-        let mid = top + row_h;
-        painter.line_segment([Pos2::new(left, mid), Pos2::new(right, mid)], rule);
+    for n in 1..lines {
+        let y = top + row_h * n as f32;
+        painter.line_segment([Pos2::new(left, y), Pos2::new(right, y)], rule);
     }
+    let geo_top = top + row_h * body_rows as f32;
     let mut x = left;
     for (i, col) in cols.iter().enumerate() {
         if i + 1 == cols.len() {
@@ -16429,9 +16609,9 @@ fn paint_mheard_sheet_grid(
         }
         x += col.width;
         // The locator text spans Last Payload and Via, so that divider
-        // stops at the station line and the lower cell stays one box.
+        // stops where the locator line starts and the lower cell stays one box.
         let y_end = if has_geo && col.key == "payload" {
-            top + row_h
+            geo_top
         } else {
             bottom
         };
@@ -16474,21 +16654,11 @@ fn clip_sheet_cell(text: &str, width: f32, font: &FontId, painter: &egui::Painte
     }
 }
 
-/// MHeard sheet cell. A custom name replaces the port number. Port 0 stays blank.
+/// MHeard sheet cell. The alias, or `fm` plus the port number. iNET stays `iNET`.
 fn sheet_port_label(tnc: &crate::config::TncConfig, port: Option<u8>) -> String {
-    let Some(port) = port else {
-        return String::new();
-    };
-    if port == MQTT_PORT {
-        return MQTT_NAME.into();
-    }
-    if let Some(alias) = tnc.monitor_alias(port) {
-        return alias.to_string();
-    }
-    if port > 0 {
-        port.to_string()
-    } else {
-        String::new()
+    match port {
+        Some(port) => crate::tnc::radio_name(tnc, port),
+        None => String::new(),
     }
 }
 
@@ -18348,8 +18518,9 @@ const ICON_STRIP_VPAD: f32 = 2.0;
 /// Screen pixels per art pixel. 2 keeps a one-pixel stroke an even 2×2 block.
 /// 1 is the file size. Anything between 1 and 2 makes some strokes fatter.
 const ICON_PIXEL_SCALE: f32 = 2.0;
-/// Every toolbar has eight slots (EXIT is the last).
+/// Narrowest bar. A wider window keeps MHEARD, then the world map, as well.
 const ICON_TOOLBAR_SLOTS: usize = 8;
+const ICON_TOOLBAR_SLOTS_MAX: usize = 10;
 
 fn icon_display_size(pixels_per_point: f32) -> Vec2 {
     let ppp = pixels_per_point.max(1.0);
@@ -18373,6 +18544,17 @@ fn icon_row_min_width(pixels_per_point: f32, count: usize) -> f32 {
     let size = icon_display_size(pixels_per_point);
     let n = count.max(1) as f32;
     n * size.x + (n - 1.0).max(0.0) * ICON_STRIP_GAP
+}
+
+/// How many icons this strip can show. Eight is the floor; ten is the
+/// widest set (MHEARD and the world map stop swapping).
+fn icon_slots_fit(width: f32, pixels_per_point: f32) -> usize {
+    let step = icon_display_size(pixels_per_point).x + ICON_STRIP_GAP;
+    if step <= 0.0 {
+        return ICON_TOOLBAR_SLOTS;
+    }
+    let n = ((width + ICON_STRIP_GAP) / step).floor() as usize;
+    n.clamp(ICON_TOOLBAR_SLOTS, ICON_TOOLBAR_SLOTS_MAX)
 }
 
 pub fn run(cfg: Config, config_path: PathBuf, radio: RadioLink) -> anyhow::Result<()> {

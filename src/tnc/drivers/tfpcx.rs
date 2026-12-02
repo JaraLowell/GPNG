@@ -83,7 +83,7 @@ pub fn run(
             })?;
         // Detach. Shutdown is a command on the child's channel.
         drop(join);
-        let _ = events.blocking_send(TncEvent::Status(link_status(slot, link)));
+        let _ = events.blocking_send(TncEvent::Status(link_status(&tnc_cfg, slot, link)));
         plugins.push(Plugin {
             wa8ded,
             ports: link.ports.clone(),
@@ -99,6 +99,7 @@ pub fn run(
         .collect();
 
     let result = supervise(
+        &tnc_cfg,
         &plugins,
         &kiss_ports,
         &mut hosts,
@@ -111,6 +112,7 @@ pub fn run(
 }
 
 fn supervise(
+    tnc: &TncConfig,
     plugins: &[Plugin],
     kiss_ports: &[u8],
     hosts: &mut KnownHosts,
@@ -123,7 +125,7 @@ fn supervise(
         loop {
             match commands.try_recv() {
                 Ok(cmd) => {
-                    if dispatch(plugins, kiss_ports, hosts, events, &mut stagger, cmd)? {
+                    if dispatch(tnc, plugins, kiss_ports, hosts, events, &mut stagger, cmd)? {
                         stagger.held.clear();
                         return Ok(());
                     }
@@ -137,7 +139,7 @@ fn supervise(
             }
         }
 
-        release_held(plugins, events, &mut stagger.held)?;
+        release_held(tnc, plugins, events, &mut stagger.held)?;
 
         for (index, rx) in incoming.iter_mut().enumerate() {
             while let Ok(event) = rx.try_recv() {
@@ -149,6 +151,7 @@ fn supervise(
 }
 
 fn dispatch(
+    tnc: &TncConfig,
     plugins: &[Plugin],
     kiss_ports: &[u8],
     hosts: &mut KnownHosts,
@@ -190,11 +193,18 @@ fn dispatch(
                     .blocking_send(TncCommand::TerminalLine(line.clone()));
             }
         }
-        TncCommand::KissParam { cmd, arg } => {
-            for plugin in plugins.iter().filter(|plugin| !plugin.wa8ded) {
-                let _ = plugin
-                    .commands
-                    .blocking_send(TncCommand::KissParam { cmd, arg });
+        TncCommand::KissParam { cmd, arg, port } => {
+            for plugin in plugins.iter().filter(|plugin| {
+                !plugin.wa8ded
+                    && port
+                        .map(|port| plugin.ports.contains(&port))
+                        .unwrap_or(true)
+            }) {
+                let _ = plugin.commands.blocking_send(TncCommand::KissParam {
+                    cmd,
+                    arg,
+                    port: None,
+                });
             }
         }
         TncCommand::HostData { channel, data } => {
@@ -204,10 +214,19 @@ fn dispatch(
             send_wa8ded(plugins, events, TncCommand::HostFrame { channel, data })?;
         }
         TncCommand::HostFrame { channel, data } => {
-            send_kiss(plugins, kiss_ports, hosts, events, stagger, channel, &data)?;
+            send_kiss(
+                tnc,
+                plugins,
+                kiss_ports,
+                hosts,
+                events,
+                stagger,
+                channel,
+                &data,
+            )?;
         }
         TncCommand::KissBroadcast { ports, data } => {
-            send_broadcast(plugins, events, stagger, &ports, &data)?;
+            send_broadcast(tnc, plugins, events, stagger, &ports, &data)?;
         }
         TncCommand::PinRadio {
             local,
@@ -241,6 +260,7 @@ fn send_wa8ded(
 }
 
 fn send_kiss(
+    tnc: &TncConfig,
     plugins: &[Plugin],
     kiss_ports: &[u8],
     hosts: &mut KnownHosts,
@@ -250,17 +270,17 @@ fn send_kiss(
     data: &[u8],
 ) -> Result<(), TncError> {
     let Some(frame) = ax25::parse_frame(data) else {
-        return send_on_logical(plugins, events, channel, data.to_vec());
+        return send_on_logical(tnc, plugins, events, channel, data.to_vec());
     };
     // The connect window named this radio. It wins over the port we last
     // heard the station on, so a direct connect can leave on another radio.
     if let Some(port) = hosts.pinned_port(&frame.src, &frame.dest) {
         if kiss_ports.contains(&port) {
-            return send_on_logical(plugins, events, port, data.to_vec());
+            return send_on_logical(tnc, plugins, events, port, data.to_vec());
         }
     }
     if hosts.is_own(&frame.dest) && frame.via.is_empty() {
-        return send_on_logical(plugins, events, channel, data.to_vec());
+        return send_on_logical(tnc, plugins, events, channel, data.to_vec());
     }
     // A digipeated frame must leave toward the station that has not repeated
     // yet. The first via has often already repeated, and that radio is the
@@ -268,8 +288,9 @@ fn send_kiss(
     let route = hosts.route(&frame.dest, &frame.via, &frame.repeated, kiss_ports);
     let ports = match route {
         Route::Other(port) => {
+            let name = crate::tnc::radio_name(tnc, port);
             let _ = events.blocking_send(TncEvent::Warning(format!(
-                "{} is known on port {port}",
+                "{} is known on {name}",
                 frame.dest
             )));
             return Ok(());
@@ -286,13 +307,14 @@ fn send_kiss(
         hosts.note_probe(&frame.dest, &frame.via);
     }
     let groups = ports_by_modem(plugins, &ports);
-    fan_out_groups(plugins, events, stagger, groups, data)
+    fan_out_groups(tnc, plugins, events, stagger, groups, data)
 }
 
 /// Beacon (and the mail line after it). Every listed KISS port gets a copy.
 /// A call remembered on one radio does not hide the others, and a serial
 /// link and a TCP link are both keyed, one modem after the other.
 fn send_broadcast(
+    tnc: &TncConfig,
     plugins: &[Plugin],
     events: &mpsc::Sender<TncEvent>,
     stagger: &mut Stagger,
@@ -304,10 +326,11 @@ fn send_broadcast(
         return Ok(());
     }
     let groups = ports_by_modem(plugins, ports);
-    fan_out_groups(plugins, events, stagger, groups, data)
+    fan_out_groups(tnc, plugins, events, stagger, groups, data)
 }
 
 fn fan_out_groups(
+    tnc: &TncConfig,
     plugins: &[Plugin],
     events: &mpsc::Sender<TncEvent>,
     stagger: &mut Stagger,
@@ -317,7 +340,7 @@ fn fan_out_groups(
     if groups.len() < 2 {
         for group in groups {
             for port in group {
-                send_on_logical(plugins, events, port, data.to_vec())?;
+                send_on_logical(tnc, plugins, events, port, data.to_vec())?;
             }
         }
         return Ok(());
@@ -332,7 +355,7 @@ fn fan_out_groups(
     for group in groups {
         if when <= now {
             for port in group {
-                send_on_logical(plugins, events, port, data.to_vec())?;
+                send_on_logical(tnc, plugins, events, port, data.to_vec())?;
             }
         } else {
             for port in group {
@@ -421,6 +444,7 @@ fn fanout_gap(frame_len: usize) -> Duration {
 }
 
 fn release_held(
+    tnc: &TncConfig,
     plugins: &[Plugin],
     events: &mpsc::Sender<TncEvent>,
     held: &mut Vec<Held>,
@@ -430,7 +454,7 @@ fn release_held(
     while index < held.len() {
         if held[index].at <= now {
             let item = held.remove(index);
-            send_on_logical(plugins, events, item.logical, item.data)?;
+            send_on_logical(tnc, plugins, events, item.logical, item.data)?;
         } else {
             index += 1;
         }
@@ -450,6 +474,7 @@ fn stagger_nap(held: &[Held]) -> Duration {
 }
 
 fn send_on_logical(
+    tnc: &TncConfig,
     plugins: &[Plugin],
     events: &mpsc::Sender<TncEvent>,
     logical: u8,
@@ -459,21 +484,23 @@ fn send_on_logical(
         .iter()
         .find(|plugin| !plugin.wa8ded && plugin.ports.contains(&logical))
     else {
+        let name = crate::tnc::radio_name(tnc, logical);
         let _ = events.blocking_send(TncEvent::Warning(format!(
-            "port {logical} is not on a KISS link"
+            "{name} is not on a KISS link"
         )));
         return Ok(());
     };
     let Some(wire) = known_hosts::wire_port(&plugin.ports, logical) else {
         return Ok(());
     };
+    let name = crate::tnc::radio_name(tnc, logical);
     plugin
         .commands
         .blocking_send(TncCommand::HostFrame {
             channel: wire,
             data,
         })
-        .map_err(|_| TncError::Protocol(format!("KISS port {logical} stopped")))
+        .map_err(|_| TncError::Protocol(format!("KISS {name} stopped")))
 }
 
 fn lift(
@@ -632,27 +659,27 @@ fn child_tnc(base: &TncConfig, link: &TncLink, modem: usize) -> TncConfig {
     cfg
 }
 
-fn link_status(slot: usize, link: &TncLink) -> String {
+fn link_status(tnc: &TncConfig, slot: usize, link: &TncLink) -> String {
     let ports = link
         .ports
         .iter()
-        .map(u8::to_string)
+        .map(|port| crate::tnc::radio_name(tnc, *port))
         .collect::<Vec<_>>()
         .join(", ");
     if link.is_wa8ded() {
         format!(
-            "link {slot}: WA8DED {} at {} baud, port {ports}",
+            "link {slot}: WA8DED {} at {} baud, {ports}",
             link.serial_port, link.baud
         )
     } else if link.uses_tcp() {
         format!(
-            "link {slot}: KISS TCP {}:{}, ports {ports}",
+            "link {slot}: KISS TCP {}:{}, {ports}",
             link.tcp_host.trim(),
             link.tcp_port
         )
     } else {
         format!(
-            "link {slot}: KISS {} at {} baud, ports {ports}",
+            "link {slot}: KISS {} at {} baud, {ports}",
             link.serial_port, link.baud
         )
     }

@@ -231,7 +231,10 @@ impl UiApp {
         let Some(frame) = ax25::parse_frame(raw) else {
             self.pads[0].push(format!(
                 "[{direction}] {}",
-                super::session::kiss_monitor_fallback(port, raw)
+                super::session::kiss_monitor_fallback(
+                    &crate::tnc::radio_name(&self.cfg.tnc, port),
+                    raw,
+                ),
             ));
             return;
         };

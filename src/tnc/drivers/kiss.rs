@@ -492,7 +492,7 @@ fn handle_command(
                 return Ok(Drive::Recycled);
             }
         }
-        TncCommand::KissParam { cmd, arg } => {
+        TncCommand::KissParam { cmd, arg, port: _ } => {
             match write_kiss_command(link, tnc_cfg.kiss_port, cmd, arg) {
                 Ok(()) => {}
                 Err(err) => {

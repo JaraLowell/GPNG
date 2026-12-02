@@ -69,6 +69,17 @@ pub use wa8ded_ini::{
     resolve_wa8ded_ini, section_lines as wa8ded_section_lines, timing_banner_fallback,
 };
 
+/// Name of a radio: the link alias, or `fm` plus the port number (`fm0`, `fm2`).
+/// The iNET broker is `iNET`.
+pub fn radio_name(tnc: &TncConfig, port: u8) -> String {
+    if port == mqtt::MQTT_PORT {
+        return mqtt::MQTT_NAME.to_string();
+    }
+    tnc.monitor_alias(port)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("fm{port}"))
+}
+
 // ---------------------------------------------------------------------------
 // Public types (stable UI surface)
 // ---------------------------------------------------------------------------
@@ -233,11 +244,13 @@ pub enum TncCommand {
     },
     /// Issue a terminal-mode ASCII line (CR-terminated), e.g. before JHOST1.
     TerminalLine(String),
-    /// One TAPR KISS parameter on the configured default radio port.
-    /// The UI writes the new arg into `KISS.INI` `[params]` before sending.
+    /// One TAPR KISS parameter on one radio.
+    /// `port` picks a TFPCX modem. `None` is the single connected radio,
+    /// or every KISS modem when a switch has no port yet.
     KissParam {
         cmd: u8,
         arg: u8,
+        port: Option<u8>,
     },
     /// Re-run the configured `TNCINI` sequence.
     Reinitialize,

@@ -376,3 +376,129 @@ pub fn toolbar_for_channel(busy: bool) -> &'static [usize] {
         TOOLBAR_CHANNEL
     }
 }
+
+/// The pane's eight icons, with the swapped ones kept when the strip is wider.
+///
+/// Eight is the narrow bar: a channel shows Connect or Disconnect instead of
+/// MHEARD, and MHeard shows the world map instead of Edit. From nine icons
+/// upward, MHEARD and Connect both stay, including on MHeard and the map.
+/// Disconnect replaces Connect only on a channel that is up or connecting.
+/// A spare slot also keeps MYCALL, as on the monitor. Ten also keeps the
+/// world map and Edit.
+pub fn toolbar_fitted(
+    pane: super::layout::ActivePane,
+    channel_busy: bool,
+    slots: usize,
+) -> Vec<usize> {
+    let base = match pane {
+        super::layout::ActivePane::Channel(_) => toolbar_for_channel(channel_busy),
+        other => toolbar_for(other),
+    };
+    let mut icons = base.to_vec();
+    if slots < 9 {
+        return icons;
+    }
+    if !icons.contains(&12) {
+        icons.insert(0, 12);
+    }
+    let link = if matches!(pane, super::layout::ActivePane::Channel(_)) && channel_busy {
+        1
+    } else {
+        0
+    };
+    icons.retain(|icon| *icon != 0 && *icon != 1);
+    let at = icons.iter().position(|icon| *icon == 12).unwrap_or(0);
+    icons.insert(at + 1, link);
+    if slots >= 10 {
+        pin_pair(&mut icons, 8, 3);
+    }
+    // Monitor keeps MYCALL beside EXIT. With a spare slot, MHeard and the
+    // map keep it too.
+    if !icons.contains(&7) && icons.len() < slots {
+        let at = icons
+            .iter()
+            .position(|icon| *icon == 4)
+            .unwrap_or(icons.len());
+        icons.insert(at, 7);
+    }
+    icons
+}
+
+/// `lead` is placed immediately before `follow` when one of them was missing.
+fn pin_pair(icons: &mut Vec<usize>, lead: usize, follow: usize) {
+    match (
+        icons.iter().position(|icon| *icon == lead),
+        icons.iter().position(|icon| *icon == follow),
+    ) {
+        (Some(_), Some(_)) => {}
+        (None, Some(at)) => icons.insert(at, lead),
+        (Some(at), None) => icons.insert(at + 1, follow),
+        (None, None) => {
+            icons.insert(0, follow);
+            icons.insert(0, lead);
+        }
+    }
+}
+
+#[cfg(test)]
+mod fitted_toolbar {
+    use super::super::layout::ActivePane;
+    use super::toolbar_fitted;
+
+    fn labels(icons: &[usize]) -> Vec<&'static str> {
+        icons
+            .iter()
+            .map(|icon| super::ICON_SLOT_LABELS[*icon])
+            .collect()
+    }
+
+    #[test]
+    fn wider_strip_keeps_mheard_then_the_map() {
+        let channel = ActivePane::Channel(1);
+        assert_eq!(
+            labels(&toolbar_fitted(channel, false, 8)),
+            ["CONNECT", "EDIT", "SETUP", "MONITOR", "DOS", "SAVE", "MYCALL", "EXIT"]
+        );
+        assert_eq!(
+            labels(&toolbar_fitted(channel, true, 9))[..2],
+            ["MHEARD", "DISCONNECT"]
+        );
+        assert!(!labels(&toolbar_fitted(channel, true, 9)).contains(&"CONNECT"));
+        assert_eq!(
+            labels(&toolbar_fitted(channel, false, 10))[..4],
+            ["MHEARD", "CONNECT", "EMPTY", "EDIT"]
+        );
+        assert_eq!(
+            labels(&toolbar_fitted(channel, true, 10))[..4],
+            ["MHEARD", "DISCONNECT", "EMPTY", "EDIT"]
+        );
+
+        assert_eq!(labels(&toolbar_fitted(ActivePane::Monitor, false, 8))[0], "MHEARD");
+        assert_eq!(
+            labels(&toolbar_fitted(ActivePane::Monitor, false, 9))[..3],
+            ["MHEARD", "CONNECT", "EDIT"]
+        );
+        assert_eq!(
+            labels(&toolbar_fitted(ActivePane::Monitor, false, 10))[..4],
+            ["MHEARD", "CONNECT", "EMPTY", "EDIT"]
+        );
+
+        let heard = labels(&toolbar_fitted(ActivePane::Mh, false, 9));
+        assert_eq!(&heard[..3], ["MHEARD", "CONNECT", "EMPTY"]);
+        assert_eq!(&heard[heard.len() - 2..], ["MYCALL", "EXIT"]);
+        assert!(!heard.contains(&"DISCONNECT"));
+        assert!(!heard.contains(&"EDIT"));
+        let heard_wide = labels(&toolbar_fitted(ActivePane::Mh, false, 10));
+        assert_eq!(&heard_wide[..4], ["MHEARD", "CONNECT", "EMPTY", "EDIT"]);
+        assert_eq!(&heard_wide[heard_wide.len() - 2..], ["MYCALL", "EXIT"]);
+        assert_eq!(
+            labels(&toolbar_fitted(ActivePane::Map, false, 10)),
+            heard_wide
+        );
+        assert_eq!(
+            labels(&toolbar_fitted(channel, false, 8))[0],
+            "CONNECT",
+            "narrowing drops MHEARD back to the channel swap"
+        );
+    }
+}

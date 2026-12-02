@@ -2,12 +2,19 @@
 //!
 //! The file is `data/LOG/MHEARD.json`. A copy still in `data/` is moved there
 //! on the first open. The pane is a sheet: Date, Time, Port (when TFPCX has more than one
-//! radio), From, To, Packets, Last Payload, and Via. Packet counts stay
+//! radio, or iNET is up), From, To, Packets, Last Payload, and Via. Packet counts stay
 //! short (`30`, `1.3k`, `26m`). The payload is stored as one line (line
 //! breaks become spaces) and kept in full. The sheet clips it to the
 //! Last Payload column. Older `MHEARD.json` files omit `packets`,
 //! `last_msg`, and `port`; those load as one packet, an empty message,
 //! and no port.
+//!
+//! Each radio keeps its own last line (date, time, to, packets, payload, via).
+//! The station row shows the newest of those. Further radios sit on the lines
+//! under it with that radio's date, time, port, to, packets, and payload.
+//! From stays blank. The locator
+//! line stays under those. `//MHeard` prints the station once per radio, each
+//! time with that radio's date and time.
 //!
 //! Station names live in `NAMES.GP`, not on this list. `%N` and `//Name`
 //! read and write that file.
@@ -70,6 +77,27 @@ pub struct HeardStation {
     /// Longitude when an APRS (or locator-centre) fix is known.
     #[serde(default)]
     pub lon: Option<f64>,
+    /// Last line heard on each radio. Empty on files saved before per-radio lines.
+    /// The fields above stay the newest of these.
+    #[serde(default)]
+    pub radios: Vec<HeardRadio>,
+}
+
+/// One radio's last hear of a station.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeardRadio {
+    pub port: Option<u8>,
+    pub date: String,
+    pub time: String,
+    /// Sort key — last heard on this radio, UTC millis.
+    pub heard_ms: i64,
+    pub to: String,
+    #[serde(default)]
+    pub via: String,
+    #[serde(default = "one_packet")]
+    pub packets: u64,
+    #[serde(default)]
+    pub last_msg: String,
 }
 
 fn one_packet() -> u64 {
@@ -100,7 +128,105 @@ impl HeardStation {
             locator: None,
             lat: None,
             lon: None,
+            radios: Vec::new(),
         }
+    }
+
+    /// Radios other than the newest, in port order. The sheet draws these
+    /// under the station row. From stays blank; each line keeps that radio's date and time.
+    pub fn other_radios(&self) -> Vec<&HeardRadio> {
+        if self.radios.len() < 2 {
+            return Vec::new();
+        }
+        let mut others: Vec<&HeardRadio> = self
+            .radios
+            .iter()
+            .filter(|radio| !(radio.port == self.port && radio.heard_ms == self.heard_ms))
+            .collect();
+        others.sort_by_key(|radio| radio.port.unwrap_or(u8::MAX));
+        others
+    }
+
+    /// Keep the previous single line, then record `incoming` on its radio.
+    fn remember_radio(&mut self, incoming: &HeardStation) {
+        if self.radios.is_empty() {
+            self.radios.push(HeardRadio::from_station(self));
+        }
+        if let Some(radio) = self
+            .radios
+            .iter_mut()
+            .find(|radio| radio.port == incoming.port)
+        {
+            radio.date.clone_from(&incoming.date);
+            radio.time.clone_from(&incoming.time);
+            radio.heard_ms = incoming.heard_ms;
+            radio.to.clone_from(&incoming.to);
+            radio.via.clone_from(&incoming.via);
+            radio.packets = radio.packets.saturating_add(1);
+            if !incoming.last_msg.is_empty() {
+                radio.last_msg.clone_from(&incoming.last_msg);
+            }
+        } else {
+            self.radios.push(HeardRadio::from_station(incoming));
+        }
+        self.sync_latest(incoming.port);
+    }
+
+    /// Station fields follow the newest radio. A tied clock keeps `prefer`.
+    fn sync_latest(&mut self, prefer: Option<u8>) {
+        let Some(latest) = self
+            .radios
+            .iter()
+            .max_by(|left, right| {
+                left.heard_ms.cmp(&right.heard_ms).then_with(|| {
+                    (left.port == prefer).cmp(&(right.port == prefer))
+                })
+            })
+            .cloned()
+        else {
+            return;
+        };
+        self.date = latest.date;
+        self.time = latest.time;
+        self.heard_ms = latest.heard_ms;
+        self.to = latest.to;
+        self.via = latest.via;
+        self.port = latest.port;
+        self.packets = latest.packets;
+        self.last_msg = latest.last_msg;
+    }
+
+    fn remote_views(&self) -> Vec<RemoteHeard<'_>> {
+        if self.radios.is_empty() {
+            return vec![RemoteHeard {
+                call: &self.call,
+                date: &self.date,
+                time: &self.time,
+                port: self.port,
+                packets: self.packets,
+            }];
+        }
+        let mut order: Vec<usize> = (0..self.radios.len()).collect();
+        order.sort_by(|&left, &right| {
+            let a = &self.radios[left];
+            let b = &self.radios[right];
+            b.heard_ms.cmp(&a.heard_ms).then_with(|| {
+                (b.port == self.port).cmp(&(a.port == self.port))
+            })
+        });
+        order
+            .into_iter()
+            .map(|index| {
+                let radio = &self.radios[index];
+                RemoteHeard {
+                    call: &self.call,
+                    date: &radio.date,
+                    time: &radio.time,
+                    port: radio.port,
+                    packets: radio.packets,
+                }
+            })
+            .collect()
     }
 
     /// Shown in the MHeard pane and in `//MHeard`.
@@ -139,6 +265,30 @@ impl HeardStation {
         }
         line
     }
+}
+
+impl HeardRadio {
+    fn from_station(station: &HeardStation) -> Self {
+        Self {
+            port: station.port,
+            date: station.date.clone(),
+            time: station.time.clone(),
+            heard_ms: station.heard_ms,
+            to: station.to.clone(),
+            via: station.via.clone(),
+            packets: station.packets,
+            last_msg: station.last_msg.clone(),
+        }
+    }
+}
+
+/// One `//MHeard` line. A station heard on several radios is one of these per radio.
+struct RemoteHeard<'a> {
+    call: &'a str,
+    date: &'a str,
+    time: &'a str,
+    port: Option<u8>,
+    packets: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -188,10 +338,9 @@ impl MheardList {
         self.entries.sort_by(|a, b| b.heard_ms.cmp(&a.heard_ms));
     }
 
-    /// Insert or refresh a call. Each packet increments the count, replaces
-    /// date, time, to, and via (via may become empty), and moves the station
-    /// to the top. An empty information field leaves the previous message.
-    /// `port` replaces the stored radio port when it is known.
+    /// Insert or refresh a call. Each radio keeps its own last line and packet
+    /// count. The station row follows the newest radio and moves to the top.
+    /// An empty information field leaves that radio's previous message.
     pub fn hear(&mut self, frame: &Ax25UiFrame, port: Option<u8>) {
         let now = Local::now();
         let mut entry = HeardStation::from_ax25(frame, now, port);
@@ -208,18 +357,7 @@ impl MheardList {
         {
             {
                 let prev = &mut self.entries[pos];
-                prev.date = entry.date;
-                prev.time = entry.time;
-                prev.to = entry.to;
-                prev.via = entry.via; // "" when heard direct / no digis
-                prev.heard_ms = entry.heard_ms;
-                if entry.port.is_some() {
-                    prev.port = entry.port;
-                }
-                prev.packets = prev.packets.saturating_add(1);
-                if !entry.last_msg.is_empty() {
-                    prev.last_msg = entry.last_msg;
-                }
+                prev.remember_radio(&entry);
                 if let Some(fix) = fix {
                     apply_fix(prev, fix);
                 }
@@ -230,6 +368,7 @@ impl MheardList {
             if let Some(fix) = fix {
                 apply_fix(&mut entry, fix);
             }
+            entry.radios.push(HeardRadio::from_station(&entry));
             self.entries.insert(0, entry);
             if self.entries.len() > MAX_ENTRIES {
                 self.entries.truncate(MAX_ENTRIES);
@@ -244,6 +383,19 @@ impl MheardList {
         self.entries.clear();
         self.dirty = true;
         self.save()
+    }
+
+    /// Drop one station and write the list file. `Ok(false)` when it was not listed.
+    pub fn remove_call(&mut self, call: &str) -> Result<bool, String> {
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| !entry.call.eq_ignore_ascii_case(call));
+        if self.entries.len() == before {
+            return Ok(false);
+        }
+        self.dirty = true;
+        self.save()?;
+        Ok(true)
     }
 
     /// Remove stations last heard more than `days` ago.
@@ -293,7 +445,7 @@ impl MheardList {
     ///
     /// - no args → newest [`DEFAULT_REMOTE_LINES`] (classic default 10)
     /// - a number → that many newest rows (`//mh 50`, `//mh 5`)
-    /// - a callsign → that station's row when it is on the list
+    /// - a callsign → that station once per radio, each with that radio's date and time
     ///
     /// `port_label` turns the stored radio port into `0    Serial-link`,
     /// `0    Network-link`, or a modem name such as `Lora Serial-link`.
@@ -339,17 +491,21 @@ impl MheardList {
         lines.join("\r")
     }
 
-    fn remote_rows(&self, args: &str) -> Vec<&HeardStation> {
+    fn remote_rows(&self, args: &str) -> Vec<RemoteHeard<'_>> {
         let args = args.trim();
         let listed = self.entries.iter().filter(|e| e.listed());
-        if args.is_empty() {
-            return listed.take(DEFAULT_REMOTE_LINES).collect();
-        }
-        if let Ok(n) = args.parse::<usize>() {
-            return listed.take(n).collect();
-        }
-        listed
-            .filter(|e| e.call.eq_ignore_ascii_case(args))
+        let stations: Vec<&HeardStation> = if args.is_empty() {
+            listed.take(DEFAULT_REMOTE_LINES).collect()
+        } else if let Ok(n) = args.parse::<usize>() {
+            listed.take(n).collect()
+        } else {
+            listed
+                .filter(|e| e.call.eq_ignore_ascii_case(args))
+                .collect()
+        };
+        stations
+            .into_iter()
+            .flat_map(HeardStation::remote_views)
             .collect()
     }
 }
@@ -381,7 +537,7 @@ const REMOTE_PORT_W: usize = 17;
 
 /// Port cell for `//MHeard` / `//mh`.
 ///
-/// `fm` (or no name) keeps the port number. Any other name replaces it.
+/// `fm` (the word alone) keeps the port number. `fm1`, an alias, or `iNET` is written as that name.
 /// The name is four columns, so `Serial-link` and `Network-link` start on the same column.
 pub fn remote_port_label(port: Option<u8>, alias: Option<&str>, link: PortLink) -> String {
     let Some(port) = port else {
@@ -523,6 +679,13 @@ fn flatten_payloads(entries: &mut [HeardStation]) -> bool {
             entry.last_msg = flat;
             changed = true;
         }
+        for radio in &mut entry.radios {
+            let flat = normalize_last_msg(&radio.last_msg);
+            if flat != radio.last_msg {
+                radio.last_msg = flat;
+                changed = true;
+            }
+        }
     }
     changed
 }
@@ -561,5 +724,73 @@ pub fn clip_last_msg(msg: &str) -> String {
 
 pub fn default_mheard_path() -> PathBuf {
     crate::paths::adopt_log_file(&crate::paths::data_dir().join("LOG"), "MHEARD.json")
+}
+
+#[cfg(test)]
+mod per_radio {
+    use super::*;
+    use crate::ui::session::Ax25UiFrame;
+    use chrono::Local;
+
+    fn frame(src: &str, dest: &str, info: &str) -> Ax25UiFrame {
+        Ax25UiFrame {
+            dest: dest.into(),
+            src: src.into(),
+            via: vec![],
+            info: info.into(),
+            info_raw: info.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn each_radio_keeps_its_last_line() {
+        let path = std::env::temp_dir().join(format!("gpng-mheard-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut list = MheardList {
+            entries: Vec::new(),
+            path: path.clone(),
+            dirty: false,
+        };
+        let mut older = HeardStation::from_ax25(&frame("NL1ACC", "APRS", "old"), Local::now(), Some(1));
+        older.date = "2020/01/01".into();
+        older.time = "00:00".into();
+        older.heard_ms = 1;
+        older.packets = 4;
+        older.last_msg = "old".into();
+        list.entries.push(older);
+
+        list.hear(&frame("NL1ACC", "ID", "on inet"), Some(12));
+
+        let station = &list.entries[0];
+        assert_eq!(station.port, Some(12));
+        assert_eq!(station.to, "ID");
+        assert_eq!(station.packets, 1);
+        assert_eq!(station.last_msg, "on inet");
+        let fm = station
+            .radios
+            .iter()
+            .find(|radio| radio.port == Some(1))
+            .expect("fm1");
+        assert_eq!(fm.packets, 4);
+        assert_eq!(fm.date, "2020/01/01");
+        assert_eq!(fm.time, "00:00");
+        assert_eq!(fm.to, "APRS");
+        assert_eq!(fm.last_msg, "old");
+        assert_eq!(station.other_radios().len(), 1);
+        assert_eq!(station.other_radios()[0].port, Some(1));
+
+        let table = list.remote_table("", |port| match port {
+            Some(12) => "iNET".into(),
+            Some(port) => port.to_string(),
+            None => "-".into(),
+        });
+        let lines: Vec<&str> = table.split('\r').collect();
+        assert_eq!(lines.len(), 4, "{table}");
+        assert!(lines[2].contains("NL1ACC"), "{table}");
+        assert!(lines[3].contains("NL1ACC"), "{table}");
+        assert!(table.contains("2020/01/01"), "{table}");
+        assert!(table.contains("iNET"), "{table}");
+        let _ = std::fs::remove_file(&path);
+    }
 }
 

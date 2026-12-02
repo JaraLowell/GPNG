@@ -564,9 +564,9 @@ pub fn decode_rx_text(raw: &[u8], extended: bool) -> String {
         .collect()
 }
 
-pub fn kiss_monitor_fallback(port: u8, raw: &[u8]) -> String {
+pub fn kiss_monitor_fallback(radio: &str, raw: &[u8]) -> String {
     format!(
-        "KISS port {port}: undecodable AX.25 ({}B) {}",
+        "KISS {radio}: undecodable AX.25 ({}B) {}",
         raw.len(),
         format_hex_preview(raw, raw.len())
     )
