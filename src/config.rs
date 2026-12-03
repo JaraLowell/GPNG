@@ -2092,7 +2092,7 @@ fn default_orange_name() -> String {
 }
 
 /// Longest line the beacon text box accepts.
-pub const BEACON_TEXT_MAX: usize = 81;
+pub const BEACON_TEXT_MAX: usize = 78;
 /// Once a day. Zero minutes means the beacon is off.
 pub const BEACON_MINUTES_MAX: u32 = 24 * 60;
 /// AX.25 information field. A beacon file is cut to this many characters.

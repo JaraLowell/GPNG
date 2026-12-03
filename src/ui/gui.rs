@@ -8018,7 +8018,7 @@ impl GpGuiApp {
                             ui,
                             &mut text,
                             retro::ROW_W,
-                            "up to 81 characters",
+                            "up to 78 characters",
                             menu_font(17.0),
                         );
                         self.cfg.beacon.text = clip_beacon(&text, BEACON_TEXT_MAX);
@@ -14758,27 +14758,13 @@ impl GpGuiApp {
             return;
         }
         let pool = self.pool_name(channel);
-        let Some(mut local) = self.air_call_for_peer(&pool, dest, Some(channel), port) else {
+        let Some(local) = self.air_call_for_peer(&pool, dest, Some(channel), port) else {
             self.status = "connect: no unused source SSID".into();
             return;
         };
-        if self.software_ax25() && local.eq_ignore_ascii_case(dest) && vias.is_empty() {
-            // A local test still needs two distinct AX.25 endpoints.
-            let base = cipher::base_call(&local);
-            let Some(call) = (1..=15).map(|ssid| format!("{base}-{ssid}")).find(|call| {
-                !(1..=self.channels).any(|ch| {
-                    ch != channel
-                        && self
-                            .channel_other_call(ch)
-                            .is_some_and(|peer| peer.eq_ignore_ascii_case(dest))
-                        && self.effective_mycall(ch).eq_ignore_ascii_case(call)
-                })
-            }) else {
-                self.status = "connect: no unused source SSID".into();
-                return;
-            };
-            local = call;
-        }
+        // A connect to our own call keeps this channel's name. The first free
+        // channel answers as the next SSID (`NL0MSK-1`). Renaming this side
+        // first left no channel already called that, so every slot looked busy.
         if let Some(slot) = self.channel_radio.get_mut(usize::from(channel)) {
             *slot = if port == MQTT_PORT { None } else { forced };
         }
