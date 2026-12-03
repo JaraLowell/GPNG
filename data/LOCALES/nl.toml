@@ -20,6 +20,7 @@ overview = '''
   //Language <taal>      : Verandert de te gebruiken taal in GP
   //MHeard [nummer]      : Geeft de lijst van gehoorde stations door NL0MSK
   //MHeard <call>        : Geeft aan waneer een station het laatst gehoord is <call>
+  //MHeard <poort>       : Alle stations gehoord op die poort (alias, bv. CB24)
   //Name <naam>          : Schrijft Uw naam in het GP bestand
   //NEws                 : Laat U het laatste nieuws zien (vernieuwd elke 3 uur)
   //PRompt <ON/OFF>      : Zet de Remote Prompt aan of uit
@@ -151,6 +152,10 @@ MHEARD = '''
       Door toevoeging van een nummer (voorafgaand van een spatie <SPACE>,
       zal GP dit aantal laatst gehoorde stations aan U laten zien.
       Zonder nummer laat GP U de laatste 20 stations zien.
+      Een call toont dat station. Een poortnaam toont elk station dat op
+      die radio gehoord is. De naam is de alias als die gezet is (CB24),
+      anders fm en het poortnummer (fm2). iNET is de netwerkpoort.
+      Hoofdletters maken niet uit: inet wordt toch als iNET getoond.
 '''
 N = '''
   //<n> [text]

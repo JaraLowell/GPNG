@@ -49,6 +49,16 @@ pub(super) async fn run(
                     }
                     command => {
                         let command = command.unwrap_or(TncCommand::Shutdown);
+                        if let TncCommand::PinRadio {
+                            ref local,
+                            ref remote,
+                            port,
+                        } = command
+                        {
+                            if modem.runs_kiss() {
+                                kiss(&mut sessions).pin_radio(local, remote, port);
+                            }
+                        }
                         let close = matches!(command, TncCommand::Shutdown | TncCommand::Reinitialize);
                         shutting_down = matches!(command, TncCommand::Shutdown);
                         let mut actions = Vec::new();
@@ -94,7 +104,8 @@ pub(super) async fn run(
                             sessions.adopt_port(port, payload);
                         }
                         let actions = sessions.receive(port, payload, Instant::now());
-                        // Monitoring is presentation only; it cannot advance a link.
+                        // The monitor lists this frame on the radio that heard it,
+                        // including when the call pair is already linked elsewhere.
                         if events.send(event).await.is_err() { break; }
                         actions
                     }
@@ -1429,9 +1440,10 @@ mod channel_map {
         // Same station, same KISS radio: the next GUI channel, and SSID -1.
         let again = desk.kiss_in(KISS, "NL2ACC", "NL0MSK");
         expect_link(&again, 4, KISS, "NL0MSK-1", "NL2ACC");
-        // Same station on BayCom does not take that SSID. It is another radio.
+        // Same station on another radio. The pair is already in use, so the
+        // station being connected to answers with the next SSID.
         let other = desk.kiss_in(BAYCOM, "NL2ACC", "NL0MSK");
-        expect_link(&other, 5, BAYCOM, "NL0MSK", "NL2ACC");
+        expect_link(&other, 5, BAYCOM, "NL0MSK-2", "NL2ACC");
 
         let (modem, wa) = desk.host_in("NL4ACC", "NL0MSK");
         expect_link(&wa, 6, WA8DED, "NL0MSK", "NL4ACC");

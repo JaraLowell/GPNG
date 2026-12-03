@@ -285,7 +285,8 @@ impl TextPad {
     ///
     /// Payload rows (anything that is not an `fm` header or a system line)
     /// repeat the three-space indent on every continuation. A wrap prefers a
-    /// space. A `<0xNN>` / `<U+NNNN>` token moves as a whole.
+    /// space. A `<0xNN>` / `<U+NNNN>` token moves as a whole when the row has
+    /// room for it, and is cut per character when the pane is narrower.
     /// Header and payload keep their stored role colours.
     pub fn layout_job_wrapped(&self, columns: usize) -> LayoutJob {
         self.layout_job_wrapped_links(columns).0
@@ -748,8 +749,6 @@ fn monitor_wrap_indent(line: &PadLine) -> usize {
 struct Piece {
     text: String,
     color: Color32,
-    /// `<0xNN>` / `<U+NNNN>` — never split, and never left behind a space.
-    token: bool,
 }
 
 struct WrapRow {
@@ -795,10 +794,14 @@ fn wrap_monitor_rows(
     }
     let pieces = pieces_of(text, runs, indent_color);
     let mut rows: Vec<Vec<PadRun>> = Vec::new();
+    // `floor` is the continuation indent. The first row already carries that
+    // indent in the stored text (`   payload`), so a wrap must not treat one
+    // of those spaces as the break and drop it. A later row writes the same
+    // indent before any text.
     let mut row = WrapRow {
         runs: Vec::new(),
         used: 0,
-        floor: 0,
+        floor: indent,
         fresh: false,
     };
     let mut i = 0;
@@ -828,11 +831,9 @@ fn wrap_monitor_rows(
             row = WrapRow::continuation();
             continue;
         }
-        if piece.token {
-            row.push(&piece.text, piece.color);
-            i += 1;
-            continue;
-        }
+        // A `<0xNN>` token stays whole when it fits on this row (handled
+        // above). One that is wider than the pane is cut per character so
+        // it cannot draw past the window.
         for ch in piece.text.chars() {
             row.ensure_indent(indent, indent_color);
             if row.used + 1 > columns && row.used > row.floor {
@@ -916,7 +917,6 @@ fn push_pieces(out: &mut Vec<Piece>, text: &str, color: Color32) {
             out.push(Piece {
                 text: text[i..i + len].to_string(),
                 color,
-                token: true,
             });
             i += len;
             continue;
@@ -926,7 +926,6 @@ fn push_pieces(out: &mut Vec<Piece>, text: &str, color: Color32) {
             out.push(Piece {
                 text: " ".to_string(),
                 color,
-                token: false,
             });
             i += ch.len_utf8();
             continue;
@@ -943,7 +942,6 @@ fn push_pieces(out: &mut Vec<Piece>, text: &str, color: Color32) {
         out.push(Piece {
             text: text[start..i].to_string(),
             color,
-            token: false,
         });
     }
 }
@@ -1063,6 +1061,84 @@ fn push_link(out: &mut Vec<TextLink>, base: usize, start: usize, end: usize, url
             end: base + end,
             url: url.to_string(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows_of(pad: &TextPad, columns: usize) -> Vec<String> {
+        let (job, _) = pad.layout_job_monitor_links(
+            columns,
+            Color32::WHITE,
+            Color32::GRAY,
+            Color32::YELLOW,
+            PAD_FONT_SIZE,
+        );
+        job.text.split('\n').map(|row| row.to_string()).collect()
+    }
+
+    #[test]
+    fn long_monitor_payload_wraps_inside_the_columns() {
+        let mut pad = TextPad::new(8);
+        pad.push_monitor(PadKind::Incoming, format!("   {}", "A".repeat(30)));
+        let rows = rows_of(&pad, 10);
+        assert!(rows.len() > 1);
+        for row in &rows {
+            assert!(row.chars().count() <= 10, "{row:?}");
+            assert!(row.starts_with("   "), "{row:?}");
+            assert!(!row.starts_with("      "), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn wrapped_payload_breaks_on_a_space_and_indents_the_next_line() {
+        let mut pad = TextPad::new(8);
+        pad.push_monitor(
+            PadKind::Incoming,
+            "   alpha bravo charlie delta echo foxtrot",
+        );
+        let rows = rows_of(&pad, 16);
+        assert!(rows.len() > 1, "{rows:?}");
+        assert!(rows[0].starts_with("   "));
+        for row in rows.iter().skip(1) {
+            assert!(row.starts_with("   "), "{row:?}");
+            assert!(row.chars().count() <= 16, "{row:?}");
+        }
+        let joined: String = rows.iter().map(|row| row.trim()).collect::<Vec<_>>().join(" ");
+        assert_eq!(joined, "alpha bravo charlie delta echo foxtrot");
+    }
+
+    #[test]
+    fn hex_token_stays_whole_when_it_fits_and_splits_when_it_does_not() {
+        let mut pad = TextPad::new(8);
+        pad.push_monitor(PadKind::Incoming, "   before <0x1c> after");
+        let rows = rows_of(&pad, 24);
+        assert!(
+            rows.iter().any(|row| row.contains("<0x1c>")),
+            "{rows:?}"
+        );
+
+        let mut narrow = TextPad::new(8);
+        narrow.push_monitor(PadKind::Incoming, "   <0x1c>");
+        let rows = rows_of(&narrow, 4);
+        assert!(rows.len() > 1, "{rows:?}");
+        for row in &rows {
+            assert!(row.chars().count() <= 4, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn long_monitor_header_wraps_without_leaving_the_columns() {
+        let mut pad = TextPad::new(8);
+        let header = format!("fm NL0MSK to NL1AS via {}", "DIGI ".repeat(12));
+        pad.push_monitor(PadKind::Incoming, header);
+        let rows = rows_of(&pad, 20);
+        assert!(rows.len() > 1, "{rows:?}");
+        for row in &rows {
+            assert!(row.chars().count() <= 20, "{row:?}");
+        }
     }
 }
 

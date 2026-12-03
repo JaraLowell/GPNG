@@ -279,6 +279,12 @@ fn send_kiss(
     let Some(frame) = ax25::parse_frame(data) else {
         return send_on_logical(tnc, plugins, events, channel, data.to_vec());
     };
+    // I, RR, DISC, UA and the other circuit frames already name their radio.
+    // The heard-station table must not move them when the other station is
+    // also heard on a second radio. SABM and UI still follow the pin or that table.
+    if stays_on_circuit(frame.kind) && kiss_ports.contains(&channel) {
+        return send_on_logical(tnc, plugins, events, channel, data.to_vec());
+    }
     // The connect window named this radio. It wins over the port we last
     // heard the station on, so a direct connect can leave on another radio.
     if let Some(port) = hosts.pinned_port(&frame.src, &frame.dest) {
@@ -315,6 +321,22 @@ fn send_kiss(
     }
     let groups = ports_by_modem(plugins, &ports);
     fan_out_groups(tnc, plugins, events, stagger, groups, data)
+}
+
+/// Frames of a circuit that is already on one radio. Not SABM (the probe
+/// may still try every radio) and not UI.
+fn stays_on_circuit(kind: ax25::Ax25FrameType) -> bool {
+    matches!(
+        kind,
+        ax25::Ax25FrameType::Info
+            | ax25::Ax25FrameType::Rr
+            | ax25::Ax25FrameType::Rnr
+            | ax25::Ax25FrameType::Rej
+            | ax25::Ax25FrameType::Disc
+            | ax25::Ax25FrameType::Ua
+            | ax25::Ax25FrameType::Dm
+            | ax25::Ax25FrameType::Frmr
+    )
 }
 
 /// Beacon (and the mail line after it). Every listed KISS port gets a copy.

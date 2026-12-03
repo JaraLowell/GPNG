@@ -446,6 +446,10 @@ impl MheardList {
     /// - no args → newest [`DEFAULT_REMOTE_LINES`] (classic default 10)
     /// - a number → that many newest rows (`//mh 50`, `//mh 5`)
     /// - a callsign → that station once per radio, each with that radio's date and time
+    /// - `port` set → every station heard on that radio, newest on that radio first
+    ///
+    /// The caller decides that `CB24` or `inet` is a port. This table prints the
+    /// label it is given, so `inet` still shows `iNET`.
     ///
     /// `port_label` turns the stored radio port into `0    Serial-link`,
     /// `0    Network-link`, or a modem name such as `Lora Serial-link`.
@@ -456,9 +460,10 @@ impl MheardList {
     pub fn remote_table(
         &self,
         args: &str,
+        port: Option<u8>,
         mut port_label: impl FnMut(Option<u8>) -> String,
     ) -> String {
-        let rows = self.remote_rows(args);
+        let rows = self.remote_rows(args, port);
         let labels: Vec<String> = rows.iter().map(|row| port_label(row.port)).collect();
         let port_w = labels
             .iter()
@@ -491,23 +496,62 @@ impl MheardList {
         lines.join("\r")
     }
 
-    fn remote_rows(&self, args: &str) -> Vec<RemoteHeard<'_>> {
+    fn remote_rows(&self, args: &str, port: Option<u8>) -> Vec<RemoteHeard<'_>> {
         let args = args.trim();
         let listed = self.entries.iter().filter(|e| e.listed());
-        let stations: Vec<&HeardStation> = if args.is_empty() {
-            listed.take(DEFAULT_REMOTE_LINES).collect()
+        let mut rows: Vec<RemoteHeard<'_>> = if port.is_some() {
+            listed.flat_map(HeardStation::remote_views).collect()
+        } else if args.is_empty() {
+            listed
+                .take(DEFAULT_REMOTE_LINES)
+                .flat_map(HeardStation::remote_views)
+                .collect()
         } else if let Ok(n) = args.parse::<usize>() {
-            listed.take(n).collect()
+            listed
+                .take(n)
+                .flat_map(HeardStation::remote_views)
+                .collect()
         } else {
             listed
                 .filter(|e| e.call.eq_ignore_ascii_case(args))
+                .flat_map(HeardStation::remote_views)
                 .collect()
         };
-        stations
-            .into_iter()
-            .flat_map(HeardStation::remote_views)
-            .collect()
+        if let Some(port) = port {
+            rows.retain(|row| row.port == Some(port));
+            rows.sort_by(|a, b| {
+                b.date
+                    .cmp(a.date)
+                    .then_with(|| b.time.cmp(a.time))
+                    .then_with(|| a.call.cmp(b.call))
+            });
+        }
+        rows
     }
+}
+
+/// `//mh cb24` and `//mh inet`. A number is a row count, not a port.
+///
+/// The comparison ignores case. `shown_name` is the alias when one is set
+/// (`CB24`, `iNET`), otherwise `fm` plus the port. `fm1` still matches a
+/// port that has an alias. iNET is not `fm12`.
+pub fn port_query_matches(port: u8, shown_name: &str, query: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() || query.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if shown_name.trim().eq_ignore_ascii_case(query) {
+        return true;
+    }
+    let clipped: String = shown_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(4)
+        .collect();
+    if clipped != shown_name.trim() && clipped.eq_ignore_ascii_case(query) {
+        return true;
+    }
+    port != crate::tnc::mqtt::MQTT_PORT && format!("fm{port}").eq_ignore_ascii_case(query)
 }
 
 /// `//MHeard` columns. Date is `yyyy/mm/dd` plus one space; time is `hh:mm` plus two.
@@ -779,7 +823,7 @@ mod per_radio {
         assert_eq!(station.other_radios().len(), 1);
         assert_eq!(station.other_radios()[0].port, Some(1));
 
-        let table = list.remote_table("", |port| match port {
+        let table = list.remote_table("", None, |port| match port {
             Some(12) => "iNET".into(),
             Some(port) => port.to_string(),
             None => "-".into(),
@@ -790,6 +834,67 @@ mod per_radio {
         assert!(lines[3].contains("NL1ACC"), "{table}");
         assert!(table.contains("2020/01/01"), "{table}");
         assert!(table.contains("iNET"), "{table}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn port_query_ignores_case_and_keeps_fm_for_an_alias() {
+        assert!(port_query_matches(12, "iNET", "inet"));
+        assert!(port_query_matches(12, "iNET", "INET"));
+        assert!(port_query_matches(1, "CB24", "cb24"));
+        assert!(port_query_matches(1, "CB24", "fm1"));
+        assert!(!port_query_matches(12, "iNET", "fm12"));
+        assert!(!port_query_matches(1, "CB24", "12"));
+        assert!(!port_query_matches(1, "CB24", ""));
+    }
+
+    #[test]
+    fn port_filter_lists_that_radio_and_prints_its_own_spelling() {
+        let path = std::env::temp_dir().join(format!(
+            "gpng-mheard-port-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut list = MheardList {
+            entries: Vec::new(),
+            path: path.clone(),
+            dirty: false,
+        };
+        list.hear(&frame("NL2ACC", "APRS", "other"), Some(2));
+        list.hear(&frame("NL1AS", "APRS", "on cb"), Some(1));
+        list.hear(&frame("NL1AS", "ID", "on inet"), Some(12));
+        list.hear(&frame("NL3ZZ", "APRS", "also cb"), Some(1));
+
+        let label = |port: Option<u8>| match port {
+            Some(12) => "iNET Network-link".into(),
+            Some(1) => "CB24 Serial-link".into(),
+            Some(port) => format!("{port:<4} Serial-link"),
+            None => "-".into(),
+        };
+        let inet = list.remote_table("inet", Some(12), label);
+        assert!(inet.contains("iNET"), "{inet}");
+        assert!(!inet.contains("INET"), "{inet}");
+        assert!(inet.contains("NL1AS"), "{inet}");
+        assert!(!inet.contains("NL2ACC"), "{inet}");
+        assert!(!inet.contains("NL3ZZ"), "{inet}");
+        assert!(!inet.contains("CB24"), "{inet}");
+        let inet_calls = inet.matches("NL1AS").count();
+        assert_eq!(inet_calls, 1, "{inet}");
+
+        let cb = list.remote_table(
+            "cb24",
+            Some(1),
+            |port| match port {
+                Some(1) => "CB24 Serial-link".into(),
+                Some(port) => format!("{port:<4} Serial-link"),
+                None => "-".into(),
+            },
+        );
+        assert!(cb.contains("CB24"), "{cb}");
+        assert!(cb.contains("NL1AS"), "{cb}");
+        assert!(cb.contains("NL3ZZ"), "{cb}");
+        assert!(!cb.contains("NL2ACC"), "{cb}");
+        assert!(!cb.contains("iNET"), "{cb}");
         let _ = std::fs::remove_file(&path);
     }
 }

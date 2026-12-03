@@ -58,6 +58,7 @@ overview = '''
   //MAil
   //MHeard [number]
   //MHeard <call>
+  //MHeard <port>
   //Name <name>
   //NEws
   //PARameters
@@ -199,6 +200,10 @@ MHEARD = '''
       number to the command (seperated by a single <SPACE>), GP will send
       you this number of finally heard stations. The single command without
       a number will show you the last 20 stations.
+      A callsign shows that station. A port name shows every station heard
+      on that radio. The name is the alias when one is set (CB24), otherwise
+      fm and the port (fm2). iNET is the network port. Spelling does not
+      matter: inet still prints iNET.
 '''
 N = '''
   //<n> [text]

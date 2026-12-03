@@ -1972,27 +1972,24 @@ impl GpGuiApp {
             })
     }
 
-    /// Call this station uses for a new link with `peer` on `port`.
+    /// Call this station uses for a new link with `peer`.
     ///
-    /// The bare pool name while this from↔to pair (either direction) is free
-    /// on that radio, even when the free channel is 2 or 3. The next link of
-    /// that same pair takes the next free SSID after the pool's own number
-    /// (`NAME-1` when the pool is the bare call, `NAME-11` when it is `NAME-10`).
-    /// A link on another radio does not take a number.
-    /// The number stays on that channel until it disconnects.
+    /// The bare pool name while this from↔to pair (either direction) is free,
+    /// even when the free channel is 2 or 3. The next link of that same pair
+    /// takes the next free SSID (`NAME-1` when the pool is the bare call,
+    /// `NAME-11` when it is `NAME-10`), including when the first link is on
+    /// another radio. `port` is the radio the connect goes out on; it does not
+    /// keep the old call. The number stays until that channel disconnects.
     fn air_call_for_peer(
         &self,
         pool: &str,
         peer: &str,
         except: Option<u8>,
-        port: u8,
+        _port: u8,
     ) -> Option<String> {
         let mut circuits: Vec<(String, String)> = Vec::new();
         for n in 1..=self.channels {
             if except == Some(n) || !self.pool_name(n).eq_ignore_ascii_case(pool) {
-                continue;
-            }
-            if self.port_for_channel(n) != port {
                 continue;
             }
             let Some(other) = self.channel_other_call(n) else {
@@ -2922,6 +2919,54 @@ impl GpGuiApp {
         };
         let alias = port.map(|port| self.radio_face(port));
         mheard::remote_port_label(port, alias.as_deref(), link)
+    }
+
+    /// `//mh CB24` or `//mh inet`. A number stays "that many newest rows".
+    /// The match ignores case. The table still prints the configured name,
+    /// so `inet` comes back as `iNET`.
+    fn mheard_port_by_name(&self, args: &str) -> Option<u8> {
+        let query = args.trim();
+        self.mheard_query_ports().into_iter().find(|port| {
+            mheard::port_query_matches(*port, &self.radio_face(*port), query)
+        })
+    }
+
+    /// Radios a `//mh` port name can mean: configured links, iNET while it is
+    /// up, and any port already stored on the heard list.
+    fn mheard_query_ports(&self) -> Vec<u8> {
+        fn push(ports: &mut Vec<u8>, port: u8) {
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+        let mut ports = Vec::new();
+        if self.cfg.tnc.protocol_kind() == HostProtocol::Tfpcx {
+            if let Ok(links) = self.cfg.tnc.validated_links() {
+                for link in links {
+                    for port in link.ports {
+                        push(&mut ports, port);
+                    }
+                }
+            }
+        } else if let Some(port) = self.cfg.tnc.wa8ded_logical_port() {
+            push(&mut ports, port);
+        } else {
+            push(&mut ports, 0);
+        }
+        if self.mqtt_up() {
+            push(&mut ports, MQTT_PORT);
+        }
+        for entry in &self.mheard.entries {
+            if let Some(port) = entry.port {
+                push(&mut ports, port);
+            }
+            for radio in &entry.radios {
+                if let Some(port) = radio.port {
+                    push(&mut ports, port);
+                }
+            }
+        }
+        ports
     }
 
     /// Port column on MHeard when TFPCX is running more than one radio.
@@ -5445,9 +5490,10 @@ impl GpGuiApp {
                 play_bell_wav(&self.bell_wav);
             }
             RemoteAction::MHeard => {
+                let port = self.mheard_port_by_name(args);
                 let body = self
                     .mheard
-                    .remote_table(args, |port| self.mheard_port_label(port));
+                    .remote_table(args, port, |port| self.mheard_port_label(port));
                 self.send_report_block("Monitor Heard - Last heard stations:", &body);
             }
             RemoteAction::Name => {
@@ -10186,10 +10232,7 @@ impl eframe::App for GpGuiApp {
                         0.0,
                         false,
                         self.pad_font_px(),
-                        |ui| {
-                            let cols = text_columns(ui, self.pad_font_px());
-                            self.monitor_layout_for(cols)
-                        },
+                        |cols| self.monitor_layout_for(cols),
                     );
                     if let Some(url) = opened {
                         self.open_clicked_url(&url);
@@ -12730,8 +12773,7 @@ impl GpGuiApp {
             nudge,
             false,
             self.pad_font_px(),
-            |ui| {
-                let cols = text_columns(ui, self.pad_font_px());
+            |cols| {
                 if monitor {
                     self.monitor_layout_for(cols)
                 } else {
@@ -14143,24 +14185,6 @@ impl GpGuiApp {
             Ok((dest, vias, down)) => self.begin_connect(ch, &dest, &vias, down),
             Err(err) => self.status = err,
         }
-    }
-
-    /// Radio this channel is using. A live link keeps the port it came up on.
-    /// An idle channel uses the radio picked for it, then its configured port.
-    fn port_for_channel(&self, channel: u8) -> u8 {
-        if self.channel_linked(channel) {
-            if let Some(port) = self
-                .channel_link_port
-                .get(usize::from(channel))
-                .and_then(|port| *port)
-            {
-                return port;
-            }
-        }
-        self.channel_radio
-            .get(usize::from(channel))
-            .and_then(|port| *port)
-            .unwrap_or_else(|| self.cfg.tnc.channel_port(channel))
     }
 
     /// Port the radio driver should keep. MQTT stays on its own session.
@@ -17733,15 +17757,41 @@ fn load_window_icon() -> egui::IconData {
     }
 }
 
-/// How many monospace cells fit in the scroll viewport.
-fn text_columns(ui: &Ui, font_px: f32) -> usize {
-    let char_w = ui
-        .fonts(|fonts| fonts.glyph_width(&FontId::monospace(font_px), '0'))
-        .max(1.0);
-    // The DOS bar sits outside this viewport. A few pixels of slack keep
-    // rounding from opening a horizontal bar.
-    let width = (ui.available_width() - 4.0).max(char_w);
-    ((width / char_w).floor() as usize).max(8)
+/// How many monospace cells of `font_px` fit in `width` points.
+///
+/// `glyph_width` is the unrounded advance. The galley then rounds every
+/// glyph to a physical pixel, so a row of N cells is wider than
+/// N × `glyph_width` at 125% and 150% scale. Counting from that advance
+/// lets a full monitor row paint past the pane. This measures the same
+/// galley the label will draw, and keeps the largest N that still fits.
+fn text_columns(ui: &Ui, width: f32, font_px: f32) -> usize {
+    if !(width.is_finite() && width > 1.0) {
+        return 1;
+    }
+    let font = FontId::monospace(font_px);
+    ui.fonts(|fonts| {
+        let cell = fonts
+            .layout_no_wrap("0".to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            .max(1.0);
+        let mut lo = 1usize;
+        let mut hi = ((width / cell).floor() as usize).saturating_add(1).max(1);
+        let mut best = 1usize;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let galley = fonts.layout_no_wrap("0".repeat(mid), font.clone(), Color32::WHITE);
+            if galley.size().x <= width {
+                best = mid;
+                lo = mid + 1;
+            } else if mid == 1 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        best
+    })
 }
 
 /// Six pixels a second: one pixel about every sixth of a second.
@@ -18158,9 +18208,10 @@ fn paint_dos_arrow(painter: &egui::Painter, rect: Rect, up: bool, pressed: bool)
 /// Scrollable text. `id` keeps the Monitor pane and the channel split from
 /// sharing one scrollbar position. The bytes are still the same pad.
 ///
-/// `scroll_x` must stay off for monitor/channel pads: `ScrollArea::both`
-/// makes `available_width` unbounded so word-wrap never fires. Rows are
-/// wrapped to the live viewport width inside the vertical scroll area.
+/// `scroll_x` must stay off for monitor/channel pads. Rows are wrapped to
+/// `text`'s width at the current pad font, so a resize or a font change
+/// reflows on the next frame. The column count is measured from the galley,
+/// not from `available_width` inside the scroll child.
 ///
 /// The vertical bar is the DOS one from CHANNEL1.png (cyan shaft, arrows,
 /// gray thumb), not egui's overlay. The session-bar B control hides it.
@@ -18178,7 +18229,7 @@ fn paint_text_pane(
     nudge: f32,
     scroll_x: bool,
     font_px: f32,
-    make_job: impl FnOnce(&Ui) -> (LayoutJob, Vec<super::links::TextLink>),
+    make_job: impl FnOnce(usize) -> (LayoutJob, Vec<super::links::TextLink>),
 ) -> Option<String> {
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
         let avail = ui.available_size();
@@ -18234,7 +18285,12 @@ fn paint_text_pane(
                             if nudge != 0.0 {
                                 ui.scroll_with_delta(Vec2::new(0.0, nudge));
                             }
-                            let (job, links) = make_job(ui);
+                            // Horizontal scroll is off, and egui then leaves the
+                            // content unclipped on X, so a row that is one cell
+                            // too wide paints over the bar and past the window.
+                            ui.set_clip_rect(ui.clip_rect().intersect(text));
+                            let cols = text_columns(ui, text.width(), font_px);
+                            let (job, links) = make_job(cols);
                             let response = ui
                                 .add(egui::Label::new(job.clone()).wrap_mode(TextWrapMode::Extend));
                             click_text_link(ui, &response, job, &links)

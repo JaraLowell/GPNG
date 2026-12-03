@@ -472,6 +472,9 @@ pub(super) struct KissSessions {
     settings: Settings,
     /// TFPCX: a free channel may answer a SABM on any KISS radio.
     any_kiss_port: bool,
+    /// Connect dialog named this radio for `(local, remote)`. Not moved
+    /// when that station is also heard on another radio.
+    pins: BTreeMap<(String, String), u8>,
 }
 
 impl KissSessions {
@@ -481,7 +484,40 @@ impl KissSessions {
             links: BTreeMap::new(),
             settings,
             any_kiss_port: false,
+            pins: BTreeMap::new(),
         }
+    }
+
+    /// Radio the connect chose for this pair. `None` lets an unanswered
+    /// probe lock onto the port that sends UA. Cleared when the connect ends.
+    pub fn pin_radio(&mut self, local: &str, remote: &str, port: Option<u8>) {
+        let Ok(local) = canonical_call(local) else {
+            return;
+        };
+        let Ok(remote) = canonical_call(remote) else {
+            return;
+        };
+        match port {
+            Some(port) => {
+                self.pins.insert((local, remote), port);
+            }
+            None => {
+                self.pins.remove(&(local, remote));
+            }
+        }
+    }
+
+    fn pinned_port(&self, local: &str, remote: &str) -> Option<u8> {
+        let local = canonical_call(local).unwrap_or_else(|_| local.to_ascii_uppercase());
+        let remote = canonical_call(remote).unwrap_or_else(|_| remote.to_ascii_uppercase());
+        self.pins.get(&(local, remote)).copied()
+    }
+
+    /// This call pair already has a circuit on a different radio.
+    fn live_elsewhere(&self, port: u8, local: &str, remote: &str) -> bool {
+        self.links.values().any(|link| {
+            link.config.port != port && link.config.local == local && link.remote == remote
+        })
     }
 
     /// A connect request on one TFPCX radio can use a channel set up for another.
@@ -697,10 +733,9 @@ impl KissSessions {
         Ok(())
     }
 
-    fn pair_circuits(&self, port: u8) -> Vec<(String, String)> {
+    fn pair_circuits(&self) -> Vec<(String, String)> {
         self.links
             .values()
-            .filter(|link| link.config.port == port)
             .map(|link| (link.config.local.clone(), link.remote.clone()))
             .collect()
     }
@@ -753,6 +788,15 @@ impl KissSessions {
         if !frame.path_complete() {
             return out;
         }
+        // A copy of a pair that is already linked on another radio is not
+        // traffic for this port. A new SABM is a second connect: the answer
+        // below takes the next SSID. The monitor still lists the copy.
+        if frame.kind != Ax25FrameType::Sabm
+            && self.find(port, &frame.dest, &frame.src).is_none()
+            && self.live_elsewhere(port, &frame.dest, &frame.src)
+        {
+            return out;
+        }
         let channel = self.find(port, &frame.dest, &frame.src);
         if frame.kind == Ax25FrameType::Sabm && frame.command {
             if let Some(ch) = channel {
@@ -777,7 +821,9 @@ impl KissSessions {
                 }
             }
             if let Some(mut config) = self.incoming_config(port, &frame.dest) {
-                let circuits = self.pair_circuits(port);
+                // The pair counts on every radio. The station being connected
+                // to answers the next one as the next SSID (`CALL-1`).
+                let circuits = self.pair_circuits();
                 let refs: Vec<(&str, &str)> = circuits
                     .iter()
                     .map(|(ours, theirs)| (ours.as_str(), theirs.as_str()))
@@ -1004,17 +1050,26 @@ impl KissSessions {
         out
     }
 
-    /// Move a circuit onto the port that answered. Used by TFPCX only.
-    /// Standalone KISS keeps the port it was opened on.
+    /// Lock an unanswered probe onto the radio that sent UA or DM.
+    /// A connect that already named its radio does not move. Once the link
+    /// is up, hearing the station on another radio does not move it either.
+    /// Standalone KISS never calls this.
     pub fn adopt_port(&mut self, port: u8, payload: &[u8]) -> bool {
         let Some(frame) = ax25::parse_frame(payload) else {
             return false;
         };
+        if frame.command || !matches!(frame.kind, Ax25FrameType::Ua | Ax25FrameType::Dm) {
+            return false;
+        }
         if self.find(port, &frame.dest, &frame.src).is_some() {
             return false;
         }
+        if self.pinned_port(&frame.dest, &frame.src).is_some() {
+            return false;
+        }
         let Some(channel) = self.links.iter().find_map(|(&channel, link)| {
-            (link.config.local == frame.dest
+            (link.state == State::Connecting
+                && link.config.local == frame.dest
                 && link.remote == frame.src
                 && link.config.port != port)
                 .then_some(channel)
@@ -1193,6 +1248,131 @@ pub(super) fn validate_via(via: Vec<String>) -> Result<Vec<String>, String> {
         return Err("AX.25 supports at most eight digipeaters".into());
     }
     via.iter().map(|v| canonical_call(v)).collect()
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn connecting() -> (KissSessions, Instant) {
+        let mut sessions = KissSessions::new(Settings::default());
+        sessions.listen_on_every_kiss_port();
+        let now = Instant::now();
+        let setup = sessions.command(
+            SessionCommand::Configure(vec![ChannelConfig {
+                channel: 1,
+                port: 1,
+                local: "NL0MSK".into(),
+                elsewhere: false,
+            }]),
+            now,
+        );
+        assert!(setup.is_empty());
+        let started = sessions.command(
+            SessionCommand::Connect {
+                channel: 1,
+                port: 1,
+                local: "NL0MSK".into(),
+                remote: "NL1AS".into(),
+                via: Vec::new(),
+            },
+            now,
+        );
+        assert!(started.iter().any(|action| matches!(
+            action,
+            Action::Transmit { port: 1, .. }
+        )));
+        (sessions, now)
+    }
+
+    fn connected_port(actions: &[Action]) -> Option<u8> {
+        actions.iter().find_map(|action| match action {
+            Action::Event(SessionEvent::Connected { port, .. }) => Some(*port),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn named_radio_stays_when_the_answer_is_also_heard_elsewhere() {
+        let (mut sessions, now) = connecting();
+        sessions.pin_radio("NL0MSK", "NL1AS", Some(1));
+        let ua = ax25::build_ua("NL0MSK", "NL1AS", true);
+        assert!(!sessions.adopt_port(2, &ua));
+        assert!(sessions.receive(2, &ua, now).is_empty());
+        assert_eq!(connected_port(&sessions.receive(1, &ua, now)), Some(1));
+    }
+
+    #[test]
+    fn up_link_keeps_its_radio_when_the_pair_is_heard_again() {
+        let (mut sessions, now) = connecting();
+        sessions.pin_radio("NL0MSK", "NL1AS", Some(1));
+        let ua = ax25::build_ua("NL0MSK", "NL1AS", true);
+        assert_eq!(connected_port(&sessions.receive(1, &ua, now)), Some(1));
+        let rr = ax25::build_rr("NL0MSK", "NL1AS", 0, true, true);
+        assert!(!sessions.adopt_port(2, &rr));
+        // No channel data and no DM. The copy is only a monitor line.
+        assert!(sessions.receive(2, &rr, now).is_empty());
+        let disc = sessions.command(SessionCommand::Disconnect { channel: 1 }, now);
+        assert!(disc.iter().any(|action| matches!(
+            action,
+            Action::Transmit { port: 1, .. }
+        )));
+    }
+
+    #[test]
+    fn second_port_answers_the_same_station_as_ssid_1() {
+        let mut sessions = KissSessions::new(Settings::default());
+        sessions.listen_on_every_kiss_port();
+        let now = Instant::now();
+        let setup = sessions.command(
+            SessionCommand::Configure(vec![
+                ChannelConfig {
+                    channel: 1,
+                    port: 1,
+                    local: "NL0MSK".into(),
+                    elsewhere: false,
+                },
+                ChannelConfig {
+                    channel: 2,
+                    port: 1,
+                    local: "NL0MSK".into(),
+                    elsewhere: false,
+                },
+            ]),
+            now,
+        );
+        assert!(setup.is_empty());
+        let first = sessions.receive(1, &ax25::build_sabm("NL0MSK", "NL1AS"), now);
+        assert_eq!(connected_port(&first), Some(1));
+        assert!(first.iter().any(|action| matches!(
+            action,
+            Action::Event(SessionEvent::Connected { local, .. }) if local == "NL0MSK"
+        )));
+        // The pair is already up on port 1. Port 2 is a new connect, so the
+        // answer is NL0MSK-1. Port 1 is left alone.
+        let second = sessions.receive(2, &ax25::build_sabm("NL0MSK", "NL1AS"), now);
+        assert!(second.iter().any(|action| matches!(
+            action,
+            Action::Event(SessionEvent::Connected {
+                channel: 2,
+                port: 2,
+                local,
+                remote,
+                ..
+            }) if local == "NL0MSK-1" && remote == "NL1AS"
+        )));
+        let copy = ax25::build_i("NL0MSK", "NL1AS", 0, 0, false, b"heard on 2");
+        assert!(sessions.receive(2, &copy, now).is_empty());
+    }
+
+    #[test]
+    fn unnamed_probe_locks_onto_the_radio_that_answers() {
+        let (mut sessions, now) = connecting();
+        let ua = ax25::build_ua("NL0MSK", "NL1AS", true);
+        assert!(sessions.adopt_port(2, &ua));
+        assert_eq!(connected_port(&sessions.receive(2, &ua, now)), Some(2));
+    }
 }
 
 #[cfg(test)]
