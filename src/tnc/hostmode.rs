@@ -197,6 +197,17 @@ fn call_token(call: &str) -> bool {
     matches!(ssid.parse::<u8>(), Ok(n) if n <= 15 && ssid.len() <= 2)
 }
 
+/// A `V` answer is firmware text, such as `TheFirmware 2.7`. Random UART
+/// bytes are not. An empty or binary reply means the baud is wrong, or the
+/// modem never entered hostmode.
+pub fn plausible_version(payload: &[u8]) -> bool {
+    let text = payload_text(payload).trim();
+    let chars: Vec<char> = text.chars().collect();
+    (2..=80).contains(&chars.len())
+        && chars.iter().any(|c| c.is_ascii_alphabetic())
+        && chars.iter().all(|c| c.is_ascii_graphic() || *c == ' ')
+}
+
 fn payload_text(payload: &[u8]) -> &str {
     let end = payload
         .iter()
@@ -285,6 +296,20 @@ pub fn exchange(
             }
             stream.extend_from_slice(&buf[..n]);
         }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::plausible_version;
+
+    #[test]
+    fn firmware_text_passes_and_noise_does_not() {
+        assert!(plausible_version(b"TheFirmware 2.7"));
+        assert!(plausible_version(b"TNC2 1.1.8"));
+        assert!(!plausible_version(b""));
+        assert!(!plausible_version(&[0x01, 0xA5, 0xFF, 0x00]));
+        assert!(!plausible_version(b"\x00\x00"));
     }
 }
 

@@ -222,6 +222,7 @@ impl Config {
         cfg.paths.save_dir = anchor_to(base, cfg.paths.save_dir);
         cfg.paths.log_dir = anchor_to(base, cfg.paths.log_dir);
         cfg.paths.spy_dir = anchor_to(base, cfg.paths.spy_dir);
+        cfg.buffers.snap_steps();
         Ok(cfg)
     }
 
@@ -730,6 +731,40 @@ impl Config {
             "buffers",
             "packet_payload",
             &self.buffers.packet_payload.to_string(),
+        )?;
+        put_key(
+            path,
+            "buffers",
+            "text_buffer",
+            &format!(
+                "[{}, {}]",
+                self.buffers.monitor_lines(),
+                self.buffers.channel_lines()
+            ),
+        )?;
+        put_key(
+            path,
+            "buffers",
+            "check_buffer",
+            &self.buffers.check_buffer.to_string(),
+        )?;
+        put_key(
+            path,
+            "buffers",
+            "list_buffer",
+            &self.buffers.list_buffer.to_string(),
+        )?;
+        put_key(
+            path,
+            "buffers",
+            "spy_buffer",
+            &self.buffers.spy_buffer.to_string(),
+        )?;
+        put_key(
+            path,
+            "buffers",
+            "mh_buffer",
+            &self.buffers.mh_buffer.to_string(),
         )?;
         let c = &self.colors;
         for (key, value) in [
@@ -1497,14 +1532,19 @@ impl Default for SessionChromeConfig {
 }
 
 /// Scroll-back sizes in lines (classic GP: ~80 columns).
+///
+/// The menu offers [`BUFFER_STEPS`] for the sizes the windows actually keep.
+/// `edit_buffer` and `input_buffer` are still stored. Nothing reads them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BufferConfig {
+    /// `[monitor lines, channel lines]`. Every channel uses the second value.
     pub text_buffer: Vec<u32>,
     pub edit_buffer: u32,
     pub check_buffer: u32,
     pub list_buffer: u32,
     pub spy_buffer: u32,
+    /// Most stations kept on the MHeard list. Not a line buffer.
     pub mh_buffer: u32,
     pub input_buffer: u32,
     /// Max bytes of operator text in one TX packet (classic GP: 128).
@@ -1515,6 +1555,57 @@ pub struct BufferConfig {
 /// Classic GP info-field size.
 fn default_packet_payload() -> u32 {
     128
+}
+
+/// Line counts and the MHeard station cap. Packet payload is not one of these.
+pub const BUFFER_STEPS: [u32; 6] = [128, 256, 512, 1024, 2048, 4096];
+
+/// Closest step. A tie keeps the larger step.
+pub fn nearest_buffer_step(value: u32) -> u32 {
+    BUFFER_STEPS
+        .into_iter()
+        .min_by(|a, b| {
+            a.abs_diff(value)
+                .cmp(&b.abs_diff(value))
+                .then(b.cmp(a))
+        })
+        .unwrap_or(128)
+}
+
+/// One step up or down. The ends stay put.
+pub fn step_buffer(value: u32, step: i32) -> u32 {
+    let current = nearest_buffer_step(value);
+    let idx = BUFFER_STEPS
+        .iter()
+        .position(|item| *item == current)
+        .unwrap_or(0) as i32;
+    let next = (idx + step.signum()).clamp(0, BUFFER_STEPS.len() as i32 - 1);
+    BUFFER_STEPS[next as usize]
+}
+
+impl BufferConfig {
+    /// Monitor scrollback, then one size shared by every channel.
+    /// BBS, Box, and Spy use the same steps. MHeard keeps a station count:
+    /// a value that is not already a step becomes 128.
+    pub fn snap_steps(&mut self) {
+        let monitor = nearest_buffer_step(self.text_buffer.first().copied().unwrap_or(512));
+        let channel = nearest_buffer_step(self.text_buffer.get(1).copied().unwrap_or(256));
+        self.text_buffer = vec![monitor, channel];
+        self.check_buffer = nearest_buffer_step(self.check_buffer);
+        self.list_buffer = nearest_buffer_step(self.list_buffer);
+        self.spy_buffer = nearest_buffer_step(self.spy_buffer);
+        if !BUFFER_STEPS.contains(&self.mh_buffer) {
+            self.mh_buffer = 128;
+        }
+    }
+
+    pub fn monitor_lines(&self) -> u32 {
+        self.text_buffer.first().copied().unwrap_or(512)
+    }
+
+    pub fn channel_lines(&self) -> u32 {
+        self.text_buffer.get(1).copied().unwrap_or(256)
+    }
 }
 
 impl Default for BufferConfig {
@@ -1529,6 +1620,37 @@ impl Default for BufferConfig {
             input_buffer: 200,
             packet_payload: 128,
         }
+    }
+}
+
+#[cfg(test)]
+mod buffer_step_tests {
+    use super::BufferConfig;
+
+    #[test]
+    fn current_sizes_land_on_a_step_and_mheard_starts_at_128() {
+        let mut buffers = BufferConfig {
+            text_buffer: vec![1200, 600, 50],
+            edit_buffer: 1000,
+            check_buffer: 200,
+            list_buffer: 200,
+            spy_buffer: 300,
+            mh_buffer: 50,
+            input_buffer: 200,
+            packet_payload: 144,
+        };
+        buffers.snap_steps();
+        assert_eq!(buffers.text_buffer, vec![1024, 512]);
+        assert_eq!(buffers.check_buffer, 256);
+        assert_eq!(buffers.list_buffer, 256);
+        assert_eq!(buffers.spy_buffer, 256);
+        assert_eq!(buffers.mh_buffer, 128);
+        assert_eq!(buffers.edit_buffer, 1000);
+        assert_eq!(buffers.input_buffer, 200);
+        assert_eq!(buffers.packet_payload, 144);
+        assert_eq!(super::step_buffer(128, -1), 128);
+        assert_eq!(super::step_buffer(128, 1), 256);
+        assert_eq!(super::step_buffer(4096, 1), 4096);
     }
 }
 

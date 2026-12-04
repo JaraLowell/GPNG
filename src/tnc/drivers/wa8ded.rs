@@ -48,6 +48,11 @@ pub fn run(
                     return Ok(());
                 }
             }
+            Attempt::Again(err) if reconnect::wire_rejected(&err) => {
+                if !reconnect::hold_rejected(&events, &mut commands, &label, &err.to_string()) {
+                    return Ok(());
+                }
+            }
             Attempt::Again(err) => {
                 if !reconnect::fail_link(&events, &mut commands, &label, &mut failures, &err) {
                     return Ok(());
@@ -104,7 +109,7 @@ fn run_hostmode(
     parked: &mut bool,
 ) -> Result<(), TncError> {
     let mut stream = Vec::new();
-    enter_hostmode(link, &mut stream, events)?;
+    enter_hostmode(link, &mut stream, events, label)?;
     run_open(link, &mut stream, config, events)?;
     *failures = 0;
     let _ = events.blocking_send(TncEvent::Modem {
@@ -265,17 +270,31 @@ fn enter_hostmode(
     link: &mut impl HostIo,
     stream: &mut Vec<u8>,
     events: &mpsc::Sender<TncEvent>,
+    port: &str,
 ) -> Result<(), TncError> {
     link.write_all(b"\x11\x18\x1b")?;
     drain_terminal(link, events)?;
     link.write_all(b"JHOST1\r")?;
     drain_terminal(link, events)?;
-    let reply = exchange(link, stream, 0, true, b"V", Some(events))?;
-    if reply.code != HostCode::CommandReply || reply.payload.is_empty() {
-        return Err(TncError::Protocol(
-            "TNC2 did not confirm binary hostmode; check baud/firmware and restart the modem"
-                .into(),
-        ));
+    let reply = match exchange(link, stream, 0, true, b"V", Some(events)) {
+        Ok(reply) => reply,
+        Err(TncError::HostmodeTimeout { .. }) => {
+            return Err(TncError::Protocol(format!(
+                "{port} did not answer JHOST; check the baud rate"
+            )));
+        }
+        Err(_) => {
+            return Err(TncError::Protocol(format!(
+                "{port} wrong baud, or no JHOST answer — serial closed"
+            )));
+        }
+    };
+    if reply.code != HostCode::CommandReply
+        || !super::super::hostmode::plausible_version(&reply.payload)
+    {
+        return Err(TncError::Protocol(format!(
+            "{port} wrong baud, or no JHOST answer — serial closed"
+        )));
     }
     let _ = events.blocking_send(TncEvent::Status(format!(
         "WA8DED TNC2 firmware: {}",

@@ -35,7 +35,6 @@ use crate::locator::{self, PositionFix};
 
 use super::session::Ax25UiFrame;
 
-const MAX_ENTRIES: usize = 500;
 /// Auto Clean stops at one year.
 pub const CLEAN_DAYS_MAX: u32 = 365;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -291,11 +290,13 @@ struct RemoteHeard<'a> {
     packets: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MheardList {
     pub entries: Vec<HeardStation>,
     path: PathBuf,
     dirty: bool,
+    /// Most stations kept. The newest stay.
+    limit: usize,
 }
 
 impl MheardList {
@@ -312,6 +313,7 @@ impl MheardList {
             entries: Vec::new(),
             path: path.clone(),
             dirty: false,
+            limit: 128,
         };
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(entries) = serde_json::from_str::<Vec<HeardStation>>(&raw) {
@@ -370,8 +372,8 @@ impl MheardList {
             }
             entry.radios.push(HeardRadio::from_station(&entry));
             self.entries.insert(0, entry);
-            if self.entries.len() > MAX_ENTRIES {
-                self.entries.truncate(MAX_ENTRIES);
+            if self.entries.len() > self.limit.max(1) {
+                self.entries.truncate(self.limit.max(1));
             }
         }
         self.dirty = true;
@@ -379,6 +381,16 @@ impl MheardList {
     }
 
     /// Drop every station and rewrite the file.
+    /// Cap the list. Stations past the cap are dropped, newest first.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.max(1);
+        if self.entries.len() > self.limit {
+            self.entries.truncate(self.limit);
+            self.dirty = true;
+            let _ = self.save();
+        }
+    }
+
     pub fn clear(&mut self) -> Result<(), String> {
         self.entries.clear();
         self.dirty = true;
@@ -794,6 +806,7 @@ mod per_radio {
             entries: Vec::new(),
             path: path.clone(),
             dirty: false,
+            limit: 128,
         };
         let mut older = HeardStation::from_ax25(&frame("NL1ACC", "APRS", "old"), Local::now(), Some(1));
         older.date = "2020/01/01".into();
@@ -859,6 +872,7 @@ mod per_radio {
             entries: Vec::new(),
             path: path.clone(),
             dirty: false,
+            limit: 128,
         };
         list.hear(&frame("NL2ACC", "APRS", "other"), Some(2));
         list.hear(&frame("NL1AS", "APRS", "on cb"), Some(1));

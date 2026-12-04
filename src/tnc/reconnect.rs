@@ -73,6 +73,32 @@ pub fn fail_link(
     wait_retry(commands)
 }
 
+/// `true` when the serial bytes were not a modem, so the port stays closed
+/// until the operator clicks it. A quiet port is not this case.
+pub fn wire_rejected(err: &super::TncError) -> bool {
+    matches!(&err, super::TncError::Protocol(msg) if msg.contains("serial closed"))
+}
+
+/// Badge goes red and the COM port stays down. A click opens it again.
+/// `true` means the operator asked for another try.
+pub fn hold_rejected(
+    events: &mpsc::Sender<super::TncEvent>,
+    commands: &mut mpsc::Receiver<TncCommand>,
+    label: &str,
+    reason: &str,
+) -> bool {
+    use super::{LinkPhase, TncEvent};
+
+    let _ = events.blocking_send(TncEvent::LinkDown(reason.to_string()));
+    let _ = events.blocking_send(TncEvent::Modem {
+        index: 0,
+        label: label.to_string(),
+        phase: LinkPhase::Closed,
+    });
+    let _ = events.blocking_send(TncEvent::Warning(reason.to_string()));
+    wait_power_on(commands)
+}
+
 /// Stay idle until the operator turns the modem on, or shutdown arrives.
 /// `true` means run the connect loop again.
 pub fn wait_power_on(commands: &mut mpsc::Receiver<TncCommand>) -> bool {

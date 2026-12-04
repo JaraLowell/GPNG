@@ -1,7 +1,5 @@
-//! ALT-U / SETUP menu. The rows follow the DOS screenshots and change with
-//! the window that was open when the menu started.
-
-use super::layout::ActivePane;
+//! ALT-U / SETUP menu. One list on every window. Each group opens the same
+//! box Theme does, so a setting is in the same place from Monitor or a channel.
 
 pub const VGA_NAMES: &[&str] = &[
     "Black",
@@ -30,6 +28,20 @@ pub const LANGUAGES: &[&str] = crate::i18n::CODES;
 pub enum RowId {
     /// Opens the shared colour, zoom, and icon list.
     Theme,
+    /// How text looks and moves on every window.
+    Screen,
+    /// Beacon, digipeater, iNET, and the station locator.
+    Station,
+    /// A connected channel: remote, bell, packet length, AutoSave.
+    ChannelSet,
+    /// Heard-list age, station cap, and clear.
+    Heard,
+    /// Spy count and the two watch lists.
+    SpySet,
+    /// Editor wrap and backup files.
+    EditorSet,
+    /// BBS-Menu and Box-List.
+    Bbs,
     ColorsInput,
     ColorsMonitor,
     ColorsChannel,
@@ -67,7 +79,23 @@ pub enum RowId {
     WordWrap,
     EditorBak,
     RefChannel,
+    /// Box-List reference channel. BBS-Menu uses [`Self::RefChannel`].
+    ListChannel,
     InsertFromEditor,
+    /// Append editor lines to the Box-List.
+    InsertBox,
+    /// Monitor scrollback (`text_buffer[0]`).
+    MonBuffer,
+    /// Scrollback shared by every channel (`text_buffer[1]`).
+    ChanBuffer,
+    /// Spy scrollback.
+    SpyBuffer,
+    /// BBS-Menu scrollback.
+    CheckBuffer,
+    /// Box-List scrollback.
+    ListBuffer,
+    /// Most stations kept on MHeard.
+    MhStations,
     FileDrawer,
     /// Comma list of monitor substrings that start a spy (`AutoSpy=`).
     AutoSpy,
@@ -126,63 +154,88 @@ pub enum ColorSlot {
 }
 
 impl ColorSlot {
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Input => "Colours of Input window",
-            Self::Monitor => "Colours of Monitor window",
-            Self::Channel => "Colours of Channel window",
-            Self::Editor => "Colours of Editor window",
-            Self::Check => "Colours of BBS window",
-            Self::List => "Colours of Box-List window",
-            Self::Mh => "Colours of MHeard window",
-            Self::Spy => "Colours of Spy window",
-            Self::State => "Colours of State window",
-            Self::Menu => "Colours of Menu window",
-            Self::Clock => "Colours of Clock",
-            Self::Map => "Colours of Map window",
-        }
+    pub fn title(self) -> String {
+        let (key, english) = match self {
+            Self::Input => ("setup.colors_input", "Colours of Input window"),
+            Self::Monitor => ("setup.colors_monitor", "Colours of Monitor window"),
+            Self::Channel => ("setup.colors_channel", "Colours of Channel window"),
+            Self::Editor => ("setup.colors_editor", "Colours of Editor window"),
+            Self::Check => ("setup.colors_bbs", "Colours of BBS window"),
+            Self::List => ("setup.colors_list", "Colours of Box-List window"),
+            Self::Mh => ("setup.colors_mheard", "Colours of MHeard window"),
+            Self::Spy => ("setup.colors_spy", "Colours of Spy window"),
+            Self::State => ("setup.colors_state", "Colours of State window"),
+            Self::Menu => ("setup.colors_menu", "Colours of Menu window"),
+            Self::Clock => ("setup.colors_clock", "Colours of Clock"),
+            Self::Map => ("setup.colors_map", "Colours of Map window"),
+        };
+        crate::i18n::t_or(key, english)
     }
 }
 
 impl RowId {
-    /// Setup row caption (localized via `data/LOCALES/*.toml` `[setup]`).
+    /// Setup row caption. The English words are used when the language file
+    /// has no line for this row, so the button never shows `setup.chan_buffer`.
     pub fn label(self) -> String {
         if let Some(title) = self.color_slot().map(ColorSlot::title) {
-            return title.to_string();
+            return title;
         }
-        let key = match self {
-            Self::Theme => "setup.theme",
-            Self::Prompt => "setup.prompt",
-            Self::Remote => "setup.remote",
-            Self::Backup => "setup.backup",
-            Self::Echo => "setup.echo",
-            Self::RxClick => "setup.rx_click",
-            Self::ConnectBell => "setup.connect_bell",
-            Self::Umlaut => "setup.umlaut",
-            Self::InputColumns => "setup.input_columns",
-            Self::InsertMon => "setup.insert_mon",
-            Self::Softscroll => "setup.softscroll",
-            Self::Beacon => "setup.beacon",
-            Self::Digipeater => "setup.digipeater",
-            Self::Inet => "setup.inet",
-            Self::Language => "setup.language",
-            Self::Zoom => "setup.zoom",
-            Self::FontSize => "setup.font_size",
-            Self::Icons => "setup.icons",
-            Self::PacketLen => "setup.packet_len",
-            Self::AutoSave => "setup.auto_save",
-            Self::WordWrap => "setup.word_wrap",
-            Self::EditorBak => "setup.editor_bak",
-            Self::RefChannel => "setup.ref_channel",
-            Self::InsertFromEditor => "setup.insert_from_editor",
-            Self::FileDrawer => "setup.file_drawer",
-            Self::AutoSpy => "setup.auto_spy",
-            Self::SpyAutoIgnore => "setup.spy_auto_ignore",
-            Self::MaxSpy => "setup.max_spy",
-            Self::MheardClean => "setup.mheard_clean",
-            Self::MheardClear => "setup.mheard_clear",
-            Self::Locator => "setup.locator",
-            Self::Use => "setup.use",
+        let Some((key, english)) = self.caption() else {
+            return String::new();
+        };
+        crate::i18n::t_or(key, english)
+    }
+
+    /// Language-file key and the English button name.
+    fn caption(self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            Self::Theme => ("setup.theme", "Theme Setup"),
+            Self::Screen => ("setup.screen", "Screen"),
+            Self::Station => ("setup.station", "Station"),
+            Self::ChannelSet => ("setup.channel", "Channel"),
+            Self::Heard => ("setup.mheard", "MHeard"),
+            Self::SpySet => ("setup.spy", "Spy"),
+            Self::EditorSet => ("setup.editor", "Editor"),
+            Self::Bbs => ("setup.bbs", "BBS"),
+            Self::Prompt => ("setup.prompt", "Remote control prompt"),
+            Self::Remote => ("setup.remote", "Remote control"),
+            Self::Backup => ("setup.backup", "Backup text buffers"),
+            Self::Echo => ("setup.echo", "Echo"),
+            Self::RxClick => ("setup.rx_click", "RX-Click"),
+            Self::ConnectBell => ("setup.connect_bell", "Connect Bell"),
+            Self::Umlaut => ("setup.umlaut", "Umlaut conversion"),
+            Self::InputColumns => ("setup.input_columns", "Input columns"),
+            Self::InsertMon => ("setup.insert_mon", "InsertMonLine"),
+            Self::Softscroll => ("setup.softscroll", "Softscroll"),
+            Self::Beacon => ("setup.beacon", "Beacon parameters"),
+            Self::Digipeater => ("setup.digipeater", "Digipeater"),
+            Self::Inet => ("setup.inet", "iNET"),
+            Self::Language => ("setup.language", "System language"),
+            Self::Zoom => ("setup.zoom", "Zoom"),
+            Self::FontSize => ("setup.font_size", "Font size"),
+            Self::Icons => ("setup.icons", "System Icons"),
+            Self::PacketLen => ("setup.packet_len", "Packet length"),
+            Self::AutoSave => ("setup.auto_save", "Code-AutoSave"),
+            Self::WordWrap => ("setup.word_wrap", "Word wrapping"),
+            Self::EditorBak => ("setup.editor_bak", "Create *.BAK File"),
+            Self::RefChannel => ("setup.ref_channel", "BBS reference"),
+            Self::ListChannel => ("setup.box_channel", "Box reference"),
+            Self::InsertFromEditor => ("setup.insert_from_editor", "Insert BBS list"),
+            Self::InsertBox => ("setup.insert_box", "Insert Box list"),
+            Self::MonBuffer => ("setup.mon_buffer", "Monitor buffer"),
+            Self::ChanBuffer => ("setup.chan_buffer", "Channel buffer"),
+            Self::SpyBuffer => ("setup.spy_buffer", "Spy buffer"),
+            Self::CheckBuffer => ("setup.bbs_buffer", "BBS buffer"),
+            Self::ListBuffer => ("setup.box_buffer", "Box buffer"),
+            Self::MhStations => ("setup.mh_stations", "Max stations"),
+            Self::FileDrawer => ("setup.file_drawer", "File drawer"),
+            Self::AutoSpy => ("setup.auto_spy", "Auto Spy"),
+            Self::SpyAutoIgnore => ("setup.spy_auto_ignore", "Spy Auto Ignore"),
+            Self::MaxSpy => ("setup.max_spy", "Number of spies"),
+            Self::MheardClean => ("setup.mheard_clean", "Clear MHeard older than (days)"),
+            Self::MheardClear => ("setup.mheard_clear", "Clear MHeard List"),
+            Self::Locator => ("setup.locator", "Own locator (Maidenhead)"),
+            Self::Use => ("setup.use", "Use these values"),
             Self::ColorsInput
             | Self::ColorsMonitor
             | Self::ColorsChannel
@@ -194,9 +247,8 @@ impl RowId {
             | Self::ColorsState
             | Self::ColorsMenu
             | Self::ColorsClock
-            | Self::ColorsMap => return String::new(),
-        };
-        crate::i18n::t(key)
+            | Self::ColorsMap => return None,
+        })
     }
 
     pub fn color_slot(self) -> Option<ColorSlot> {
@@ -218,7 +270,16 @@ impl RowId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Where an edit box returns. Beacon text goes back to the beacon box.
+/// A group edit goes back to that group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditBack {
+    Main,
+    Beacon,
+    Group(Group),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditKind {
     Prompt,
     BeaconAddress,
@@ -252,10 +313,15 @@ pub enum View {
         /// Minutes as typed. `0` is off, `1440` is once a day.
         period: String,
     },
+    /// One group from the main list. The same boxes from every window.
+    Group {
+        which: Group,
+        cursor: usize,
+    },
     Edit {
         kind: EditKind,
         text: String,
-        parent_beacon: bool,
+        back: EditBack,
     },
     /// Broker host, port, username, password, country, and local only.
     Inet {
@@ -302,100 +368,117 @@ pub fn theme_rows() -> Vec<Row> {
     ])
 }
 
-pub fn rows_for(pane: ActivePane) -> Vec<Row> {
-    match pane {
-        ActivePane::Channel(_) => rows(&[
-            (RowId::Theme, RowKind::Submenu),
-            (RowId::Prompt, RowKind::Submenu),
-            (RowId::Remote, RowKind::Toggle),
+/// The same main list from Monitor, a channel, the editor, and the rest.
+pub fn main_rows() -> Vec<Row> {
+    rows(&[
+        (RowId::Theme, RowKind::Submenu),
+        (RowId::Screen, RowKind::Submenu),
+        (RowId::Station, RowKind::Submenu),
+        (RowId::ChannelSet, RowKind::Submenu),
+        (RowId::Heard, RowKind::Submenu),
+        (RowId::SpySet, RowKind::Submenu),
+        (RowId::EditorSet, RowKind::Submenu),
+        (RowId::Bbs, RowKind::Submenu),
+        (RowId::Use, RowKind::Exit),
+    ])
+}
+
+/// Which box a main-list row opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    Screen,
+    Station,
+    Channel,
+    Mheard,
+    Spy,
+    Editor,
+    Bbs,
+}
+
+impl Group {
+    pub const ALL: [Self; 7] = [
+        Self::Screen,
+        Self::Station,
+        Self::Channel,
+        Self::Mheard,
+        Self::Spy,
+        Self::Editor,
+        Self::Bbs,
+    ];
+
+    pub fn row(self) -> RowId {
+        match self {
+            Self::Screen => RowId::Screen,
+            Self::Station => RowId::Station,
+            Self::Channel => RowId::ChannelSet,
+            Self::Mheard => RowId::Heard,
+            Self::Spy => RowId::SpySet,
+            Self::Editor => RowId::EditorSet,
+            Self::Bbs => RowId::Bbs,
+        }
+    }
+}
+
+pub fn group_rows(which: Group) -> Vec<Row> {
+    match which {
+        Group::Screen => rows(&[
             (RowId::Backup, RowKind::Toggle),
+            (RowId::RxClick, RowKind::Number),
+            (RowId::Softscroll, RowKind::Toggle),
             (RowId::Echo, RowKind::Toggle),
-            (RowId::RxClick, RowKind::Number),
-            (RowId::ConnectBell, RowKind::Number),
-            (RowId::Umlaut, RowKind::Toggle),
-            (RowId::InputColumns, RowKind::Number),
-            (RowId::Softscroll, RowKind::Toggle),
-            (RowId::PacketLen, RowKind::Number),
-            (RowId::AutoSave, RowKind::Toggle),
-            (RowId::Language, RowKind::Number),
-            (RowId::Use, RowKind::Exit),
-        ]),
-        ActivePane::Editor => rows(&[
-            (RowId::Theme, RowKind::Submenu),
-            (RowId::Backup, RowKind::Toggle),
-            (RowId::RxClick, RowKind::Number),
-            (RowId::Softscroll, RowKind::Toggle),
-            (RowId::EditorBak, RowKind::Toggle),
-            (RowId::WordWrap, RowKind::Number),
-            (RowId::Language, RowKind::Number),
-            (RowId::Use, RowKind::Exit),
-        ]),
-        ActivePane::Check => list_rows(false),
-        ActivePane::List => list_rows(true),
-        ActivePane::Mh => rows(&[
-            (RowId::Theme, RowKind::Submenu),
-            (RowId::Backup, RowKind::Toggle),
-            (RowId::RxClick, RowKind::Number),
-            (RowId::Softscroll, RowKind::Toggle),
-            (RowId::Locator, RowKind::Submenu),
-            (RowId::Language, RowKind::Number),
-            (RowId::MheardClean, RowKind::Number),
-            (RowId::MheardClear, RowKind::Action),
-            (RowId::Use, RowKind::Exit),
-        ]),
-        ActivePane::Map => rows(&[
-            (RowId::Theme, RowKind::Submenu),
-            (RowId::Locator, RowKind::Submenu),
-            (RowId::Backup, RowKind::Toggle),
-            (RowId::RxClick, RowKind::Number),
-            (RowId::Softscroll, RowKind::Toggle),
-            (RowId::Language, RowKind::Number),
-            (RowId::Use, RowKind::Exit),
-        ]),
-        ActivePane::Spy(_) => rows(&[
-            (RowId::Theme, RowKind::Submenu),
-            (RowId::Backup, RowKind::Toggle),
-            (RowId::RxClick, RowKind::Number),
-            (RowId::Softscroll, RowKind::Toggle),
-            (RowId::MaxSpy, RowKind::Number),
-            (RowId::AutoSpy, RowKind::Submenu),
-            (RowId::SpyAutoIgnore, RowKind::Submenu),
-            (RowId::Language, RowKind::Number),
-            (RowId::Use, RowKind::Exit),
-        ]),
-        _ => rows(&[
-            (RowId::Theme, RowKind::Submenu),
-            (RowId::Backup, RowKind::Toggle),
-            (RowId::Echo, RowKind::Toggle),
-            (RowId::RxClick, RowKind::Number),
             (RowId::Umlaut, RowKind::Toggle),
             (RowId::InputColumns, RowKind::Number),
             (RowId::InsertMon, RowKind::Toggle),
-            (RowId::Softscroll, RowKind::Toggle),
+            (RowId::MonBuffer, RowKind::Number),
+            (RowId::Language, RowKind::Number),
+        ]),
+        Group::Station => rows(&[
             (RowId::Beacon, RowKind::Submenu),
             (RowId::Digipeater, RowKind::Toggle),
             (RowId::Inet, RowKind::Submenu),
-            (RowId::Language, RowKind::Number),
-            (RowId::Use, RowKind::Exit),
+            (RowId::Locator, RowKind::Submenu),
+        ]),
+        Group::Channel => rows(&[
+            (RowId::Remote, RowKind::Toggle),
+            (RowId::Prompt, RowKind::Submenu),
+            (RowId::ConnectBell, RowKind::Number),
+            (RowId::PacketLen, RowKind::Number),
+            (RowId::AutoSave, RowKind::Toggle),
+            (RowId::ChanBuffer, RowKind::Number),
+        ]),
+        Group::Mheard => rows(&[
+            (RowId::MheardClean, RowKind::Number),
+            (RowId::MhStations, RowKind::Number),
+            (RowId::MheardClear, RowKind::Action),
+        ]),
+        Group::Spy => rows(&[
+            (RowId::MaxSpy, RowKind::Number),
+            (RowId::AutoSpy, RowKind::Submenu),
+            (RowId::SpyAutoIgnore, RowKind::Submenu),
+            (RowId::SpyBuffer, RowKind::Number),
+        ]),
+        Group::Editor => rows(&[
+            (RowId::WordWrap, RowKind::Number),
+            (RowId::EditorBak, RowKind::Toggle),
+        ]),
+        Group::Bbs => rows(&[
+            (RowId::RefChannel, RowKind::Number),
+            (RowId::ListChannel, RowKind::Number),
+            (RowId::FileDrawer, RowKind::Submenu),
+            (RowId::InsertFromEditor, RowKind::Action),
+            (RowId::InsertBox, RowKind::Action),
+            (RowId::CheckBuffer, RowKind::Number),
+            (RowId::ListBuffer, RowKind::Number),
         ]),
     }
 }
 
-fn list_rows(file_drawer: bool) -> Vec<Row> {
-    let mut items = vec![
-        (RowId::Theme, RowKind::Submenu),
-        (RowId::Backup, RowKind::Toggle),
-        (RowId::RxClick, RowKind::Number),
-        (RowId::Softscroll, RowKind::Toggle),
-        (RowId::RefChannel, RowKind::Number),
-    ];
-    if file_drawer {
-        items.push((RowId::FileDrawer, RowKind::Submenu));
-    }
-    items.push((RowId::InsertFromEditor, RowKind::Action));
-    items.push((RowId::Language, RowKind::Number));
-    items.push((RowId::Use, RowKind::Exit));
-    rows(&items)
+/// Row to highlight when a box closes back into its group.
+pub fn row_index(which: Group, id: RowId) -> usize {
+    group_rows(which)
+        .iter()
+        .position(|row| row.id == id)
+        .unwrap_or(0)
 }
 
 fn rows(items: &[(RowId, RowKind)]) -> Vec<Row> {
@@ -404,4 +487,44 @@ fn rows(items: &[(RowId, RowKind)]) -> Vec<Row> {
         .copied()
         .map(|(id, kind)| Row { id, kind })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{group_rows, main_rows, theme_rows, Group};
+
+    #[test]
+    fn every_group_fits_in_the_theme_box() {
+        let theme = theme_rows().len();
+        assert!(main_rows().len() <= theme);
+        for group in Group::ALL {
+            assert!(group_rows(group).len() <= theme);
+            assert!(!group_rows(group).is_empty());
+        }
+    }
+
+    #[test]
+    fn setup_buttons_show_words() {
+        use super::RowId;
+        let rows = [
+            RowId::MonBuffer,
+            RowId::ChanBuffer,
+            RowId::SpyBuffer,
+            RowId::CheckBuffer,
+            RowId::ListBuffer,
+            RowId::MhStations,
+            RowId::ChannelSet,
+            RowId::Screen,
+        ];
+        for id in rows {
+            let label = id.label();
+            assert!(!label.starts_with("setup."), "{label}");
+            assert!(!label.contains('_'), "{label}");
+        }
+        assert_eq!(RowId::ChanBuffer.label(), "Channel buffer");
+        assert_eq!(RowId::MhStations.label(), "Max stations");
+        assert_eq!(RowId::Screen.label(), "Screen");
+        assert_eq!(RowId::Theme.label(), "Theme Setup");
+        assert!(!RowId::Screen.label().contains('_'));
+    }
 }

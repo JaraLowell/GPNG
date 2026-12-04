@@ -177,6 +177,18 @@ pub fn run(
                     return Ok(());
                 }
             }
+            super::super::reconnect::Attempt::Again(err)
+                if super::super::reconnect::wire_rejected(&err) =>
+            {
+                if !super::super::reconnect::hold_rejected(
+                    &events,
+                    &mut commands,
+                    &label,
+                    &err.to_string(),
+                ) {
+                    return Ok(());
+                }
+            }
             super::super::reconnect::Attempt::Again(err) => {
                 if !super::super::reconnect::fail_link(
                     &events,
@@ -248,10 +260,18 @@ fn run_link(
 
     let mut rx_buf = [0u8; 512];
     let mut stream = Vec::<u8>::new();
+    // TCP has no baud to be wrong. A quiet serial KISS modem sends nothing,
+    // so the check starts only when bytes arrive that are not AX.25.
+    let mut sense = Sense {
+        proved: link.is_tcp(),
+        binary: 0,
+        text: 0,
+    };
 
     loop {
         while let Ok(cmd) = commands.try_recv() {
-            match accept_command(&mut link, serial, tnc_cfg, events, &mut stream, cmd) {
+            match accept_command(&mut link, serial, tnc_cfg, events, &mut stream, &mut sense, cmd)
+            {
                 Ok(Drive::Stop) => return super::super::reconnect::Attempt::Stop,
                 Ok(Drive::Parked) => return super::super::reconnect::Attempt::Parked,
                 Ok(_) => {}
@@ -264,7 +284,15 @@ fn run_link(
                 leave_kiss_and_close(&mut link, tnc_cfg, events);
                 return super::super::reconnect::Attempt::Stop;
             }
-            Ok(cmd) => match accept_command(&mut link, serial, tnc_cfg, events, &mut stream, cmd) {
+            Ok(cmd) => match accept_command(
+                &mut link,
+                serial,
+                tnc_cfg,
+                events,
+                &mut stream,
+                &mut sense,
+                cmd,
+            ) {
                 Ok(Drive::Stop) => return super::super::reconnect::Attempt::Stop,
                 Ok(Drive::Parked) => return super::super::reconnect::Attempt::Parked,
                 Ok(_) => {}
@@ -280,7 +308,15 @@ fn run_link(
             Ok(n) => {
                 let chunk = &rx_buf[..n];
                 stream.extend_from_slice(chunk);
-                drain_kiss_frames(&mut stream, events);
+                if let Some(fail) = drain_kiss_frames(&mut stream, events, &mut sense) {
+                    let reason = match fail {
+                        WireFail::Baud => format!("{label} wrong baud — serial closed"),
+                        WireFail::NotKiss => {
+                            format!("{label} is not a KISS modem — serial closed")
+                        }
+                    };
+                    return super::super::reconnect::Attempt::Again(TncError::Protocol(reason));
+                }
             }
             Err(err) => return super::super::reconnect::Attempt::Again(err),
         }
@@ -374,11 +410,13 @@ fn accept_command(
     tnc_cfg: &TncConfig,
     events: &mpsc::Sender<TncEvent>,
     stream: &mut Vec<u8>,
+    sense: &mut Sense,
     cmd: TncCommand,
 ) -> Result<Drive, TncError> {
     match handle_command(link, serial, tnc_cfg, events, cmd)? {
         Drive::Recycled => {
             stream.clear();
+            *sense = Sense::default();
             Ok(Drive::Stay)
         }
         other => Ok(other),
@@ -674,9 +712,91 @@ fn publish_kiss_timing_banner(
 
 /// Max unframed text kept while waiting for a line terminator.
 const MAX_TEXT_PENDING: usize = 1024;
+/// Printable command text with no AX.25 frame: the baud is likely right,
+/// and whatever is on the port is not speaking KISS.
+const TEXT_LIMIT: usize = 48;
+/// Bytes that are not text and not an AX.25 frame: the baud is wrong.
+const BINARY_LIMIT: usize = 24;
 
-/// Emit CR/LF-terminated plain-text lines as Monitor lines. Returns bytes consumed.
-fn drain_text_lines(buf: &[u8], events: &mpsc::Sender<TncEvent>) -> usize {
+#[derive(Clone, Copy)]
+struct Sense {
+    /// One valid AX.25 frame has been seen. Later noise stays on the monitor.
+    proved: bool,
+    binary: usize,
+    text: usize,
+}
+
+impl Default for Sense {
+    fn default() -> Self {
+        Self {
+            proved: false,
+            binary: 0,
+            text: 0,
+        }
+    }
+}
+
+enum WireFail {
+    Baud,
+    NotKiss,
+}
+
+fn readable_text(line: &[u8]) -> bool {
+    !line.is_empty()
+        && line.iter().filter(|b| (0x20..0x7f).contains(*b)).count() * 4 >= line.len() * 3
+        && line.iter().any(|b| b.is_ascii_alphabetic())
+}
+
+fn note_text(sense: &mut Sense, line: &[u8]) -> Option<WireFail> {
+    if sense.proved || line.is_empty() {
+        return None;
+    }
+    if readable_text(line) {
+        sense.text = sense.text.saturating_add(line.len());
+        (sense.text >= TEXT_LIMIT).then_some(WireFail::NotKiss)
+    } else {
+        sense.binary = sense.binary.saturating_add(line.len());
+        (sense.binary >= BINARY_LIMIT).then_some(WireFail::Baud)
+    }
+}
+
+fn note_frame(sense: &mut Sense, payload: &[u8]) -> Option<WireFail> {
+    if payload.is_empty() {
+        return None;
+    }
+    if super::super::ax25::parse_frame(payload).is_some() {
+        sense.proved = true;
+        sense.binary = 0;
+        sense.text = 0;
+        return None;
+    }
+    if sense.proved {
+        return None;
+    }
+    sense.binary = sense.binary.saturating_add(payload.len());
+    (sense.binary >= BINARY_LIMIT).then_some(WireFail::Baud)
+}
+
+fn note_pending(sense: &mut Sense, pending: &[u8]) -> Option<WireFail> {
+    if sense.proved || pending.len() < BINARY_LIMIT.max(TEXT_LIMIT) {
+        return None;
+    }
+    if readable_text(pending) {
+        sense.text = sense.text.saturating_add(pending.len());
+        (sense.text >= TEXT_LIMIT).then_some(WireFail::NotKiss)
+    } else {
+        sense.binary = sense.binary.saturating_add(pending.len());
+        Some(WireFail::Baud)
+    }
+}
+
+/// Emit CR/LF-terminated plain-text lines as Monitor lines.
+/// Returns bytes consumed, and a failure when those lines are not KISS.
+fn drain_text_lines(
+    buf: &[u8],
+    events: &mpsc::Sender<TncEvent>,
+    sense: &mut Sense,
+) -> (usize, Option<WireFail>) {
     let mut consumed = 0;
     while let Some(pos) = buf[consumed..]
         .iter()
@@ -684,6 +804,9 @@ fn drain_text_lines(buf: &[u8], events: &mpsc::Sender<TncEvent>) -> usize {
     {
         let line = &buf[consumed..consumed + pos];
         consumed += pos + 1;
+        if let Some(fail) = note_text(sense, line) {
+            return (consumed, Some(fail));
+        }
         if line.iter().any(|b| b.is_ascii_graphic()) {
             let _ = events.blocking_send(TncEvent::HostFrame {
                 channel: 0,
@@ -692,32 +815,47 @@ fn drain_text_lines(buf: &[u8], events: &mpsc::Sender<TncEvent>) -> usize {
             });
         }
     }
-    consumed
+    (consumed, None)
 }
 
 /// Pull complete KISS frames (`FEND … FEND`) from the stream.
-fn drain_kiss_frames(stream: &mut Vec<u8>, events: &mpsc::Sender<TncEvent>) {
+/// `Some` means the bytes are not a KISS modem and the caller closes the port.
+fn drain_kiss_frames(
+    stream: &mut Vec<u8>,
+    events: &mpsc::Sender<TncEvent>,
+    sense: &mut Sense,
+) -> Option<WireFail> {
     loop {
         if let Some(start) = stream.iter().position(|&b| b == FEND) {
             if start > 0 {
                 let mut prefix = stream[..start].to_vec();
                 prefix.push(b'\r');
-                drain_text_lines(&prefix, events);
+                let (_, fail) = drain_text_lines(&prefix, events, sense);
                 stream.drain(..start);
+                if fail.is_some() {
+                    return fail;
+                }
             }
         } else {
-            let used = drain_text_lines(stream, events);
+            let (used, fail) = drain_text_lines(stream, events, sense);
             stream.drain(..used);
+            if fail.is_some() {
+                return fail;
+            }
+            if let Some(fail) = note_pending(sense, stream) {
+                stream.clear();
+                return Some(fail);
+            }
             if stream.len() > MAX_TEXT_PENDING {
                 stream.clear();
             }
-            return;
+            return None;
         }
         if stream.len() < 2 {
-            return;
+            return None;
         }
         let Some(end) = stream[1..].iter().position(|&b| b == FEND) else {
-            return;
+            return None;
         };
         let end = end + 1;
         let raw = stream[1..end].to_vec();
@@ -730,6 +868,12 @@ fn drain_kiss_frames(stream: &mut Vec<u8>, events: &mpsc::Sender<TncEvent>) {
             Ok(Some(packet)) => packet,
             Ok(None) => continue,
             Err(reason) => {
+                if !sense.proved {
+                    sense.binary = sense.binary.saturating_add(raw.len());
+                    if sense.binary >= BINARY_LIMIT {
+                        return Some(WireFail::Baud);
+                    }
+                }
                 let _ = events.blocking_send(TncEvent::Warning(format!(
                     "malformed KISS frame: {reason}; {}B {raw:02X?}",
                     raw.len()
@@ -737,6 +881,9 @@ fn drain_kiss_frames(stream: &mut Vec<u8>, events: &mpsc::Sender<TncEvent>) {
                 continue;
             }
         };
+        if let Some(fail) = note_frame(sense, &payload) {
+            return Some(fail);
+        }
         let _ = events.blocking_send(TncEvent::HostFrame {
             channel: port,
             code: HostCode::Data,
@@ -767,5 +914,54 @@ fn unescape_kiss(raw: &[u8]) -> Result<Option<(u8, Vec<u8>)>, &'static str> {
         return Ok(None);
     }
     Ok(Some((type_byte >> 4, payload.to_vec())))
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::{drain_kiss_frames, Sense, WireFail, FEND};
+
+    fn sink() -> tokio::sync::mpsc::Sender<crate::tnc::TncEvent> {
+        tokio::sync::mpsc::channel(4).0
+    }
+
+    #[test]
+    fn silence_leaves_the_port_open() {
+        let mut stream = Vec::new();
+        let mut sense = Sense::default();
+        assert!(drain_kiss_frames(&mut stream, &sink(), &mut sense).is_none());
+        assert!(!sense.proved);
+    }
+
+    #[test]
+    fn binary_noise_is_a_wrong_baud() {
+        let mut stream = vec![0xA5; 50];
+        let mut sense = Sense::default();
+        assert!(matches!(
+            drain_kiss_frames(&mut stream, &sink(), &mut sense),
+            Some(WireFail::Baud)
+        ));
+    }
+
+    #[test]
+    fn command_text_is_not_kiss() {
+        let mut stream = b"cmd: cmd: cmd: cmd: cmd: cmd: cmd: cmd: cmd: cmd:\r".to_vec();
+        let mut sense = Sense::default();
+        assert!(matches!(
+            drain_kiss_frames(&mut stream, &sink(), &mut sense),
+            Some(WireFail::NotKiss)
+        ));
+    }
+
+    #[test]
+    fn one_ax25_frame_proves_the_modem() {
+        let ax = crate::tnc::ax25::build_ui("APRS", "NL0MSK", &[], b"hi");
+        let mut stream = vec![FEND, 0x00];
+        stream.extend(ax);
+        stream.push(FEND);
+        stream.extend(std::iter::repeat(0xA5).take(40));
+        let mut sense = Sense::default();
+        assert!(drain_kiss_frames(&mut stream, &sink(), &mut sense).is_none());
+        assert!(sense.proved);
+    }
 }
 

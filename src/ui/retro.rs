@@ -61,6 +61,13 @@ pub fn paint_edge(
     }
 }
 
+/// A click on a menu row. `step` is -1 or +1 when the minus or plus key was
+/// the part that was clicked.
+pub struct RowHit {
+    pub response: Response,
+    pub step: i32,
+}
+
 /// One menu line. Label on the left, value on the right. A coloured mark
 /// shows a setting (green) or a row that opens another box (gold).
 pub fn entry(
@@ -72,6 +79,32 @@ pub fn entry(
     width: f32,
     font: FontId,
 ) -> Response {
+    entry_hit(ui, label, value, tab, selected, width, font, false).response
+}
+
+/// The same row, with a small minus and plus on the right of the value.
+pub fn entry_step(
+    ui: &mut Ui,
+    label: &str,
+    value: &str,
+    tab: Color32,
+    selected: bool,
+    width: f32,
+    font: FontId,
+) -> RowHit {
+    entry_hit(ui, label, value, tab, selected, width, font, true)
+}
+
+fn entry_hit(
+    ui: &mut Ui,
+    label: &str,
+    value: &str,
+    tab: Color32,
+    selected: bool,
+    width: f32,
+    font: FontId,
+    steppers: bool,
+) -> RowHit {
     let width = width.max(160.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     let down = selected || resp.is_pointer_button_down_on();
@@ -104,9 +137,14 @@ pub fn entry(
         );
         ui.painter().rect_filled(tab_rect, 2.0, tab);
     }
-    let right_pad = 12.0;
+    let keys = steppers.then(|| step_keys(rect, shift));
+    let right_limit = if let Some((minus, _)) = keys {
+        minus.left() - 8.0
+    } else {
+        rect.right() - 12.0 + shift.x
+    };
     let gap = 14.0;
-    let usable = (width - text_left - right_pad).max(40.0);
+    let usable = (right_limit - rect.left() - text_left).max(40.0);
     let value_nat = if value.is_empty() {
         0.0
     } else {
@@ -139,14 +177,30 @@ pub fn entry(
     );
     if !value_draw.is_empty() {
         ui.painter().text(
-            egui::pos2(rect.right() - right_pad + shift.x, text_y),
+            egui::pos2(right_limit, text_y),
             egui::Align2::RIGHT_CENTER,
             &value_draw,
-            font,
+            font.clone(),
             fg,
         );
     }
-    let resp = if !value.is_empty() && value_draw != value {
+    let mut step = 0;
+    if let Some((minus, plus)) = keys {
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let held = resp.is_pointer_button_down_on();
+        paint_step_key(ui, minus, "-", pointer, held, &font);
+        paint_step_key(ui, plus, "+", pointer, held, &font);
+        if resp.clicked() {
+            if let Some(at) = resp.interact_pointer_pos() {
+                if minus.contains(at) {
+                    step = -1;
+                } else if plus.contains(at) {
+                    step = 1;
+                }
+            }
+        }
+    }
+    let resp = if !value.is_empty() && value_draw != value && step == 0 {
         resp.on_hover_text(value.to_string())
     } else {
         resp
@@ -154,7 +208,49 @@ pub fn entry(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp
+    RowHit {
+        response: resp,
+        step,
+    }
+}
+
+/// Minus on the left of the pair, plus at the right edge of the row.
+fn step_keys(rect: Rect, shift: Vec2) -> (Rect, Rect) {
+    let size = Vec2::new(22.0, 18.0);
+    let y = rect.center().y - size.y * 0.5 + shift.y;
+    let plus = Rect::from_min_size(
+        egui::pos2(rect.right() - 8.0 - size.x + shift.x, y),
+        size,
+    );
+    let minus = Rect::from_min_size(egui::pos2(plus.left() - 4.0 - size.x, y), size);
+    (minus, plus)
+}
+
+fn paint_step_key(
+    ui: &Ui,
+    rect: Rect,
+    glyph: &str,
+    pointer: Option<egui::Pos2>,
+    held: bool,
+    font: &FontId,
+) {
+    let over = pointer.is_some_and(|at| rect.contains(at));
+    let pressed = over && held;
+    let fill = if over && !pressed { FACE_HOVER } else { FACE };
+    paint(ui.painter(), rect, fill, pressed, 2.0);
+    let nudge = if pressed {
+        Vec2::new(1.0, 1.0)
+    } else {
+        Vec2::ZERO
+    };
+    let mark = FontId::new((font.size - 2.0).max(12.0), font.family.clone());
+    ui.painter().text(
+        rect.center() + nudge,
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        mark,
+        Color32::BLACK,
+    );
 }
 
 /// Sunken typing line. Same rim as a menu row, pushed in.
@@ -323,7 +419,8 @@ pub fn apply(ui: &mut Ui, hot: bool, font: FontId) -> bool {
             Stroke::new(1.0_f32, Color32::WHITE),
         );
         ui.add_space(6.0);
-        push_button(ui, "Apply", w, 30.0, hot, font)
+        let apply = crate::i18n::t_or("setup.apply", "Apply");
+        push_button(ui, &apply, w, 30.0, hot, font)
     })
     .inner
 }

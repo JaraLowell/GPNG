@@ -36,7 +36,7 @@ pub struct KissPreset {
 }
 
 /// Kenwood TM-D710 open script. Used when a modem has no saved script and no file section.
-pub const DEFAULT_OPEN: &str = r#"\k\d\d\d\d\d\
+pub const DEFAULT_OPEN: &str = r#"\k\d\d\d\d\
 \013\
 HB 1200
 KISS ON
@@ -58,8 +58,10 @@ pub const PRESETS: &[KissPreset] = &[
     KissPreset {
         name: "TS2000",
         script: r#"\d\d\d\d\d
-TC 0
-HB 1200
+SOFTDCD ON
+HBAUD 1200
+TXDELAY 20
+FRACK 8
 KISS ON
 RESTART"#,
     },

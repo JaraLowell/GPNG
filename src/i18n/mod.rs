@@ -162,6 +162,17 @@ pub fn t(key: &str) -> String {
     lookup(&lang, key).unwrap_or_else(|| key.to_string())
 }
 
+/// Translated text, or `english` when the language file has no line.
+/// A missing line shows the words, not `setup.screen`.
+pub fn t_or(key: &str, english: &str) -> String {
+    let translated = t(key);
+    if translated.eq_ignore_ascii_case(key) || translated.starts_with("setup.") {
+        english.to_string()
+    } else {
+        translated
+    }
+}
+
 fn lookup(lang: &str, key: &str) -> Option<String> {
     let mut st = state().lock().ok()?;
     ensure_loaded(&mut st, lang);

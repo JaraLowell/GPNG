@@ -38,7 +38,7 @@ use tokio::sync::mpsc;
 use crate::bbs::{self, Entry as MailEntry};
 use crate::cipher;
 use crate::config::{
-    beacon_minutes, clip_beacon, normalize_mycall, BeaconConfig, Config, HostProtocol,
+    beacon_minutes, clip_beacon, normalize_mycall, step_buffer, BeaconConfig, Config, HostProtocol,
     BEACON_MINUTES_MAX, BEACON_TEXT_MAX,
 };
 use crate::gpw::{self, Reply as GpwReply};
@@ -95,7 +95,7 @@ use super::session::{
     format_hex_preview, parse_ax25_ui, play_bell_wav, play_wav_at, play_wav_times, rx_click_plays,
     Ax25UiFrame, SessionChrome,
 };
-use super::setup::{self, ColorSlot, EditKind, RowId, RowKind, View as SetupView};
+use super::setup::{self, ColorSlot, EditBack, EditKind, Group, RowId, RowKind, View as SetupView};
 use super::theme::vga;
 
 const TYPED_HISTORY: usize = 10;
@@ -117,6 +117,25 @@ struct OwnTx {
 }
 
 /// Same packet, even when one copy was built on the radio and one on iNET.
+/// Which setup list a click belongs to.
+#[derive(Clone, Copy)]
+enum MenuPlace {
+    Main,
+    Theme,
+    Group(Group),
+}
+
+fn edit_row(kind: EditKind) -> RowId {
+    match kind {
+        EditKind::Prompt => RowId::Prompt,
+        EditKind::FileDrawer => RowId::FileDrawer,
+        EditKind::AutoSpy => RowId::AutoSpy,
+        EditKind::SpyAutoIgnore => RowId::SpyAutoIgnore,
+        EditKind::Locator => RowId::Locator,
+        EditKind::BeaconAddress | EditKind::BeaconText => RowId::Beacon,
+    }
+}
+
 fn same_outgoing(left: &[u8], right: &[u8]) -> bool {
     match (ax25::parse_frame(left), ax25::parse_frame(right)) {
         (Some(left), Some(right)) => {
@@ -684,6 +703,7 @@ impl GpGuiApp {
         let spy_max = cfg.buffers.spy_buffer.max(1) as usize;
         let bbs_max = cfg.buffers.check_buffer.max(1) as usize;
         let box_max = cfg.buffers.list_buffer.max(1) as usize;
+        let mh_limit = cfg.buffers.mh_buffer.max(1) as usize;
         let log_dir = cfg.paths.log_dir.clone();
 
         let mut pads = Vec::with_capacity(channels as usize + 1);
@@ -1004,7 +1024,11 @@ impl GpGuiApp {
             editor: GpEditor::default(),
             editor_held: false,
             editor_resume: false,
-            mheard: MheardList::load_in(&log_dir),
+            mheard: {
+                let mut list = MheardList::load_in(&log_dir);
+                list.set_limit(mh_limit);
+                list
+            },
             mheard_selected: None,
             mheard_scroll_top: false,
             mheard_spy_pick: false,
@@ -2812,8 +2836,10 @@ impl GpGuiApp {
         if !self.monitor_lists_frame(frame_kind, src, dest, via) {
             return;
         }
-        // A digipeated copy is our own transmission. MHeard keeps the frame
-        // that arrived, not the one we sent on the other radio.
+        // A copy we sent on (via NL0MSK*) is not a station we heard. The
+        // frame that arrived, still without our hop repeated, is the one
+        // that belongs in MHeard. This does not depend on the Digipeater
+        // switch: an unknown next hop is tried on every radio either way.
         if !(kind == PadKind::Own && self.frame_is_outgoing_digi(via)) {
             self.note_heard_on_monitor(src, dest, via, heard_info, heard_raw, Some(port));
         }
@@ -6696,16 +6722,17 @@ impl GpGuiApp {
             RowId::FontSize => format!("{}", self.pad_font_px() as u32),
             RowId::Icons => icon_file_label(&s.icon_file),
             RowId::PacketLen => self.cfg.buffers.packet_payload.to_string(),
+            RowId::MonBuffer => self.cfg.buffers.monitor_lines().to_string(),
+            RowId::ChanBuffer => self.cfg.buffers.channel_lines().to_string(),
+            RowId::SpyBuffer => self.cfg.buffers.spy_buffer.to_string(),
+            RowId::CheckBuffer => self.cfg.buffers.check_buffer.to_string(),
+            RowId::ListBuffer => self.cfg.buffers.list_buffer.to_string(),
+            RowId::MhStations => self.cfg.buffers.mh_buffer.to_string(),
             RowId::AutoSave => on_off(self.session.seven_plus_lit(pane)).into(),
             RowId::WordWrap => s.editor_wrap.to_string(),
             RowId::EditorBak => on_off(s.editor_bak).into(),
-            RowId::RefChannel => {
-                if matches!(self.setup_pane, ActivePane::List) {
-                    s.list_channel.to_string()
-                } else {
-                    s.bbs_channel.to_string()
-                }
-            }
+            RowId::RefChannel => s.bbs_channel.to_string(),
+            RowId::ListChannel => s.list_channel.to_string(),
             RowId::FileDrawer => s.file_drawer.clone(),
             RowId::AutoSpy => join_csv_phrases(&s.auto_spy),
             RowId::SpyAutoIgnore => join_csv_phrases(&s.no_auto_spy),
@@ -6794,13 +6821,12 @@ impl GpGuiApp {
             }
             RowId::EditorBak => self.cfg.session.editor_bak = !self.cfg.session.editor_bak,
             RowId::RefChannel => {
-                let ch = if matches!(self.setup_pane, ActivePane::List) {
-                    &mut self.cfg.session.list_channel
-                } else {
-                    &mut self.cfg.session.bbs_channel
-                };
-                let n = *ch as i32 + step;
-                *ch = n.clamp(1, i32::from(self.channels)) as u32;
+                let n = self.cfg.session.bbs_channel as i32 + step;
+                self.cfg.session.bbs_channel = n.clamp(1, i32::from(self.channels)) as u32;
+            }
+            RowId::ListChannel => {
+                let n = self.cfg.session.list_channel as i32 + step;
+                self.cfg.session.list_channel = n.clamp(1, i32::from(self.channels)) as u32;
             }
             RowId::Beacon => {
                 let n = self.cfg.beacon.period_minutes as i32 + step;
@@ -6824,12 +6850,65 @@ impl GpGuiApp {
                 self.cfg.session.mheard_clean_days =
                     n.clamp(0, super::mheard::CLEAN_DAYS_MAX as i32) as u32;
             }
+            RowId::MonBuffer => {
+                let n = step_buffer(self.cfg.buffers.monitor_lines(), step);
+                if self.cfg.buffers.text_buffer.is_empty() {
+                    self.cfg.buffers.text_buffer.push(n);
+                } else {
+                    self.cfg.buffers.text_buffer[0] = n;
+                }
+                self.apply_buffer_caps();
+            }
+            RowId::ChanBuffer => {
+                let n = step_buffer(self.cfg.buffers.channel_lines(), step);
+                if self.cfg.buffers.text_buffer.len() < 2 {
+                    self.cfg.buffers.text_buffer.resize(2, n);
+                }
+                self.cfg.buffers.text_buffer[1] = n;
+                self.apply_buffer_caps();
+            }
+            RowId::SpyBuffer => {
+                self.cfg.buffers.spy_buffer = step_buffer(self.cfg.buffers.spy_buffer, step);
+                self.apply_buffer_caps();
+            }
+            RowId::CheckBuffer => {
+                self.cfg.buffers.check_buffer = step_buffer(self.cfg.buffers.check_buffer, step);
+                self.apply_buffer_caps();
+            }
+            RowId::ListBuffer => {
+                self.cfg.buffers.list_buffer = step_buffer(self.cfg.buffers.list_buffer, step);
+                self.apply_buffer_caps();
+            }
+            RowId::MhStations => {
+                self.cfg.buffers.mh_buffer = step_buffer(self.cfg.buffers.mh_buffer, step);
+                self.mheard.set_limit(self.cfg.buffers.mh_buffer as usize);
+            }
             _ => {}
         }
     }
 
+    /// The open windows keep the buffer that was just chosen.
+    fn apply_buffer_caps(&mut self) {
+        let monitor = self.cfg.buffers.monitor_lines().max(1) as usize;
+        let channel = self.cfg.buffers.channel_lines().max(1) as usize;
+        if let Some(pad) = self.pads.first_mut() {
+            pad.set_max_lines(monitor);
+        }
+        for pad in self.pads.iter_mut().skip(1) {
+            pad.set_max_lines(channel);
+        }
+        let spy = self.cfg.buffers.spy_buffer.max(1) as usize;
+        for pad in &mut self.spy_pads {
+            pad.set_max_lines(spy);
+        }
+        self.bbs_pad
+            .set_max_lines(self.cfg.buffers.check_buffer.max(1) as usize);
+        self.box_pad
+            .set_max_lines(self.cfg.buffers.list_buffer.max(1) as usize);
+    }
+
     fn activate_setup_row(&mut self) {
-        let rows = setup::rows_for(self.setup_pane);
+        let rows = setup::main_rows();
         let Some(row) = rows.get(self.setup_cursor).copied() else {
             return;
         };
@@ -6839,44 +6918,13 @@ impl GpGuiApp {
                     self.setup_icon_pick = false;
                     self.setup_view = SetupView::Theme { cursor: 0 };
                 }
-                RowId::Beacon => self.setup_view = self.beacon_view(),
-                RowId::Inet => self.open_inet_setup(false),
-                RowId::Icons => self.setup_icon_pick = !self.setup_icon_pick,
-                RowId::Prompt => {
-                    self.setup_view = SetupView::Edit {
-                        kind: EditKind::Prompt,
-                        text: self.cfg.session.prompt.clone(),
-                        parent_beacon: false,
-                    };
-                }
-                RowId::FileDrawer => {
-                    self.setup_view = SetupView::Edit {
-                        kind: EditKind::FileDrawer,
-                        text: self.cfg.session.file_drawer.clone(),
-                        parent_beacon: false,
-                    };
-                }
-                RowId::AutoSpy => {
-                    self.setup_view = SetupView::Edit {
-                        kind: EditKind::AutoSpy,
-                        text: join_csv_phrases(&self.cfg.session.auto_spy),
-                        parent_beacon: false,
-                    };
-                }
-                RowId::SpyAutoIgnore => {
-                    self.setup_view = SetupView::Edit {
-                        kind: EditKind::SpyAutoIgnore,
-                        text: join_csv_phrases(&self.cfg.session.no_auto_spy),
-                        parent_beacon: false,
-                    };
-                }
-                RowId::Locator => {
-                    self.setup_view = SetupView::Edit {
-                        kind: EditKind::Locator,
-                        text: self.cfg.station.locator.clone(),
-                        parent_beacon: false,
-                    };
-                }
+                RowId::Screen => self.open_group(Group::Screen),
+                RowId::Station => self.open_group(Group::Station),
+                RowId::ChannelSet => self.open_group(Group::Channel),
+                RowId::Heard => self.open_group(Group::Mheard),
+                RowId::SpySet => self.open_group(Group::Spy),
+                RowId::EditorSet => self.open_group(Group::Editor),
+                RowId::Bbs => self.open_group(Group::Bbs),
                 id => {
                     if let Some(slot) = id.color_slot() {
                         self.open_color_slot(slot, 0);
@@ -6885,11 +6933,87 @@ impl GpGuiApp {
             },
             RowKind::Toggle => self.nudge_setup(row.id, 1),
             RowKind::Number => self.nudge_setup(row.id, 1),
-            RowKind::Action => match row.id {
-                RowId::MheardClear => self.clear_mheard_list(),
-                _ => self.insert_editor_list(),
-            },
+            RowKind::Action => self.run_setup_action(row.id),
             RowKind::Exit => self.close_setup(),
+        }
+    }
+
+    fn open_group(&mut self, which: Group) {
+        self.setup_icon_pick = false;
+        self.setup_view = SetupView::Group { which, cursor: 0 };
+    }
+
+    fn return_to_group(&mut self, which: Group, id: RowId) {
+        self.setup_icon_pick = false;
+        self.setup_view = SetupView::Group {
+            which,
+            cursor: setup::row_index(which, id),
+        };
+    }
+
+    fn activate_group_row(&mut self) {
+        let SetupView::Group { which, cursor } = self.setup_view else {
+            return;
+        };
+        let rows = setup::group_rows(which);
+        let Some(row) = rows.get(cursor).copied() else {
+            return;
+        };
+        match row.kind {
+            RowKind::Submenu => match row.id {
+                RowId::Beacon => self.setup_view = self.beacon_view(),
+                RowId::Inet => self.open_inet_setup(false),
+                RowId::Prompt => self.open_setup_edit(
+                    EditKind::Prompt,
+                    self.cfg.session.prompt.clone(),
+                    EditBack::Group(which),
+                ),
+                RowId::FileDrawer => self.open_setup_edit(
+                    EditKind::FileDrawer,
+                    self.cfg.session.file_drawer.clone(),
+                    EditBack::Group(which),
+                ),
+                RowId::AutoSpy => self.open_setup_edit(
+                    EditKind::AutoSpy,
+                    join_csv_phrases(&self.cfg.session.auto_spy),
+                    EditBack::Group(which),
+                ),
+                RowId::SpyAutoIgnore => self.open_setup_edit(
+                    EditKind::SpyAutoIgnore,
+                    join_csv_phrases(&self.cfg.session.no_auto_spy),
+                    EditBack::Group(which),
+                ),
+                RowId::Locator => self.open_setup_edit(
+                    EditKind::Locator,
+                    self.cfg.station.locator.clone(),
+                    EditBack::Group(which),
+                ),
+                _ => {}
+            },
+            RowKind::Toggle | RowKind::Number => self.nudge_setup(row.id, 1),
+            RowKind::Action => self.run_setup_action(row.id),
+            RowKind::Exit => {}
+        }
+    }
+
+    fn open_setup_edit(&mut self, kind: EditKind, text: String, back: EditBack) {
+        self.setup_view = SetupView::Edit { kind, text, back };
+    }
+
+    fn run_setup_action(&mut self, id: RowId) {
+        match id {
+            RowId::MheardClear => self.clear_mheard_list(),
+            RowId::InsertFromEditor => self.insert_editor_list(false),
+            RowId::InsertBox => self.insert_editor_list(true),
+            _ => {}
+        }
+    }
+
+    fn leave_edit(&mut self, back: EditBack, kind: EditKind) {
+        match back {
+            EditBack::Beacon => self.setup_view = self.beacon_view(),
+            EditBack::Main => self.setup_view = SetupView::Main,
+            EditBack::Group(which) => self.return_to_group(which, edit_row(kind)),
         }
     }
 
@@ -7444,8 +7568,7 @@ impl GpGuiApp {
         }
     }
 
-    fn insert_editor_list(&mut self) {
-        let list = matches!(self.setup_pane, ActivePane::List);
+    fn insert_editor_list(&mut self, list: bool) {
         let text = self.editor.text.clone();
         if text.trim().is_empty() {
             self.status = "editor is empty".into();
@@ -7462,7 +7585,11 @@ impl GpGuiApp {
             }
         }
         if found.is_empty() {
-            self.status = "editor has no DieBox list lines".into();
+            self.status = if list {
+                "editor has no Box-List lines".into()
+            } else {
+                "editor has no BBS list lines".into()
+            };
             return;
         }
         let n = found.len();
@@ -7531,7 +7658,7 @@ impl GpGuiApp {
         self.status = format!("MHeard auto clean removed {removed}");
     }
 
-    fn commit_setup_edit(&mut self, kind: EditKind, text: String, parent_beacon: bool) {
+    fn commit_setup_edit(&mut self, kind: EditKind, text: String, back: EditBack) {
         match kind {
             EditKind::Prompt => self.cfg.session.prompt = text,
             EditKind::FileDrawer => self.cfg.session.file_drawer = text,
@@ -7558,11 +7685,7 @@ impl GpGuiApp {
                 }
             }
         }
-        self.setup_view = if parent_beacon {
-            self.beacon_view()
-        } else {
-            SetupView::Main
-        };
+        self.leave_edit(back, kind);
     }
 
     fn commit_inet(
@@ -7618,22 +7741,13 @@ impl GpGuiApp {
         }
         if matches!(self.setup_view, SetupView::Edit { .. }) {
             if eat_key(ctx, none, egui::Key::Escape) {
-                self.setup_view = match &self.setup_view {
-                    SetupView::Edit {
-                        parent_beacon: true,
-                        ..
-                    } => self.beacon_view(),
-                    _ => SetupView::Main,
-                };
+                if let SetupView::Edit { kind, back, .. } = self.setup_view.clone() {
+                    self.leave_edit(back, kind);
+                }
             }
             if eat_key(ctx, none, egui::Key::Enter) {
-                if let SetupView::Edit {
-                    kind,
-                    text,
-                    parent_beacon,
-                } = self.setup_view.clone()
-                {
-                    self.commit_setup_edit(kind, text, parent_beacon);
+                if let SetupView::Edit { kind, text, back } = self.setup_view.clone() {
+                    self.commit_setup_edit(kind, text, back);
                 }
             }
             return;
@@ -7641,7 +7755,7 @@ impl GpGuiApp {
         if eat_key(ctx, none, egui::Key::Escape) {
             match &self.setup_view {
                 SetupView::Main => self.close_setup(),
-                SetupView::Theme { .. } => {
+                SetupView::Theme { .. } | SetupView::Group { .. } => {
                     self.setup_icon_pick = false;
                     self.setup_view = SetupView::Main;
                 }
@@ -7649,13 +7763,15 @@ impl GpGuiApp {
                     let cursor = *theme_cursor;
                     self.show_theme(cursor);
                 }
+                SetupView::Beacon { .. } => {
+                    self.return_to_group(Group::Station, RowId::Beacon);
+                }
                 SetupView::Inet { .. } => self.finish_inet_panel(),
-                _ => self.setup_view = SetupView::Main,
+                SetupView::Edit { .. } => {}
             }
             return;
         }
-        let rows = setup::rows_for(self.setup_pane);
-        let n = rows.len().max(1);
+        let n = setup::main_rows().len().max(1);
         if eat_key(ctx, none, egui::Key::ArrowUp) {
             self.step_setup_cursor(-1, n);
         }
@@ -7694,6 +7810,10 @@ impl GpGuiApp {
                 let n = setup::theme_rows().len().max(1) as i32;
                 *cursor = (*cursor as i32 + step).rem_euclid(n) as usize;
             }
+            SetupView::Group { which, cursor } => {
+                let n = setup::group_rows(*which).len().max(1) as i32;
+                *cursor = (*cursor as i32 + step).rem_euclid(n) as usize;
+            }
             SetupView::Main => {
                 self.setup_cursor =
                     (self.setup_cursor as i32 + step).rem_euclid(len as i32) as usize;
@@ -7718,8 +7838,9 @@ impl GpGuiApp {
                     *name = setup::next_name(setup::VGA_NAMES, name, step);
                 }
             }
+            SetupView::Colors { .. } => {}
             SetupView::Main => {
-                let rows = setup::rows_for(self.setup_pane);
+                let rows = setup::main_rows();
                 if let Some(row) = rows.get(self.setup_cursor).copied() {
                     if matches!(row.kind, RowKind::Toggle | RowKind::Number) {
                         self.nudge_setup(row.id, step);
@@ -7734,7 +7855,15 @@ impl GpGuiApp {
                     }
                 }
             }
-            _ => {}
+            SetupView::Group { which, cursor } => {
+                let rows = setup::group_rows(*which);
+                if let Some(row) = rows.get(*cursor).copied() {
+                    if matches!(row.kind, RowKind::Toggle | RowKind::Number) {
+                        self.nudge_setup(row.id, step);
+                    }
+                }
+            }
+            SetupView::Beacon { .. } | SetupView::Edit { .. } | SetupView::Inet { .. } => {}
         }
     }
 
@@ -7742,6 +7871,7 @@ impl GpGuiApp {
         match self.setup_view.clone() {
             SetupView::Main => self.activate_setup_row(),
             SetupView::Theme { .. } => self.activate_theme_row(),
+            SetupView::Group { .. } => self.activate_group_row(),
             SetupView::Colors {
                 slot,
                 cursor,
@@ -7762,6 +7892,83 @@ impl GpGuiApp {
         }
     }
 
+    fn paint_setup_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        rows: &[setup::Row],
+        cursor: usize,
+        place: MenuPlace,
+    ) {
+        for (i, row) in rows.iter().enumerate() {
+            if row.kind == RowKind::Exit {
+                continue;
+            }
+            let value = self.setup_value(row.id);
+            let label = row.id.label();
+            let tab = match row.kind {
+                RowKind::Submenu | RowKind::Action => retro::TAB_OPEN,
+                _ => retro::TAB_VALUE,
+            };
+            let font = menu_font(17.0);
+            if row.kind == RowKind::Number {
+                let hit = retro::entry_step(
+                    ui,
+                    &label,
+                    &value,
+                    tab,
+                    i == cursor,
+                    retro::ROW_W,
+                    font,
+                );
+                if hit.response.clicked() && !hit.response.double_clicked() {
+                    self.click_menu_row(place, i, *row, hit.step);
+                }
+            } else {
+                let resp = retro::entry(
+                    ui,
+                    &label,
+                    &value,
+                    tab,
+                    i == cursor,
+                    retro::ROW_W,
+                    font,
+                );
+                if resp.clicked() && !resp.double_clicked() {
+                    self.click_menu_row(place, i, *row, 0);
+                }
+            }
+        }
+    }
+
+    fn click_menu_row(&mut self, place: MenuPlace, index: usize, row: setup::Row, step: i32) {
+        self.set_menu_cursor(place, index);
+        if row.kind == RowKind::Number {
+            if step != 0 {
+                self.nudge_setup(row.id, step);
+            }
+            return;
+        }
+        match place {
+            MenuPlace::Main => self.activate_setup_row(),
+            MenuPlace::Theme => self.activate_theme_row(),
+            MenuPlace::Group(_) => self.activate_group_row(),
+        }
+    }
+
+    fn set_menu_cursor(&mut self, place: MenuPlace, index: usize) {
+        match place {
+            MenuPlace::Main => self.setup_cursor = index,
+            MenuPlace::Theme => {
+                if let SetupView::Theme { cursor } = &mut self.setup_view {
+                    *cursor = index;
+                }
+            }
+            MenuPlace::Group(which) => {
+                self.setup_view = SetupView::Group { which, cursor: index };
+            }
+        }
+    }
+
     fn paint_setup(&mut self, ctx: &Context) {
         if !self.show_setup {
             return;
@@ -7771,16 +7978,18 @@ impl GpGuiApp {
             SetupView::Edit {
                 kind,
                 mut text,
-                parent_beacon,
+                back,
             } => {
                 let title = match kind {
-                    EditKind::Prompt => "Remote control prompt",
-                    EditKind::BeaconAddress => "Beacon address",
-                    EditKind::BeaconText => "Beacon text",
-                    EditKind::FileDrawer => "File drawer",
-                    EditKind::AutoSpy => "Auto Spy",
-                    EditKind::SpyAutoIgnore => "Spy Auto Ignore",
-                    EditKind::Locator => "Own locator (Maidenhead)",
+                    EditKind::Prompt => RowId::Prompt.label(),
+                    EditKind::BeaconAddress => {
+                        crate::i18n::t_or("setup.beacon_address", "Beacon address")
+                    }
+                    EditKind::BeaconText => crate::i18n::t_or("setup.beacon_text", "Beacon text"),
+                    EditKind::FileDrawer => RowId::FileDrawer.label(),
+                    EditKind::AutoSpy => RowId::AutoSpy.label(),
+                    EditKind::SpyAutoIgnore => RowId::SpyAutoIgnore.label(),
+                    EditKind::Locator => RowId::Locator.label(),
                 };
                 let mut open = true;
                 let mut applied = false;
@@ -7794,13 +8003,9 @@ impl GpGuiApp {
                     }
                 });
                 if applied {
-                    self.commit_setup_edit(kind, text, parent_beacon);
+                    self.commit_setup_edit(kind, text, back);
                 } else if !open {
-                    self.setup_view = if parent_beacon {
-                        self.beacon_view()
-                    } else {
-                        SetupView::Main
-                    };
+                    self.leave_edit(back, kind);
                 } else if let SetupView::Edit { text: slot, .. } = &mut self.setup_view {
                     *slot = text;
                 }
@@ -7814,7 +8019,11 @@ impl GpGuiApp {
                 ..
             } => {
                 let title = slot.title();
-                let labels = ["Background", "Foreground", "Inverse"];
+                let labels = [
+                    crate::i18n::t_or("setup.background", "Background"),
+                    crate::i18n::t_or("setup.foreground", "Foreground"),
+                    crate::i18n::t_or("setup.inverse", "Inverse"),
+                ];
                 let shown = if matches!(slot, ColorSlot::Clock) {
                     1
                 } else {
@@ -7860,7 +8069,7 @@ impl GpGuiApp {
                                     let value = name.to_ascii_uppercase();
                                     let resp = retro::entry(
                                         ui,
-                                        "Info / Error",
+                                        &crate::i18n::t_or("setup.info_error", "Info / Error"),
                                         &value,
                                         retro::TAB_OPEN,
                                         cursor == 3,
@@ -7915,34 +8124,17 @@ impl GpGuiApp {
                 let cursor = cursor.min(rows.len().saturating_sub(1));
                 let mut open = true;
                 let mut back = false;
-                centered_popup("Theme Setup", egui::Id::new("gp_setup_theme"), &mut open).show(
+                centered_popup(
+                    &RowId::Theme.label(),
+                    egui::Id::new("gp_setup_theme"),
+                    &mut open,
+                )
+                .show(
                     ctx,
                     |ui| {
                         ui.set_min_width(retro::ROW_W);
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        for (i, row) in rows.iter().enumerate() {
-                            let value = self.setup_value(row.id);
-                            let label = row.id.label();
-                            let tab = match row.kind {
-                                RowKind::Submenu | RowKind::Action => retro::TAB_OPEN,
-                                _ => retro::TAB_VALUE,
-                            };
-                            let resp = retro::entry(
-                                ui,
-                                &label,
-                                &value,
-                                tab,
-                                i == cursor,
-                                retro::ROW_W,
-                                menu_font(17.0),
-                            );
-                            if resp.clicked() && !resp.double_clicked() {
-                                if let SetupView::Theme { cursor } = &mut self.setup_view {
-                                    *cursor = i;
-                                }
-                                self.activate_theme_row();
-                            }
-                        }
+                        self.paint_setup_list(ui, &rows, cursor, MenuPlace::Theme);
                         if retro::apply(ui, false, menu_font(20.0)) {
                             back = true;
                         }
@@ -7959,7 +8151,7 @@ impl GpGuiApp {
                 let mut edit_address = false;
                 let mut pick_file = false;
                 centered_popup(
-                    "Beacon parameters",
+                    &RowId::Beacon.label(),
                     egui::Id::new("gp_setup_beacon"),
                     &mut open,
                 )
@@ -7969,7 +8161,7 @@ impl GpGuiApp {
                     let addr = self.cfg.beacon.address.clone();
                     let resp = retro::entry(
                         ui,
-                        "Beacon address",
+                        &crate::i18n::t_or("setup.beacon_address", "Beacon address"),
                         &addr,
                         retro::TAB_OPEN,
                         false,
@@ -7980,11 +8172,15 @@ impl GpGuiApp {
                         edit_address = true;
                     }
                     let file_mode = self.cfg.beacon.uses_file();
-                    let source = if file_mode { "File" } else { "Text" };
+                    let source = if file_mode {
+                        crate::i18n::t_or("setup.beacon_source_file", "File")
+                    } else {
+                        crate::i18n::t_or("setup.beacon_source_text", "Text")
+                    };
                     let resp = retro::entry(
                         ui,
-                        "Beacon from",
-                        source,
+                        &crate::i18n::t_or("setup.beacon_from", "Beacon from"),
+                        &source,
                         retro::TAB_VALUE,
                         false,
                         retro::ROW_W,
@@ -7997,7 +8193,7 @@ impl GpGuiApp {
                         let name = beacon_file_label(&self.cfg.beacon.file);
                         let resp = retro::entry(
                             ui,
-                            "Beacon file",
+                            &crate::i18n::t_or("setup.beacon_file", "Beacon file"),
                             &name,
                             retro::TAB_OPEN,
                             false,
@@ -8009,7 +8205,7 @@ impl GpGuiApp {
                         }
                     } else {
                         ui.label(
-                            RichText::new("Beacon text")
+                            RichText::new(crate::i18n::t_or("setup.beacon_text", "Beacon text"))
                                 .font(menu_font(16.0))
                                 .color(Color32::BLACK),
                         );
@@ -8024,9 +8220,12 @@ impl GpGuiApp {
                         self.cfg.beacon.text = clip_beacon(&text, BEACON_TEXT_MAX);
                     }
                     ui.label(
-                        RichText::new("Period (minutes, 0 = off, 1440 = once a day)")
-                            .font(menu_font(16.0))
-                            .color(Color32::BLACK),
+                        RichText::new(crate::i18n::t_or(
+                            "setup.beacon_period",
+                            "Period (minutes, 0 = off, 1440 = once a day)",
+                        ))
+                        .font(menu_font(16.0))
+                        .color(Color32::BLACK),
                     );
                     retro::field(ui, &mut period, retro::ROW_W, "minutes", menu_font(17.0));
                     if retro::apply(ui, false, menu_font(20.0)) {
@@ -8042,10 +8241,10 @@ impl GpGuiApp {
                     self.setup_view = SetupView::Edit {
                         kind: EditKind::BeaconAddress,
                         text,
-                        parent_beacon: true,
+                        back: EditBack::Beacon,
                     };
                 } else if applied || !open {
-                    self.setup_view = SetupView::Main;
+                    self.return_to_group(Group::Station, RowId::Beacon);
                 } else if let SetupView::Beacon { period: slot, .. } = &mut self.setup_view {
                     *slot = period;
                 }
@@ -8060,7 +8259,8 @@ impl GpGuiApp {
             } => {
                 let mut open = true;
                 let mut applied = false;
-                centered_popup("iNET", egui::Id::new("gp_setup_inet"), &mut open).show(ctx, |ui| {
+                centered_popup(&RowId::Inet.label(), egui::Id::new("gp_setup_inet"), &mut open)
+                    .show(ctx, |ui| {
                     ui.set_min_width(retro::ROW_W);
                     ui.spacing_mut().item_spacing.y = 4.0;
                     let font = menu_font(17.0);
@@ -8071,17 +8271,20 @@ impl GpGuiApp {
                                 .color(Color32::BLACK),
                         );
                     };
-                    label(ui, "Broker host");
+                    label(ui, &crate::i18n::t_or("setup.broker_host", "Broker host"));
                     retro::field(ui, &mut host, retro::ROW_W, "mivabe.org", font.clone());
-                    label(ui, "Broker port");
+                    label(ui, &crate::i18n::t_or("setup.broker_port", "Broker port"));
                     port.retain(|c| c.is_ascii_digit());
                     port.truncate(5);
                     retro::field(ui, &mut port, retro::ROW_W, "1883", font.clone());
-                    label(ui, "Username");
+                    label(ui, &crate::i18n::t_or("setup.username", "Username"));
                     retro::field(ui, &mut username, retro::ROW_W, "gpngdev", font.clone());
-                    label(ui, "Password");
+                    label(ui, &crate::i18n::t_or("setup.password", "Password"));
                     retro::field(ui, &mut password, retro::ROW_W, "password", font.clone());
-                    label(ui, "Country or Local Group");
+                    label(
+                        ui,
+                        &crate::i18n::t_or("setup.country", "Country or Local Group"),
+                    );
                     country = country
                         .chars()
                         .filter(|c| c.is_ascii_alphanumeric())
@@ -8105,7 +8308,7 @@ impl GpGuiApp {
                     let local = if local_only { "On" } else { "Off" };
                     let resp = retro::entry(
                         ui,
-                        "Local only",
+                        &crate::i18n::t_or("setup.local_only", "Local only"),
                         local,
                         retro::TAB_VALUE,
                         false,
@@ -8120,18 +8323,24 @@ impl GpGuiApp {
                     } else {
                         "GPng/#".to_string()
                     };
+                    let topic = crate::i18n::t_or("setup.topic", "Topic");
+                    let callsign = crate::i18n::t_or("setup.callsign", "Callsign");
+                    let listen_label = crate::i18n::t_or("setup.listen", "Listen");
                     ui.label(
-                        RichText::new(format!("Topic  GPng/{cc}/{}", mqtt::machine_node_id()))
+                        RichText::new(format!(
+                            "{topic}  GPng/{cc}/{}",
+                            mqtt::machine_node_id()
+                        ))
+                        .font(menu_font(16.0))
+                        .color(Color32::BLACK),
+                    );
+                    ui.label(
+                        RichText::new(format!("{callsign}  {call}"))
                             .font(menu_font(16.0))
                             .color(Color32::BLACK),
                     );
                     ui.label(
-                        RichText::new(format!("Callsign  {call}"))
-                            .font(menu_font(16.0))
-                            .color(Color32::BLACK),
-                    );
-                    ui.label(
-                        RichText::new(format!("Listen  {listen}"))
+                        RichText::new(format!("{listen_label}  {listen}"))
                             .font(menu_font(16.0))
                             .color(Color32::BLACK),
                     );
@@ -8161,8 +8370,29 @@ impl GpGuiApp {
                     *slot_local = local_only;
                 }
             }
+            SetupView::Group { which, cursor } => {
+                let rows = setup::group_rows(which);
+                let cursor = cursor.min(rows.len().saturating_sub(1));
+                let title = which.row().label();
+                let mut open = true;
+                let mut back = false;
+                centered_popup(&title, egui::Id::new("gp_setup_group"), &mut open).show(
+                    ctx,
+                    |ui| {
+                        ui.set_min_width(retro::ROW_W);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        self.paint_setup_list(ui, &rows, cursor, MenuPlace::Group(which));
+                        if retro::apply(ui, false, menu_font(20.0)) {
+                            back = true;
+                        }
+                    },
+                );
+                if back || !open {
+                    self.setup_view = SetupView::Main;
+                }
+            }
             SetupView::Main => {
-                let rows = setup::rows_for(self.setup_pane);
+                let rows = setup::main_rows();
                 let cursor = self.setup_cursor.min(rows.len().saturating_sub(1));
                 let mut open = true;
                 let mut applied = false;
@@ -8170,37 +8400,14 @@ impl GpGuiApp {
                     .get(cursor)
                     .is_some_and(|row| row.kind == RowKind::Exit);
                 centered_popup(
-                    "Program parameters",
+                    &crate::i18n::t_or("setup.program", "Program parameters"),
                     egui::Id::new("gp_setup_main"),
                     &mut open,
                 )
                 .show(ctx, |ui| {
                     ui.set_min_width(retro::ROW_W);
                     ui.spacing_mut().item_spacing.y = 4.0;
-                    for (i, row) in rows.iter().enumerate() {
-                        if row.kind == RowKind::Exit {
-                            continue;
-                        }
-                        let value = self.setup_value(row.id);
-                        let label = row.id.label();
-                        let tab = match row.kind {
-                            RowKind::Submenu | RowKind::Action => retro::TAB_OPEN,
-                            _ => retro::TAB_VALUE,
-                        };
-                        let resp = retro::entry(
-                            ui,
-                            &label,
-                            &value,
-                            tab,
-                            i == cursor,
-                            retro::ROW_W,
-                            menu_font(17.0),
-                        );
-                        if resp.clicked() && !resp.double_clicked() {
-                            self.setup_cursor = i;
-                            self.activate_setup_row();
-                        }
-                    }
+                    self.paint_setup_list(ui, &rows, cursor, MenuPlace::Main);
                     if retro::apply(ui, on_exit, menu_font(20.0)) {
                         applied = true;
                     }
@@ -8228,13 +8435,23 @@ impl GpGuiApp {
         let mut open = true;
         let mut chosen: Option<String> = None;
         let mut edit = false;
-        centered_popup("System Icons", egui::Id::new("gp_setup_icons"), &mut open)
+        centered_popup(
+            &RowId::Icons.label(),
+            egui::Id::new("gp_setup_icons"),
+            &mut open,
+        )
             .order(egui::Order::Tooltip)
             .show(ctx, |ui| {
                 ui.set_min_width(280.0);
                 ui.spacing_mut().item_spacing.y = 6.0;
                 let width = ui.available_width().max(240.0);
-                if retro::button(ui, "Icon editor", width, 30.0, menu_font(18.0)) {
+                if retro::button(
+                    ui,
+                    &crate::i18n::t_or("setup.icon_editor", "Icon editor"),
+                    width,
+                    30.0,
+                    menu_font(18.0),
+                ) {
                     edit = true;
                 }
                 ui.add_space(4.0);
@@ -8295,7 +8512,12 @@ impl GpGuiApp {
         let mut note: Option<String> = None;
         {
             let edit = self.icon_editor.as_mut().expect("editor open");
-            centered_popup("Icon editor", egui::Id::new("gp_icon_editor"), &mut open).show(
+            centered_popup(
+                &crate::i18n::t_or("setup.icon_editor", "Icon editor"),
+                egui::Id::new("gp_icon_editor"),
+                &mut open,
+            )
+            .show(
                 ctx,
                 |ui| {
                     ui.horizontal(|ui| {
@@ -8329,8 +8551,16 @@ impl GpGuiApp {
             self.setup_color_pick = None;
             return;
         };
-        let titles = ["Background", "Foreground", "Inverse", "Info / Error"];
-        let title = titles.get(which).copied().unwrap_or("Colour");
+        let titles = [
+            crate::i18n::t_or("setup.background", "Background"),
+            crate::i18n::t_or("setup.foreground", "Foreground"),
+            crate::i18n::t_or("setup.inverse", "Inverse"),
+            crate::i18n::t_or("setup.info_error", "Info / Error"),
+        ];
+        let title = titles
+            .get(which)
+            .cloned()
+            .unwrap_or_else(|| "Colour".to_string());
         let current = if which < 3 {
             draft.get(which).cloned().unwrap_or_default()
         } else {
@@ -14406,8 +14636,10 @@ impl GpGuiApp {
             self.show_setup = false;
             self.setup_color_pick = None;
             self.setup_icon_pick = false;
+            self.setup_view = SetupView::Main;
+            return;
         }
-        self.setup_view = SetupView::Main;
+        self.return_to_group(Group::Station, RowId::Inet);
     }
 
     /// Lost broker: red button, then three reconnects, 10 seconds apart.
@@ -14723,9 +14955,12 @@ impl GpGuiApp {
         });
     }
 
-    /// Digipeater is on and this via list is one we transmitted.
+    /// This via list is a frame we transmitted. Our call is one of the hops,
+    /// with or without the repeated mark (`NL0MSK*`).
     fn frame_is_outgoing_digi(&self, via: &[String]) -> bool {
-        outgoing_digipeat(self.cfg.session.digipeater, self.cfg.primary_mycall(), via)
+        std::iter::once(self.cfg.primary_mycall().to_string())
+            .chain((0..=self.channels).map(|ch| self.effective_mycall(ch)))
+            .any(|mine| outgoing_digipeat(true, &mine, via))
     }
 
     /// Radio for this connect. A picked port wins. TFPCX ignores a port that
@@ -18763,8 +18998,9 @@ fn call_base(call: &str) -> String {
         .to_ascii_uppercase()
 }
 
-/// True when digipeater mode is on and `via` contains our station.
-/// Those hops are the frames we sent, not stations we heard.
+/// True when `via` contains our station. With `enabled` false the Digipeater
+/// switch is off and the answer is false. MHeard passes `true`: a copy we
+/// sent while looking for an unknown station is still not a heard station.
 fn outgoing_digipeat(enabled: bool, mycall: &str, via: &[String]) -> bool {
     if !enabled {
         return false;

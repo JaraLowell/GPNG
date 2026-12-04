@@ -101,6 +101,14 @@ impl TextPad {
         }
     }
 
+    /// Change the cap and drop the oldest rows that no longer fit.
+    pub fn set_max_lines(&mut self, max_lines: usize) {
+        self.max_lines = max_lines.max(1);
+        while self.lines.len() > self.max_lines {
+            self.lines.pop_front();
+        }
+    }
+
     pub fn push(&mut self, kind: PadKind, line: impl Into<String>) {
         self.push_seq(kind, line);
     }
