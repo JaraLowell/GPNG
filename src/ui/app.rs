@@ -89,7 +89,7 @@ pub struct UiApp {
 
 impl UiApp {
     pub fn new(cfg: Config) -> Self {
-        let channels = cfg.session.channels.clamp(1, 10) as u8;
+        let channels = cfg.session.channels.clamp(1, 15) as u8;
         let mut pads = Vec::with_capacity(channels as usize + 1);
         for _ in 0..=channels {
             pads.push(TextPad::default());
@@ -408,7 +408,7 @@ impl UiApp {
     fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
         self.hits.clear();
         let area = frame.area();
-        let rects = compute(area, self.split);
+        let rects = compute(area, self.split, self.channels);
         let theme = self.theme.clone();
 
         self.draw_channel_grid(frame, &rects, &theme);
@@ -461,82 +461,72 @@ impl UiApp {
     }
 
     fn draw_channel_grid(&mut self, frame: &mut ratatui::Frame<'_>, rects: &PaneRects, t: &Theme) {
+        let bar_rows = crate::ui::channel_bits::channel_bar_rows(self.channels);
+        let constraints: Vec<Constraint> = (0..bar_rows).map(|_| Constraint::Length(1)).collect();
         let grid_rows = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .constraints(constraints)
             .split(rects.channel_grid);
 
-        let mut row1 = Vec::<Span<'_>>::new();
-        let mut row2 = Vec::<Span<'_>>::new();
-        let mut x1 = grid_rows[0].x;
-        let mut x2 = grid_rows[1].x;
+        let mut lines: Vec<Vec<Span<'_>>> = (0..bar_rows).map(|_| Vec::new()).collect();
+        let mut xs: Vec<u16> = grid_rows.iter().map(|r| r.x).collect();
 
-        for n in 1..=self.channels.min(6) {
-            row1.push(channel_tab_span(n, self.active, t));
+        for n in 1..=self.channels.min(15) {
+            let row = ((n - 1) / 6) as usize;
+            if row >= bar_rows {
+                break;
+            }
+            lines[row].push(channel_tab_span(n, self.active, t));
             self.hits.push(HitRegion {
                 area: Rect {
-                    x: x1,
-                    y: grid_rows[0].y,
+                    x: xs[row],
+                    y: grid_rows[row].y,
                     width: CHANNEL_TAB_WIDTH,
                     height: 1,
                 },
                 action: HitAction::Channel(n),
             });
-            x1 = x1.saturating_add(CHANNEL_TAB_WIDTH);
-        }
-
-        for n in 7..=self.channels.min(10) {
-            row2.push(channel_tab_span(n, self.active, t));
-            self.hits.push(HitRegion {
-                area: Rect {
-                    x: x2,
-                    y: grid_rows[1].y,
-                    width: CHANNEL_TAB_WIDTH,
-                    height: 1,
-                },
-                action: HitAction::Channel(n),
-            });
-            x2 = x2.saturating_add(CHANNEL_TAB_WIDTH);
+            xs[row] = xs[row].saturating_add(CHANNEL_TAB_WIDTH);
         }
 
         const BBS: &str = " BBS-Menu ";
         const BOX: &str = " Box-List ";
-        row2.push(Span::styled(
+        // Last used linear cells after the channel buttons (same as the pixel UI).
+        let extras_row = ((self.channels as usize) / 6).min(bar_rows.saturating_sub(1));
+        lines[extras_row].push(Span::styled(
             BBS,
             Style::default().fg(t.menu_fg).bg(t.menu_bg),
         ));
         self.hits.push(HitRegion {
             area: Rect {
-                x: x2,
-                y: grid_rows[1].y,
+                x: xs[extras_row],
+                y: grid_rows[extras_row].y,
                 width: BBS.len() as u16,
                 height: 1,
             },
             action: HitAction::Check,
         });
-        x2 = x2.saturating_add(BBS.len() as u16);
-        row2.push(Span::styled(
+        xs[extras_row] = xs[extras_row].saturating_add(BBS.len() as u16);
+        lines[extras_row].push(Span::styled(
             BOX,
             Style::default().fg(t.menu_fg).bg(t.menu_bg),
         ));
         self.hits.push(HitRegion {
             area: Rect {
-                x: x2,
-                y: grid_rows[1].y,
+                x: xs[extras_row],
+                y: grid_rows[extras_row].y,
                 width: BOX.len() as u16,
                 height: 1,
             },
             action: HitAction::List,
         });
 
-        frame.render_widget(
-            Paragraph::new(Line::from(row1)).style(Style::default().bg(Color::Blue)),
-            grid_rows[0],
-        );
-        frame.render_widget(
-            Paragraph::new(Line::from(row2)).style(Style::default().bg(Color::Blue)),
-            grid_rows[1],
-        );
+        for (i, row) in lines.into_iter().enumerate() {
+            frame.render_widget(
+                Paragraph::new(Line::from(row)).style(Style::default().bg(Color::Blue)),
+                grid_rows[i],
+            );
+        }
     }
 
     fn draw_clock(&self, frame: &mut ratatui::Frame<'_>, area: Rect, t: &Theme) {

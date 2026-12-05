@@ -84,16 +84,20 @@ pub struct PaneRects {
 }
 
 /// Allocate regions approximating the VGA composition (terminal cells, not pixels).
-pub fn compute(area: Rect, split: SplitState) -> PaneRects {
+///
+/// `channels` is the configured QSO count (`1..=15`). The top band is two
+/// rows for ≤10 channels, three when 11..=15 need an extra button row.
+pub fn compute(area: Rect, split: SplitState, channels: u8) -> PaneRects {
+    let bar_rows = super::channel_bits::channel_bar_rows(channels) as u16;
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2), // channel grid + clock row
-            Constraint::Length(1), // magenta Monitor title bar
-            Constraint::Min(5),    // RX text
-            Constraint::Length(1), // QRG / Echo / ScrLock
-            Constraint::Length(3), // pre-write
-            Constraint::Length(1), // icon labels (bitmaps → future GUI)
+            Constraint::Length(bar_rows), // channel grid + clock
+            Constraint::Length(1),        // magenta Monitor title bar
+            Constraint::Min(5),           // RX text
+            Constraint::Length(1),        // QRG / Echo / ScrLock
+            Constraint::Length(3),        // pre-write
+            Constraint::Length(1),        // icon labels (bitmaps → future GUI)
         ])
         .split(area);
 

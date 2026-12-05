@@ -543,37 +543,35 @@ fn next_utf8(raw: &[u8]) -> Option<(char, usize)> {
     crate::ui::editor::leading_utf8(raw)
 }
 
-/// Split `CALL` / `CALL-n` → `(BASE, ssid)`.
-pub fn parse_call_ssid(call: &str) -> (String, u8) {
-    let call = call.trim().to_ascii_uppercase();
-    if let Some((base, ssid)) = call.split_once('-') {
-        let ssid = ssid.parse::<u8>().unwrap_or(0).min(15);
-        let base: String = base
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(6)
-            .collect();
-        (base, ssid)
-    } else {
-        let base: String = call
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(6)
-            .collect();
-        (base, 0)
+/// Strict `CALL` / `CALL-n` → `(BASE, ssid)`. Rejects empty, len>6, SSID>15.
+/// `CALL-0` becomes `(CALL, 0)`. Same rules as [`crate::config::normalize_mycall`]
+/// plus the `-0` strip used by session `canonical_call`.
+pub fn parse_call_ssid(call: &str) -> Result<(String, u8), String> {
+    let call = crate::config::normalize_mycall(call)?;
+    let call = call.strip_suffix("-0").unwrap_or(&call);
+    match call.split_once('-') {
+        Some((base, ssid)) => {
+            let ssid: u8 = ssid
+                .parse()
+                .map_err(|_| format!("invalid SSID in '{call}'"))?;
+            Ok((base.to_string(), ssid))
+        }
+        None => Ok((call.to_string(), 0)),
     }
 }
 
-fn address(call: &str) -> Address {
-    let (base, ssid) = parse_call_ssid(call);
-    Address::from_parts(base, ssid).unwrap_or_default()
+fn address(call: &str) -> Result<Address, String> {
+    let (base, ssid) = parse_call_ssid(call)?;
+    Address::from_parts(base, ssid).map_err(|e| e.to_string())
 }
 
-fn route_entries(via: &[&str]) -> Vec<RouteEntry> {
+fn route_entries(via: &[&str]) -> Result<Vec<RouteEntry>, String> {
     via.iter()
-        .map(|v| RouteEntry {
-            repeater: address(v),
-            has_repeated: false,
+        .map(|v| {
+            Ok(RouteEntry {
+                repeater: address(v)?,
+                has_repeated: false,
+            })
         })
         .collect()
 }
@@ -583,23 +581,45 @@ fn encode(frame: LibFrame) -> Vec<u8> {
 }
 
 fn command_frame(dest: &str, src: &str, via: &[&str], content: FrameContent) -> Vec<u8> {
+    let (Ok(source), Ok(destination), Ok(route)) =
+        (address(src), address(dest), route_entries(via))
+    else {
+        return Vec::new();
+    };
     encode(LibFrame {
-        source: address(src),
-        destination: address(dest),
-        route: route_entries(via),
+        source,
+        destination,
+        route,
         command_or_response: Some(CommandResponse::Command),
         content,
     })
 }
 
 fn response_frame(dest: &str, src: &str, via: &[&str], content: FrameContent) -> Vec<u8> {
+    let (Ok(source), Ok(destination), Ok(route)) =
+        (address(src), address(dest), route_entries(via))
+    else {
+        return Vec::new();
+    };
     encode(LibFrame {
-        source: address(src),
-        destination: address(dest),
-        route: route_entries(via),
+        source,
+        destination,
+        route,
         command_or_response: Some(CommandResponse::Response),
         content,
     })
+}
+
+fn path_tokens<'a>(raw: &'a str, skip: &[&str]) -> Vec<&'a str> {
+    raw.split(|c: char| c.is_whitespace() || c == ',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            !skip
+                .iter()
+                .any(|word| s.eq_ignore_ascii_case(word))
+        })
+        .collect()
 }
 
 /// Unproto path used by the monitor and the beacon.
@@ -608,11 +628,8 @@ fn response_frame(dest: &str, src: &str, via: &[&str], content: FrameContent) ->
 /// The first call is the destination. The rest are digipeaters. Words `to` and
 /// `via` are skipped. An empty path is `CQ`.
 pub fn parse_unproto(raw: &str) -> (String, Vec<String>) {
-    let tokens: Vec<String> = raw
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .filter(|s| !s.eq_ignore_ascii_case("to") && !s.eq_ignore_ascii_case("via"))
+    let tokens: Vec<String> = path_tokens(raw, &["to", "via"])
+        .into_iter()
         .map(|s| s.to_ascii_uppercase())
         .collect();
     if tokens.is_empty() {
@@ -683,10 +700,8 @@ pub fn reply_via(incoming: &[String]) -> Vec<String> {
 /// `NL0AS,NL1AS`, `NL0AS via NL1AS`, and `NL0AS V NL1AS` → call list.
 /// The first call is the destination. The rest are digipeaters, in order.
 pub fn split_connect_hops(raw: &str) -> Vec<String> {
-    raw.split(|c: char| c == ',' || c.is_whitespace())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .filter(|s| !s.eq_ignore_ascii_case("via") && !s.eq_ignore_ascii_case("v"))
+    path_tokens(raw, &["via", "v"])
+        .into_iter()
         .map(|s| s.to_ascii_uppercase())
         .collect()
 }
@@ -749,16 +764,12 @@ pub fn digipeat_beacon(frame: &Ax25Frame, mycall: &str) -> Option<Vec<u8>> {
         })
         .collect();
     hops.push((mycall, true));
-    Some(build_ui_hops(&frame.dest, &frame.src, &hops, &frame.info))
+    let raw = build_ui_hops(&frame.dest, &frame.src, &hops, &frame.info);
+    (!raw.is_empty()).then_some(raw)
 }
 
 fn station_base(call: &str) -> String {
-    let call = call.trim().trim_end_matches('*');
-    call.split('-')
-        .next()
-        .unwrap_or(call)
-        .trim()
-        .to_ascii_uppercase()
+    crate::cipher::base_call(call.trim().trim_end_matches('*'))
 }
 
 fn same_station(a: &str, b: &str) -> bool {
@@ -768,16 +779,25 @@ fn same_station(a: &str, b: &str) -> bool {
 }
 
 fn build_ui_hops(dest: &str, src: &str, via: &[(&str, bool)], info: &[u8]) -> Vec<u8> {
-    let route = via
-        .iter()
-        .map(|(call, repeated)| RouteEntry {
-            repeater: address(call),
+    let Ok(source) = address(src) else {
+        return Vec::new();
+    };
+    let Ok(destination) = address(dest) else {
+        return Vec::new();
+    };
+    let mut route = Vec::with_capacity(via.len());
+    for (call, repeated) in via {
+        let Ok(repeater) = address(call) else {
+            return Vec::new();
+        };
+        route.push(RouteEntry {
+            repeater,
             has_repeated: *repeated,
-        })
-        .collect();
+        });
+    }
     encode(LibFrame {
-        source: address(src),
-        destination: address(dest),
+        source,
+        destination,
         route,
         command_or_response: Some(CommandResponse::Command),
         content: FrameContent::UnnumberedInformation(UnnumberedInformation {

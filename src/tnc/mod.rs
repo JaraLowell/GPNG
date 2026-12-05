@@ -15,7 +15,7 @@
 //!   wa8ded / jhost  → TNC2 NORD><LINK TheFirmware hostmode (JHOST1/JHOST0)
 //!   tfpcx           → switch: up to three KISS or WA8DED plugins
 //!   kiss            → TAPR KISS over serial or TCP (FEND/FESC)
-//!   mqtt            → extra radio, port 12, plain TCP to topic GPng/{country}/{node}
+//!   mqtt            → extra radio, logical port 99, plain TCP to topic GPng/{country}/{node}
 //! ```
 
 pub mod ax25;
@@ -69,6 +69,16 @@ pub use session::{ChannelConfig, SessionCommand, SessionEvent};
 pub use wa8ded_ini::{
     resolve_wa8ded_ini, section_lines as wa8ded_section_lines, timing_banner_fallback,
 };
+
+/// KISS / BayCom wire port (TAPR nibble): `0..=15`.
+pub fn is_kiss_port(port: u8) -> bool {
+    port <= 15
+}
+
+/// Session logical radio port: KISS/BayCom `0..=15`, or iNET [`mqtt::MQTT_PORT`].
+pub fn is_logical_port(port: u8) -> bool {
+    is_kiss_port(port) || port == mqtt::MQTT_PORT
+}
 
 /// Name of a radio: the link alias, or `fm` plus the port number (`fm0`, `fm2`).
 /// The iNET broker is `iNET`.

@@ -1,4 +1,4 @@
-//! MQTT radio, port 12.
+//! MQTT radio, logical port 99 (outside KISS 0..=15).
 //!
 //! The broker socket is plain TCP. There is no TLS and no websocket.
 //! This station publishes on `{mount}/{country}/{node}/ax25`. The node is this
@@ -30,8 +30,8 @@ use super::ax25;
 use super::session::{Action, KissSessions, Settings};
 use super::{SessionCommand, SessionEvent};
 
-/// KISS port number of the MQTT radio. TFPCX hardware ports stop at 11.
-pub const MQTT_PORT: u8 = 12;
+/// Logical radio port for the MQTT radio. Outside KISS/BayCom wire ports 0..=15.
+pub const MQTT_PORT: u8 = 99;
 
 /// Monitor, MHeard, and session-bar name for [`MQTT_PORT`].
 pub const MQTT_NAME: &str = "iNET";
@@ -84,7 +84,7 @@ pub enum MqttEvt {
         call: String,
         country: String,
     },
-    /// Frame from another mount. The monitor lists it on port 12.
+    /// Frame from another mount. The monitor lists it on iNET (port 99).
     Downlink(Vec<u8>),
     /// Frame this station originated. The monitor lists it as our traffic.
     Uplink(Vec<u8>),

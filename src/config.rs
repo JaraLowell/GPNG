@@ -209,6 +209,7 @@ impl Config {
 
         cfg.capture_own_calls();
         cfg.normalize_spy_calls();
+        cfg.session.channels = cfg.session.channels.clamp(1, 15);
         cfg.session.language = crate::i18n::migrate_language(&cfg.session.language);
         crate::i18n::set_language(&cfg.session.language);
         // Relative dirs follow Config.toml, so a release copy works even when
@@ -2468,7 +2469,7 @@ pub struct WindowConfig {
     pub maximized: bool,
 }
 
-/// MQTT broker for radio port 12. The socket is plain TCP: no TLS and no websocket.
+/// MQTT broker for logical radio port 99 (iNET). The socket is plain TCP: no TLS and no websocket.
 ///
 /// The station occupies topic `{mount}/{country}/{node}`, where `{node}` is this
 /// computer and is not stored in the file. `status` is online or offline.

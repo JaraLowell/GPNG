@@ -57,7 +57,7 @@ pub struct SessionChrome {
     pub qrg_log: String,
     pub ctext_path: PathBuf,
     /// Connect text for a channel. Empty, or no entry, uses `ctext_path`.
-    /// Index is the channel number (`1..=10`). Index 0 is unused.
+    /// Index is the channel number (`1..=15`). Index 0 is unused.
     pub channel_ctext: Vec<PathBuf>,
     /// Per-slot umlaut / CP437 mode ([`MASK_UMLAUT`]).
     pub umlaut: ChannelBits,

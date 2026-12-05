@@ -460,7 +460,7 @@ pub struct GpGuiApp {
     /// Next time to drop ids that have not been seen for five days.
     /// The first pass waits so stations still arriving after start are kept.
     mqtt_known_sweep: Instant,
-    /// Last local radio port a callsign was heard on. Port 12 is not stored here.
+    /// Last local radio port a callsign was heard on. iNET (port 99) is not stored here.
     radio_heard: HashMap<String, u8>,
     /// Frames just handed between MQTT and a radio, so the echo is not looped.
     mqtt_recent: VecDeque<(u64, Instant)>,
@@ -697,7 +697,7 @@ fn inet_unix() -> i64 {
 
 impl GpGuiApp {
     pub fn new(ctx: &Context, cfg: Config, config_path: PathBuf, radio: RadioLink) -> Self {
-        let channels = cfg.session.channels.clamp(1, 10) as u8;
+        let channels = cfg.session.channels.clamp(1, 15) as u8;
         let mon_max = cfg.buffers.text_buffer.first().copied().unwrap_or(600) as usize;
         let ch_max = cfg.buffers.text_buffer.get(1).copied().unwrap_or(300) as usize;
         let spy_max = cfg.buffers.spy_buffer.max(1) as usize;
@@ -10377,8 +10377,11 @@ impl eframe::App for GpGuiApp {
             0.0
         };
         let status_h = status_idle_h + transfer_extra_h;
-        // Channel / BBS / Box row is 20% shorter than the old 72px grid.
-        let channels_h = 72.0_f32 * 0.8;
+        // Two-row bar height (20% shorter than the old 72px grid). A third row
+        // for channels 11..=15 keeps that cell height and eats into prewrite so
+        // the clock column does not move.
+        let channel_rows = crate::ui::channel_bits::channel_bar_rows(self.channels) as f32;
+        let channels_h = (72.0_f32 * 0.8) * (channel_rows / 2.0);
         // Slim column — dial stays centered with little side air.
         let clock_w = 156.0_f32;
         // Header ends at the bottom of the "GP V…" badge, not in the green under it.
@@ -10390,7 +10393,8 @@ impl eframe::App for GpGuiApp {
         let under_badge = 8.0_f32;
         let clock_bottom = 12.0 + radius * 2.0 + 8.0 + badge_h * 2.0 + badge_gap + under_badge;
         // Clock height is locked to the idle 2-row status — transfer grows under it.
-        let prewrite_h = (clock_bottom - channels_h - status_idle_h).max(80.0);
+        // Extra channel rows shrink prewrite (compose) above the buttons, not the dial.
+        let prewrite_h = (clock_bottom - channels_h - status_idle_h).max(48.0);
         let top_h = prewrite_h + channels_h + status_h;
 
         egui::TopBottomPanel::top("gp_top")
@@ -12728,8 +12732,10 @@ impl GpGuiApp {
         let menu_bg = self.menu_bg;
         painter.rect_filled(rect, 0.0, menu_bg);
 
+        // 6 columns; BBS-Menu and Box-List always the last two cells used.
+        // Two rows for ≤10 channels; a third row only when 11..=15 are configured.
         let cols = 6usize;
-        let rows = 2usize;
+        let rows = crate::ui::channel_bits::channel_bar_rows(self.channels);
         // Inset: 1px white border + 1px of that colour above/below the button rows.
         let grid = Rect::from_min_max(
             Pos2::new(rect.left() + 1.0, rect.top() + 2.0),
@@ -12737,6 +12743,8 @@ impl GpGuiApp {
         );
         let cell_w = grid.width() / cols as f32;
         let cell_h = grid.height() / rows as f32;
+        let bbs_slot = self.channels.saturating_add(1);
+        let list_slot = self.channels.saturating_add(2);
 
         for row in 0..rows {
             for col in 0..cols {
@@ -12750,9 +12758,9 @@ impl GpGuiApp {
                 );
                 let (label, action) = if n <= self.channels {
                     (self.channel_label(n), Some(ActivePane::Channel(n)))
-                } else if n == 11 {
+                } else if n == bbs_slot {
                     ("BBS-Menu".into(), Some(ActivePane::Check))
-                } else if n == 12 {
+                } else if n == list_slot {
                     ("Box-List".into(), Some(ActivePane::List))
                 } else {
                     continue;

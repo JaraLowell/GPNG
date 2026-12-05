@@ -1255,7 +1255,7 @@ mod channel_map {
     const KISS: u8 = 1;
     const BAYCOM: u8 = 2;
     const WA8DED: u8 = 3;
-    const INET: u8 = 12;
+    const INET: u8 = crate::tnc::mqtt::MQTT_PORT;
 
     #[test]
     fn hostmode_duplicate_is_disconnected_after_radio_accepts() {

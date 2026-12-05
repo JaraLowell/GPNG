@@ -622,9 +622,9 @@ impl KissSessions {
                 via,
                 data,
             } => {
-                if port > 15 || data.len() > 256 {
+                if !crate::tnc::is_logical_port(port) || data.len() > 256 {
                     return Err(
-                        "unproto requires radio port 0..15 and at most 256 information bytes"
+                        "unproto requires KISS port 0..15 or iNET 99, and at most 256 information bytes"
                             .into(),
                     );
                 }
@@ -643,9 +643,12 @@ impl KissSessions {
                 via,
                 data,
             } => {
-                if ports.is_empty() || ports.iter().any(|port| *port > 15) || data.len() > 256 {
+                if ports.is_empty()
+                    || ports.iter().any(|port| !crate::tnc::is_logical_port(*port))
+                    || data.len() > 256
+                {
                     return Err(
-                        "beacon requires radio ports 0..15 and at most 256 information bytes"
+                        "beacon requires KISS ports 0..15 or iNET 99, and at most 256 information bytes"
                             .into(),
                     );
                 }
@@ -970,7 +973,12 @@ impl KissSessions {
                     out.push(Action::Warning("SABM deduplication table is full".into()));
                     return out;
                 }
-                let link = self.links.get_mut(&ch).expect("open handshake");
+                let Some(link) = self.links.get_mut(&ch) else {
+                    out.push(Action::Warning(format!(
+                        "missing link ch{ch} during SABM handshake"
+                    )));
+                    return out;
+                };
                 let announce = link.state == State::Connecting;
                 let local = link.config.local.clone();
                 link.reset(now);
@@ -1059,7 +1067,10 @@ impl KissSessions {
             }
             return out;
         };
-        let link = self.links.get_mut(&ch).expect("matched link");
+        let Some(link) = self.links.get_mut(&ch) else {
+            out.push(Action::Warning(format!("missing link ch{ch} for matched frame")));
+            return out;
+        };
         if link.local_peer.is_some() {
             return out;
         }
@@ -1125,33 +1136,39 @@ impl KissSessions {
         link.established = true;
         link.activity = now;
         if frame.kind == Ax25FrameType::Info {
-            if frame.ns == link.vr {
-                link.vr = (link.vr + 1) & 7;
-                link.reject_sent = false;
-                link.received = true;
-                out.push(Action::Event(SessionEvent::Data {
-                    channel: ch,
-                    local: link.config.local.clone(),
-                    remote: link.remote.clone(),
-                    data: frame.info,
-                }));
-                link.rr(frame.poll, false, &mut out);
-            } else if link.received && frame.ns == (link.vr + 7) & 7 {
-                link.rr(frame.poll, false, &mut out);
-            } else if !link.reject_sent {
-                link.reject_sent = true;
-                link.tx(
-                    ax25::build_rej_via(
-                        &link.remote,
-                        &link.config.local,
-                        link.vr,
-                        frame.poll,
-                        &refs(&link.via),
-                    ),
-                    &mut out,
-                );
-            } else if frame.poll {
-                link.rr(true, false, &mut out);
+            match ax25::classify_recv_i(link.vr, frame.ns, link.received) {
+                ax25::RecvI::Accept => {
+                    link.vr = (link.vr + 1) & 7;
+                    link.reject_sent = false;
+                    link.received = true;
+                    out.push(Action::Event(SessionEvent::Data {
+                        channel: ch,
+                        local: link.config.local.clone(),
+                        remote: link.remote.clone(),
+                        data: frame.info,
+                    }));
+                    link.rr(frame.poll, false, &mut out);
+                }
+                ax25::RecvI::Duplicate => {
+                    link.rr(frame.poll, false, &mut out);
+                }
+                ax25::RecvI::Reject { expected, .. } => {
+                    if !link.reject_sent {
+                        link.reject_sent = true;
+                        link.tx(
+                            ax25::build_rej_via(
+                                &link.remote,
+                                &link.config.local,
+                                expected,
+                                frame.poll,
+                                &refs(&link.via),
+                            ),
+                            &mut out,
+                        );
+                    } else if frame.poll {
+                        link.rr(true, false, &mut out);
+                    }
+                }
             }
         } else {
             link.busy = frame.kind == Ax25FrameType::Rnr;
@@ -1164,7 +1181,16 @@ impl KissSessions {
             if frame.command && frame.poll {
                 link.rr(true, false, &mut out);
             }
-            if !link.busy && (frame.kind == Ax25FrameType::Rej || final_reply) {
+            if frame.kind == Ax25FrameType::Rej {
+                match ax25::classify_rej(link.vs, frame.nr) {
+                    ax25::RecvRej::Resend if !link.busy => link.retransmit(now, &mut out),
+                    ax25::RecvRej::Ack => {}
+                    ax25::RecvRej::Reset { .. } => {
+                        link.recover(now, "REJ N(R) outside the send window", &mut out);
+                    }
+                    ax25::RecvRej::Resend => {}
+                }
+            } else if !link.busy && final_reply {
                 link.retransmit(now, &mut out);
             }
         }
@@ -1309,7 +1335,9 @@ impl KissSessions {
         let Some(ch) = self.find(port, &frame.src, &frame.dest) else {
             return;
         };
-        let link = self.links.get_mut(&ch).expect("matched transmitted link");
+        let Some(link) = self.links.get_mut(&ch) else {
+            return;
+        };
         link.activity = now;
         let timed_control = match frame.kind {
             Ax25FrameType::Sabm => link.state == State::Connecting,
@@ -1415,8 +1443,12 @@ fn refs(calls: &[String]) -> Vec<&str> {
 }
 
 pub(super) fn canonical_call(call: &str) -> Result<String, String> {
-    let call = crate::config::normalize_mycall(call)?;
-    Ok(call.strip_suffix("-0").unwrap_or(&call).to_string())
+    let (base, ssid) = ax25::parse_call_ssid(call)?;
+    if ssid == 0 {
+        Ok(base)
+    } else {
+        Ok(format!("{base}-{ssid}"))
+    }
 }
 
 pub(super) fn command_channel(command: &SessionCommand) -> Option<u8> {
@@ -1433,8 +1465,14 @@ pub(super) fn validate_configs(
 ) -> Result<BTreeMap<u8, ChannelConfig>, String> {
     let mut result = BTreeMap::new();
     for mut config in configs {
-        if config.channel == 0 || config.port > 15 {
-            return Err("session channel must be nonzero and KISS radio port must be 0..15".into());
+        if config.channel == 0
+            || config.channel > 15
+            || !crate::tnc::is_logical_port(config.port)
+        {
+            return Err(
+                "session channel must be 1..=15 and radio port must be KISS 0..15 or iNET 99"
+                    .into(),
+            );
         }
         config.local = canonical_call(&config.local)?;
         if let Some(peer) = &mut config.peer {
@@ -1547,7 +1585,8 @@ mod port_tests {
         let dedup = SabmDedup::new(Duration::from_secs(2));
         let barrier = Arc::new(Barrier::new(2));
         let now = Instant::now();
-        let workers: Vec<_> = [(Owner::Radio, 1, 0), (Owner::Inet, 2, 12)]
+        let inet = crate::tnc::mqtt::MQTT_PORT;
+        let workers: Vec<_> = [(Owner::Radio, 1, 0), (Owner::Inet, 2, inet)]
             .into_iter()
             .map(|(owner, channel, port)| {
                 let mut sessions = dedup_session(dedup.clone(), owner, channel, port);
@@ -1580,9 +1619,10 @@ mod port_tests {
     #[test]
     fn sabm_window_preserves_retry_and_expires_from_first_acceptance() {
         let dedup = SabmDedup::new(Duration::from_millis(2000));
+        let inet_port = crate::tnc::mqtt::MQTT_PORT;
         let mut radio = dedup_session(dedup.clone(), Owner::Radio, 1, 0);
         radio.listen_on_every_kiss_port();
-        let mut inet = dedup_session(dedup, Owner::Inet, 2, 12);
+        let mut inet = dedup_session(dedup, Owner::Inet, 2, inet_port);
         let now = Instant::now();
         let sabm = ax25::build_sabm("NL0MSK", "NL1AS");
         assert_eq!(connected_port(&radio.receive(0, &sabm, now)), Some(0));
@@ -1594,29 +1634,36 @@ mod port_tests {
             .iter()
             .any(|a| matches!(a, Action::Event(SessionEvent::Connected { .. }))));
         assert!(inet
-            .receive(12, &sabm, now + Duration::from_millis(1999))
+            .receive(inet_port, &sabm, now + Duration::from_millis(1999))
             .is_empty());
         assert_eq!(
-            connected_port(&inet.receive(12, &sabm, now + Duration::from_millis(2000))),
-            Some(12)
+            connected_port(&inet.receive(inet_port, &sabm, now + Duration::from_millis(2000))),
+            Some(inet_port)
         );
     }
 
     #[test]
     fn rejected_sabm_does_not_reserve_and_zero_disables_filter() {
         let dedup = SabmDedup::new(Duration::from_secs(2));
+        let inet_port = crate::tnc::mqtt::MQTT_PORT;
         let mut empty = KissSessions::with_dedup(Settings::default(), dedup.clone(), Owner::Radio);
-        let mut inet = dedup_session(dedup, Owner::Inet, 2, 12);
+        let mut inet = dedup_session(dedup, Owner::Inet, 2, inet_port);
         let now = Instant::now();
         let sabm = ax25::build_sabm("NL0MSK", "NL1AS");
         let _ = empty.receive(0, &sabm, now);
-        assert_eq!(connected_port(&inet.receive(12, &sabm, now)), Some(12));
+        assert_eq!(
+            connected_port(&inet.receive(inet_port, &sabm, now)),
+            Some(inet_port)
+        );
 
         let dedup = SabmDedup::new(Duration::ZERO);
         let mut radio = dedup_session(dedup.clone(), Owner::Radio, 1, 0);
-        let mut inet = dedup_session(dedup, Owner::Inet, 2, 12);
+        let mut inet = dedup_session(dedup, Owner::Inet, 2, inet_port);
         assert_eq!(connected_port(&radio.receive(0, &sabm, now)), Some(0));
-        assert_eq!(connected_port(&inet.receive(12, &sabm, now)), Some(12));
+        assert_eq!(
+            connected_port(&inet.receive(inet_port, &sabm, now)),
+            Some(inet_port)
+        );
     }
 
     #[test]

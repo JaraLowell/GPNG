@@ -546,7 +546,7 @@ impl MheardList {
 ///
 /// The comparison ignores case. `shown_name` is the alias when one is set
 /// (`CB24`, `iNET`), otherwise `fm` plus the port. `fm1` still matches a
-/// port that has an alias. iNET is not `fm12`.
+/// port that has an alias. iNET is not `fm99`.
 pub fn port_query_matches(port: u8, shown_name: &str, query: &str) -> bool {
     let query = query.trim();
     if query.is_empty() || query.chars().all(|c| c.is_ascii_digit()) {
@@ -852,11 +852,12 @@ mod per_radio {
 
     #[test]
     fn port_query_ignores_case_and_keeps_fm_for_an_alias() {
-        assert!(port_query_matches(12, "iNET", "inet"));
-        assert!(port_query_matches(12, "iNET", "INET"));
+        let inet = crate::tnc::mqtt::MQTT_PORT;
+        assert!(port_query_matches(inet, "iNET", "inet"));
+        assert!(port_query_matches(inet, "iNET", "INET"));
         assert!(port_query_matches(1, "CB24", "cb24"));
         assert!(port_query_matches(1, "CB24", "fm1"));
-        assert!(!port_query_matches(12, "iNET", "fm12"));
+        assert!(!port_query_matches(inet, "iNET", "fm99"));
         assert!(!port_query_matches(1, "CB24", "12"));
         assert!(!port_query_matches(1, "CB24", ""));
     }

@@ -5,10 +5,10 @@
 //! | Bit | Slot |
 //! |-----|------|
 //! | 0 | Monitor |
-//! | 1..=10 | QSO channels |
-//! | 11..=20 | Spy 1..=10 |
-//! | 21 | BBS-Menu |
-//! | 22 | Box-List |
+//! | 1..=15 | QSO channels |
+//! | 16..=25 | Spy 1..=10 |
+//! | 26 | BBS-Menu |
+//! | 27 | Box-List |
 //!
 //! Each setting has an apply mask: only those bits are meaningful. Monitor
 //! toggles write every bit in the mask; a channel/spy/BBS/List toggle flips
@@ -16,16 +16,29 @@
 
 use super::layout::ActivePane;
 
+/// Button rows in the channel bar (6 columns; BBS-Menu and Box-List last).
+///
+/// Ten QSO channels + the two menus fit in two rows. More channels add a third
+/// row at the same cell height so the buttons stay large enough to click.
+pub fn channel_bar_rows(channels: u8) -> usize {
+    let slots = usize::from(channels.saturating_add(2));
+    if slots <= 12 {
+        2
+    } else {
+        3
+    }
+}
+
 /// Monitor pane (bit 0).
 pub const SLOT_MONITOR: u8 = 0;
 /// First QSO channel bit.
 pub const SLOT_CHANNEL_FIRST: u8 = 1;
-/// Last QSO channel bit (classic GP max).
-pub const SLOT_CHANNEL_LAST: u8 = 10;
-/// Spy 1 lives at bit 11 (`10 + spy_number`).
-pub const SLOT_SPY_BASE: u8 = 10;
-pub const SLOT_BBS: u8 = 21;
-pub const SLOT_LIST: u8 = 22;
+/// Last QSO channel bit.
+pub const SLOT_CHANNEL_LAST: u8 = 15;
+/// Spy 1 lives at bit 16 (`15 + spy_number`).
+pub const SLOT_SPY_BASE: u8 = 15;
+pub const SLOT_BBS: u8 = 26;
+pub const SLOT_LIST: u8 = 27;
 
 const fn bit(slot: u8) -> u32 {
     1u32 << slot
@@ -51,9 +64,9 @@ const fn spy_bits() -> u32 {
     m
 }
 
-/// Bits 1..=10.
+/// Bits 1..=15.
 pub const MASK_CHANNELS: u32 = channel_bits();
-/// Bits 11..=20.
+/// Bits 16..=25.
 pub const MASK_SPY: u32 = spy_bits();
 pub const MASK_MONITOR: u32 = bit(SLOT_MONITOR);
 pub const MASK_BBS: u32 = bit(SLOT_BBS);
