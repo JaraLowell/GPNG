@@ -28,6 +28,7 @@ mod monitor_filter;
 pub mod mqtt;
 mod payload;
 mod reconnect;
+mod sabm_dedup;
 mod serial;
 mod serial_refresh;
 mod session;
@@ -63,8 +64,8 @@ pub use payload::{
     take_rx_lines_bytes,
 };
 pub use serial::{detect_serial_ports, DetectedPort};
-pub use session::{ChannelConfig, SessionCommand, SessionEvent};
 pub(crate) use session::air_call_for_pair;
+pub use session::{ChannelConfig, SessionCommand, SessionEvent};
 pub use wa8ded_ini::{
     resolve_wa8ded_ini, section_lines as wa8ded_section_lines, timing_banner_fallback,
 };
@@ -217,7 +218,6 @@ pub enum LinkPhase {
 
 /// Commands the UI / session layer may send toward the TNC task.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // TerminalLine / Reinitialize reserved for upcoming UI actions.
 pub enum TncCommand {
     Session(SessionCommand),
     /// Send a hostmode command, or raw AX.25 on a KISS/BayCom radio port.
@@ -309,6 +309,15 @@ pub fn spawn_tnc_task(
     serial: SerialConfig,
     tnc_cfg: TncConfig,
 ) -> (TncChannels, tokio::task::JoinHandle<()>) {
+    let dedup = sabm_dedup::SabmDedup::new(std::time::Duration::from_millis(tnc_cfg.sabm_dedup_ms));
+    spawn_tnc_task_with_dedup(serial, tnc_cfg, dedup)
+}
+
+fn spawn_tnc_task_with_dedup(
+    serial: SerialConfig,
+    tnc_cfg: TncConfig,
+    dedup: sabm_dedup::SabmDedup,
+) -> (TncChannels, tokio::task::JoinHandle<()>) {
     let (event_tx, event_rx) = mpsc::channel::<TncEvent>(256);
     // The session layer queues application packets independently of the
     // transport worker and releases them as AX.25 acknowledgements arrive.
@@ -356,6 +365,7 @@ pub fn spawn_tnc_task(
             event_tx,
             driver_cmd_tx,
             driver_event_rx,
+            dedup,
         )
         .await;
         if let Err(err) = driver_join.await {
@@ -377,14 +387,26 @@ struct LiveDriver {
 pub struct RadioLink {
     rt: Handle,
     live: Arc<Mutex<Option<LiveDriver>>>,
+    dedup: sabm_dedup::SabmDedup,
 }
 
 impl RadioLink {
     pub fn new(rt: Handle) -> Self {
+        Self::with_config(rt, &TncConfig::default())
+    }
+
+    pub fn with_config(rt: Handle, config: &TncConfig) -> Self {
         Self {
             rt,
             live: Arc::new(Mutex::new(None)),
+            dedup: sabm_dedup::SabmDedup::new(std::time::Duration::from_millis(
+                config.sabm_dedup_ms,
+            )),
         }
+    }
+
+    pub(crate) fn sabm_dedup(&self) -> sabm_dedup::SabmDedup {
+        self.dedup.clone()
     }
 
     pub fn is_open(&self) -> bool {
@@ -410,7 +432,7 @@ impl RadioLink {
             return (events, cmd_tx);
         }
         let _guard = self.rt.enter();
-        let (channels, join) = spawn_tnc_task(serial, tnc_cfg);
+        let (channels, join) = spawn_tnc_task_with_dedup(serial, tnc_cfg, self.dedup.clone());
         let shutdown = channels.commands.clone();
         if let Ok(mut slot) = self.live.lock() {
             *slot = Some(LiveDriver { shutdown, join });

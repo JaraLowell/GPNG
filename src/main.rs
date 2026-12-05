@@ -75,7 +75,7 @@ fn main() -> Result<()> {
         .build()
         .context("tokio runtime")?;
 
-    let radio = RadioLink::new(rt.handle().clone());
+    let radio = RadioLink::with_config(rt.handle().clone(), &cfg.tnc);
     let ui_result = if tui {
         let mut tnc = cfg.tnc.clone();
         tnc.runtime_log_dir = cfg.paths.log_dir.clone();

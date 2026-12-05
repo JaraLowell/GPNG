@@ -465,16 +465,35 @@ filter still applies to decoded frames; `M IUSC` lists all supported classes,
 also while connected. Undecodable AX.25 packets appear as system-coloured raw
 hex diagnostics with their port. GUI system messages have a local-time
 `gp HH:MM` prefix and are not saved in pad history. Malformed KISS escapes
-produce warnings rather than silently disappearing. The terminal UI also lists
+produce warnings rather than silently disappearing. An escaped KISS frame over
+8194 bytes closes the link rather than allowing an unbounded receive buffer.
+The terminal UI also lists
 RX and TX on its monitor, not on pads selected by radio port. Monitor history
 remains bounded.
 
 A KISS circuit is the exact **radio port + local callsign/SSID + remote
-callsign/SSID**. Terminal channel numbers are separate. A reply from another
-SSID is not a redirect; unmatched traffic cannot update another link's state.
+callsign/SSID**. Terminal channel numbers are separate. A pending connection
+can accept a UA from another SSID of the requested station; once connected,
+unmatched traffic cannot update another link's state.
 Different peers can share our callsign, and the same pair can use different
 radio ports independently. An additional outgoing circuit on the same port
 may select an unused local source SSID, but never changes the remote endpoint.
+The first incoming SABM for a source/destination pair wins across radio ports
+and iNet. During `sabm_dedup_ms` (default 2000 ms) copies on other paths are
+ignored; retries on the winning path receive another UA without restarting the
+window. Set it to 0 to disable this filter and restart GPNG after changes.
+After the window, an incoming SABM on another KISS radio is treated as a new circuit:
+the next free channel gets a distinct local SSID, including in the UA sent on
+that radio. A same-radio SABM retry before peer traffic reuses its handshake.
+Peers must accept a UA from that changed SSID for the additional circuit to
+connect. The window is a heuristic: a delayed duplicate may look like a new
+connection, and a genuine second connection within the window may be ignored.
+On WA8DED, the TNC owns the on-air handshake and may already have sent UA;
+GPNG disconnects a detected duplicate after its connection status arrives.
+GPNG can assign a distinct internal channel identity but does not change the call the TNC used.
+The radio and iNet session services exchange known channel identities through
+the UI; simultaneous connections from different pairs can still race for a channel
+before that update.
 
 Configure radio ports in `[tnc]` and restart the radio connection:
 

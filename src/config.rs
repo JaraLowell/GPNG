@@ -1564,11 +1564,7 @@ pub const BUFFER_STEPS: [u32; 6] = [128, 256, 512, 1024, 2048, 4096];
 pub fn nearest_buffer_step(value: u32) -> u32 {
     BUFFER_STEPS
         .into_iter()
-        .min_by(|a, b| {
-            a.abs_diff(value)
-                .cmp(&b.abs_diff(value))
-                .then(b.cmp(a))
-        })
+        .min_by(|a, b| a.abs_diff(value).cmp(&b.abs_diff(value)).then(b.cmp(a)))
         .unwrap_or(128)
 }
 
@@ -1682,6 +1678,8 @@ impl Default for PathConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TncConfig {
+    /// Suppress duplicate incoming SABMs across radio and iNet paths (ms); 0 disables.
+    pub sabm_dedup_ms: u64,
     /// Legacy `TNCINI` rows (including the GP pseudo-command `DateTime`).
     pub init: Vec<String>,
     /// Legacy `TNCDEI` rows.
@@ -1793,6 +1791,7 @@ pub struct TncLink {
 impl Default for TncConfig {
     fn default() -> Self {
         Self {
+            sabm_dedup_ms: 2000,
             init: vec!["DateTime".into(), "@V0".into(), "K 2".into(), "M %M".into()],
             deinit: vec!["MN".into(), "U1Away!".into(), "K2".into(), "JHOST0".into()],
             dos_shell: vec!["MN".into()],
@@ -3241,4 +3240,3 @@ fn parse_u8_list(value: &str, key: &str) -> Result<Vec<u8>, String> {
         })
         .collect()
 }
-

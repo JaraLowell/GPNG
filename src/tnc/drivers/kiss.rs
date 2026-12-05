@@ -314,6 +314,9 @@ fn run_link(
                         WireFail::NotKiss => {
                             format!("{label} is not a KISS modem — serial closed")
                         }
+                        WireFail::FrameTooLong => {
+                            format!("{label} KISS frame exceeds receive limit — link closed")
+                        }
                     };
                     return super::super::reconnect::Attempt::Again(TncError::Protocol(reason));
                 }
@@ -712,6 +715,8 @@ fn publish_kiss_timing_banner(
 
 /// Max unframed text kept while waiting for a line terminator.
 const MAX_TEXT_PENDING: usize = 1024;
+/// Bound the escaped KISS frame, including its type byte, before decoding.
+const MAX_KISS_RAW: usize = 2 * (4096 + 1);
 /// Printable command text with no AX.25 frame: the baud is likely right,
 /// and whatever is on the port is not speaking KISS.
 const TEXT_LIMIT: usize = 48;
@@ -739,6 +744,7 @@ impl Default for Sense {
 enum WireFail {
     Baud,
     NotKiss,
+    FrameTooLong,
 }
 
 fn readable_text(line: &[u8]) -> bool {
@@ -855,9 +861,15 @@ fn drain_kiss_frames(
             return None;
         }
         let Some(end) = stream[1..].iter().position(|&b| b == FEND) else {
+            if stream.len() - 1 > MAX_KISS_RAW {
+                return Some(WireFail::FrameTooLong);
+            }
             return None;
         };
         let end = end + 1;
+        if end - 1 > MAX_KISS_RAW {
+            return Some(WireFail::FrameTooLong);
+        }
         let raw = stream[1..end].to_vec();
         stream.drain(..end);
 
@@ -918,7 +930,7 @@ fn unescape_kiss(raw: &[u8]) -> Result<Option<(u8, Vec<u8>)>, &'static str> {
 
 #[cfg(test)]
 mod wire_tests {
-    use super::{drain_kiss_frames, Sense, WireFail, FEND};
+    use super::{drain_kiss_frames, Sense, WireFail, FEND, MAX_KISS_RAW};
 
     fn sink() -> tokio::sync::mpsc::Sender<crate::tnc::TncEvent> {
         tokio::sync::mpsc::channel(4).0
@@ -962,6 +974,34 @@ mod wire_tests {
         let mut sense = Sense::default();
         assert!(drain_kiss_frames(&mut stream, &sink(), &mut sense).is_none());
         assert!(sense.proved);
+    }
+
+    #[test]
+    fn oversized_kiss_frames_close_the_link_before_decode() {
+        for terminated in [false, true] {
+            let mut stream = vec![FEND];
+            stream.extend(std::iter::repeat(0x41).take(MAX_KISS_RAW + 1));
+            if terminated {
+                stream.push(FEND);
+            }
+            assert!(matches!(
+                drain_kiss_frames(&mut stream, &sink(), &mut Sense::default()),
+                Some(WireFail::FrameTooLong)
+            ));
+        }
+    }
+
+    #[test]
+    fn incomplete_frame_at_limit_waits_for_more_data() {
+        let mut stream = vec![FEND];
+        stream.extend(std::iter::repeat(0x41).take(MAX_KISS_RAW));
+        let mut sense = Sense::default();
+        assert!(drain_kiss_frames(&mut stream, &sink(), &mut sense).is_none());
+        stream.push(0x41);
+        assert!(matches!(
+            drain_kiss_frames(&mut stream, &sink(), &mut sense),
+            Some(WireFail::FrameTooLong)
+        ));
     }
 }
 

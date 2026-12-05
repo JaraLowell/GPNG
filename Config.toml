@@ -119,6 +119,9 @@ log_dir = "data/LOG"
 spy_dir = "data/SPY"
 
 [tnc]
+# Ignore duplicate incoming SABMs across radio/iNet paths for this many ms.
+# 0 disables deduplication; restart GPNG after changing it.
+sabm_dedup_ms = 2000
 # Legacy: TNCINI / TNCDEI / TNCDOS — WA8DED / TFPCX hostmode command strings.
 # "DateTime" is a GP pseudo-command that syncs the TNC clock from the host.
 # KISS does not read this list. After enter-KISS it sends data/KISS.INI

@@ -707,6 +707,7 @@ pub fn run(
                     port: app.cfg.tnc.channel_port(channel),
                     local: app.cfg.mycall_for_slot(channel).into(),
                     elsewhere: false,
+                    peer: None,
                 })
                 .collect(),
         )))

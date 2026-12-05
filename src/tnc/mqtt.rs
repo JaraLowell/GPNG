@@ -229,7 +229,7 @@ fn mac_platform_uuid() -> Option<String> {
 }
 
 /// `/etc/machine-id` is 32 hex digits. A dashed UUID is accepted too.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn parse_machine_id(text: &str) -> Option<String> {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     if is_node_uuid(line) {
@@ -249,7 +249,7 @@ fn parse_machine_id(text: &str) -> Option<String> {
     None
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn parse_platform_uuid(text: &str) -> Option<String> {
     for line in text.lines() {
         let Some((_, rest)) = line.split_once("IOPlatformUUID") else {
@@ -350,13 +350,6 @@ fn station_is(ours: &[String], call: &str) -> bool {
     !base.is_empty() && ours.iter().any(|c| base_call(c) == base)
 }
 
-fn dest_is_foreign(raw: &[u8], ours: &[String]) -> bool {
-    let Some(frame) = ax25::parse_frame(raw) else {
-        return false;
-    };
-    !station_is(ours, &frame.src) && !station_is(ours, &frame.dest)
-}
-
 /// AX.25 from a local radio that should be published, when `dest_on_mqtt`.
 ///
 /// A direct frame is copied as-is. A frame that still has to pass through our
@@ -366,7 +359,7 @@ pub fn relay_toward_mqtt(raw: &[u8], ours: &[String], dest_on_mqtt: bool) -> Opt
         return None;
     }
     let frame = ax25::parse_frame(raw)?;
-    if !dest_is_foreign(raw, ours) {
+    if station_is(ours, &frame.src) || station_is(ours, &frame.dest) {
         return None;
     }
     if frame.path_complete() {
@@ -624,9 +617,29 @@ pub fn start_link(
     mpsc::Receiver<MqttEvt>,
     tokio::task::JoinHandle<()>,
 ) {
+    start_link_with_dedup(
+        rt,
+        cfg,
+        call,
+        calls,
+        super::sabm_dedup::SabmDedup::new(Duration::from_secs(2)),
+    )
+}
+
+pub(crate) fn start_link_with_dedup(
+    rt: &tokio::runtime::Handle,
+    cfg: MqttConfig,
+    call: String,
+    calls: Vec<String>,
+    dedup: super::sabm_dedup::SabmDedup,
+) -> (
+    mpsc::Sender<MqttCmd>,
+    mpsc::Receiver<MqttEvt>,
+    tokio::task::JoinHandle<()>,
+) {
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     let (evt_tx, evt_rx) = mpsc::channel(256);
-    let join = rt.spawn(run(cfg, call, calls, cmd_rx, evt_tx));
+    let join = rt.spawn(run(cfg, call, calls, cmd_rx, evt_tx, dedup));
     (cmd_tx, evt_rx, join)
 }
 
@@ -636,6 +649,7 @@ async fn run(
     mut our_calls: Vec<String>,
     mut commands: mpsc::Receiver<MqttCmd>,
     events: mpsc::Sender<MqttEvt>,
+    dedup: super::sabm_dedup::SabmDedup,
 ) {
     let mount_call = topic_call(&call);
     if mount_call.is_empty() {
@@ -676,7 +690,8 @@ async fn run(
     ));
 
     let (client, mut eventloop) = AsyncClient::new(opts, 64);
-    let mut sessions = KissSessions::new(Settings::default());
+    let mut sessions =
+        KissSessions::with_dedup(Settings::default(), dedup, super::sabm_dedup::Owner::Inet);
     let mut stations: BTreeMap<String, Heard> = BTreeMap::new();
     // Last time we told the UI this id is online. Often enough to refresh
     // last-seen, not on every frame.
@@ -930,12 +945,7 @@ fn on_publish(
     }
     match leaf {
         TopicLeaf::Callsign => {
-            if note_name(
-                stations,
-                &node,
-                &country,
-                &String::from_utf8_lossy(payload),
-            ) {
+            if note_name(stations, &node, &country, &String::from_utf8_lossy(payload)) {
                 let _ = events.try_send(MqttEvt::Stations(station_list(stations)));
             }
         }
@@ -1009,4 +1019,3 @@ fn dispatch(
         }
     }
 }
-

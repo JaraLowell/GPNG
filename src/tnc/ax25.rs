@@ -792,7 +792,7 @@ fn build_ui_hops(dest: &str, src: &str, via: &[(&str, bool)], info: &[u8]) -> Ve
 /// and return the frame to retransmit. Source, destination, and order stay.
 /// `None` when it is not our turn.
 pub fn repeat_if_ours(payload: &[u8], ours: &[String]) -> Option<Vec<u8>> {
-    let mut frame = LibFrame::from_bytes(payload).ok()?;
+    let mut frame = decode_frame(payload)?;
     let idx = frame.route.iter().position(|hop| !hop.has_repeated)?;
     let call = frame.route[idx].repeater.to_string();
     if !ours.iter().any(|c| c.eq_ignore_ascii_case(&call)) {
@@ -1008,7 +1008,7 @@ pub fn classify_rej(vs_next: u8, rej_nr: u8) -> RecvRej {
 
 /// Decode a KISS payload (AX.25 without FCS).
 pub fn parse_frame(payload: &[u8]) -> Option<Ax25Frame> {
-    let f = LibFrame::from_bytes(payload).ok()?;
+    let f = decode_frame(payload)?;
     let (kind, ns, nr, poll, info) = classify(&f.content);
     let command = !matches!(f.command_or_response, Some(CommandResponse::Response));
     Some(Ax25Frame {
@@ -1023,5 +1023,38 @@ pub fn parse_frame(payload: &[u8]) -> Option<Ax25Frame> {
         command,
         info,
     })
+}
+
+fn decode_frame(payload: &[u8]) -> Option<LibFrame> {
+    let frame = LibFrame::from_bytes(payload).ok()?;
+    if frame.route.len() > AX25_VIA_CAP
+        || std::iter::once(&frame.destination)
+            .chain(std::iter::once(&frame.source))
+            .chain(frame.route.iter().map(|hop| &hop.repeater))
+            .any(|address| crate::config::normalize_mycall(&address.to_string()).is_err())
+    {
+        return None;
+    }
+    Some(frame)
+}
+
+#[cfg(test)]
+mod address_validation_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_addresses_are_not_parsed_or_repeated() {
+        let mut frame = build_ui("APRS", "NL0MSK", &["WIDE1-1"], b"test");
+        frame[7..13].fill(b' ' << 1);
+        assert!(parse_frame(&frame).is_none());
+        assert!(repeat_if_ours(&frame, &["WIDE1-1".into()]).is_none());
+    }
+
+    #[test]
+    fn excessive_digipeater_paths_are_rejected() {
+        let frame = build_ui("APRS", "NL0MSK", &["WIDE1-1"; 9], b"test");
+        assert!(parse_frame(&frame).is_none());
+        assert!(repeat_if_ours(&frame, &["WIDE1-1".into()]).is_none());
+    }
 }
 

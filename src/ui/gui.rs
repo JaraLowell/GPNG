@@ -1744,6 +1744,7 @@ impl GpGuiApp {
                 port: self.radio_port_for_channel(channel),
                 local: self.effective_mycall(channel),
                 elsewhere: self.channel_on_mqtt(channel),
+                peer: self.channel_other_call(channel),
             })
             .collect();
         let ok = self.send_radio_session(SessionCommand::Configure(configs));
@@ -14494,6 +14495,7 @@ impl GpGuiApp {
                 port: MQTT_PORT,
                 local: self.effective_mycall(channel),
                 elsewhere: self.channel_radio_busy(channel),
+                peer: self.channel_other_call(channel),
             })
             .collect();
         let _ = tx.try_send(MqttCmd::Session(SessionCommand::Configure(configs)));
@@ -14749,11 +14751,12 @@ impl GpGuiApp {
             self.inet_note(InetFail::Fail.line());
             return;
         }
-        let (tx, rx, join) = mqtt::start_link(
+        let (tx, rx, join) = mqtt::start_link_with_dedup(
             &self.rt,
             self.cfg.mqtt.clone(),
             call.clone(),
             self.own_air_calls(),
+            self.radio.sabm_dedup(),
         );
         self.mqtt_cmd = Some(tx);
         self.mqtt_events = rx;

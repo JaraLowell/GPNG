@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::ax25::{self, Ax25Frame, Ax25FrameType};
+use super::sabm_dedup::{Accepted, Owner, SabmDedup};
 use super::{buffers_from_tx, BufferReport, TxSnap};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +18,8 @@ pub struct ChannelConfig {
     /// Already in use on another path (radio vs iNET). The callsign stays
     /// attached: an incoming call is not moved onto a different callsign.
     pub elsewhere: bool,
+    /// Peer using this channel on another session service, if known.
+    pub peer: Option<String>,
 }
 
 /// First channel that answers as `local` and is not already taken.
@@ -530,16 +533,25 @@ pub(super) struct KissSessions {
     /// Connect dialog named this radio for `(local, remote)`. Not moved
     /// when that station is also heard on another radio.
     pins: BTreeMap<(String, String), u8>,
+    dedup: SabmDedup,
+    owner: Owner,
 }
 
 impl KissSessions {
+    #[cfg(test)]
     pub fn new(settings: Settings) -> Self {
+        Self::with_dedup(settings, SabmDedup::default(), Owner::Radio)
+    }
+
+    pub fn with_dedup(settings: Settings, dedup: SabmDedup, owner: Owner) -> Self {
         Self {
             configs: BTreeMap::new(),
             links: BTreeMap::new(),
             settings,
             any_kiss_port: false,
             pins: BTreeMap::new(),
+            dedup,
+            owner,
         }
     }
 
@@ -738,22 +750,24 @@ impl KissSessions {
                 } else {
                     if self.find(config.port, &config.local, &remote).is_some() {
                         return Err(
-                            "this exact radio port and callsign pair is already in use".into(),
+                            "this exact radio port and callsign pair is already in use".into()
                         );
                     }
                     let mut link = Link::new(config.clone(), remote.clone(), via.clone(), now);
-                    let local = via.is_empty().then(|| {
-                        self.configs
-                            .values()
-                            .find(|c| {
-                                c.channel != channel
-                                    && c.port == config.port
-                                    && c.local == remote
-                                    && !self.links.contains_key(&c.channel)
-                            })
-                            .cloned()
-                    })
-                    .flatten();
+                    let local = via
+                        .is_empty()
+                        .then(|| {
+                            self.configs
+                                .values()
+                                .find(|c| {
+                                    c.channel != channel
+                                        && c.port == config.port
+                                        && c.local == remote
+                                        && !self.links.contains_key(&c.channel)
+                                })
+                                .cloned()
+                        })
+                        .flatten();
                     if let Some(answer) = local {
                         let mut other =
                             Link::new(answer.clone(), config.local.clone(), Vec::new(), now);
@@ -840,10 +854,22 @@ impl KissSessions {
     }
 
     fn pair_circuits(&self) -> Vec<(String, String)> {
-        self.links
+        let mut circuits: Vec<_> = self
+            .links
             .values()
             .map(|link| (link.config.local.clone(), link.remote.clone()))
-            .collect()
+            .collect();
+        circuits.extend(self.configs.values().filter_map(|config| {
+            if config.elsewhere && !self.links.contains_key(&config.channel) {
+                config
+                    .peer
+                    .as_ref()
+                    .map(|peer| (config.local.clone(), peer.clone()))
+            } else {
+                None
+            }
+        }));
+        circuits
     }
 
     /// UA whose source SSID is not the call we sent SABM to. The called
@@ -858,7 +884,7 @@ impl KissSessions {
                 && link.config.local == frame.dest
                 && crate::cipher::base_call(&link.remote)
                     .eq_ignore_ascii_case(&crate::cipher::base_call(&frame.src)))
-                .then_some(ch)
+            .then_some(ch)
         })?;
         if let Some(link) = self.links.get_mut(&ch) {
             link.remote = frame.src.clone();
@@ -923,7 +949,27 @@ impl KissSessions {
         }
         let channel = self.find(port, &frame.dest, &frame.src);
         if frame.kind == Ax25FrameType::Sabm && frame.command {
+            let dedup = self.dedup.clone();
+            let mut dedup = match dedup.lock() {
+                Ok(guard) => guard,
+                Err(reason) => return vec![Action::Warning(reason.into())],
+            };
+            if let Some(accepted) = dedup.find(&frame.src, &frame.dest, now) {
+                if accepted.owner != self.owner || accepted.port != port {
+                    return out;
+                }
+                if let Some(link) = self.links.get(&accepted.channel) {
+                    reply_from(&frame, port, &link.config.local, &mut out);
+                    return out;
+                }
+                dedup.release(self.owner, port, accepted.channel);
+            }
             if let Some(ch) = self.open_handshake(port, &frame.dest, &frame.src) {
+                if !dedup.has_capacity() {
+                    reply(&frame, port, false, &mut out);
+                    out.push(Action::Warning("SABM deduplication table is full".into()));
+                    return out;
+                }
                 let link = self.links.get_mut(&ch).expect("open handshake");
                 let announce = link.state == State::Connecting;
                 let local = link.config.local.clone();
@@ -934,6 +980,16 @@ impl KissSessions {
                 if announce {
                     link.connected(true, &mut out);
                 }
+                dedup.record(
+                    &frame.src,
+                    &frame.dest,
+                    Accepted {
+                        owner: self.owner,
+                        port,
+                        channel: ch,
+                        at: now,
+                    },
+                );
                 return out;
             }
             if let Some(ch) = channel {
@@ -947,6 +1003,11 @@ impl KissSessions {
                 // the next SSID below.
             }
             if let Some(mut config) = self.incoming_config(port, &frame.dest) {
+                if !dedup.has_capacity() {
+                    reply(&frame, port, false, &mut out);
+                    out.push(Action::Warning("SABM deduplication table is full".into()));
+                    return out;
+                }
                 // The pair counts on every radio. The station being connected
                 // to answers the next one as the next SSID (`CALL-1`).
                 let circuits = self.pair_circuits();
@@ -973,6 +1034,16 @@ impl KissSessions {
                 reply_from(&frame, port, &config.local, &mut out);
                 link.connected(false, &mut out);
                 self.links.insert(config.channel, link);
+                dedup.record(
+                    &frame.src,
+                    &frame.dest,
+                    Accepted {
+                        owner: self.owner,
+                        port,
+                        channel: config.channel,
+                        at: now,
+                    },
+                );
             } else if self.owns(port, &frame.dest) {
                 reply(&frame, port, false, &mut out);
             }
@@ -1366,6 +1437,9 @@ pub(super) fn validate_configs(
             return Err("session channel must be nonzero and KISS radio port must be 0..15".into());
         }
         config.local = canonical_call(&config.local)?;
+        if let Some(peer) = &mut config.peer {
+            *peer = canonical_call(peer)?;
+        }
         let ch = config.channel;
         if result.insert(ch, config).is_some() {
             return Err(format!("duplicate session channel {ch}"));
@@ -1396,6 +1470,7 @@ mod port_tests {
                 port: 1,
                 local: "NL0MSK".into(),
                 elsewhere: false,
+                peer: None,
             }]),
             now,
         );
@@ -1410,10 +1485,9 @@ mod port_tests {
             },
             now,
         );
-        assert!(started.iter().any(|action| matches!(
-            action,
-            Action::Transmit { port: 1, .. }
-        )));
+        assert!(started
+            .iter()
+            .any(|action| matches!(action, Action::Transmit { port: 1, .. })));
         (sessions, now)
     }
 
@@ -1445,10 +1519,124 @@ mod port_tests {
         // No channel data and no DM. The copy is only a monitor line.
         assert!(sessions.receive(2, &rr, now).is_empty());
         let disc = sessions.command(SessionCommand::Disconnect { channel: 1 }, now);
-        assert!(disc.iter().any(|action| matches!(
-            action,
-            Action::Transmit { port: 1, .. }
-        )));
+        assert!(disc
+            .iter()
+            .any(|action| matches!(action, Action::Transmit { port: 1, .. })));
+    }
+
+    fn dedup_session(dedup: SabmDedup, owner: Owner, channel: u8, port: u8) -> KissSessions {
+        let mut sessions = KissSessions::with_dedup(Settings::default(), dedup, owner);
+        assert!(sessions
+            .command(
+                SessionCommand::Configure(vec![ChannelConfig {
+                    channel,
+                    port,
+                    local: "NL0MSK".into(),
+                    elsewhere: false,
+                    peer: None,
+                }]),
+                Instant::now()
+            )
+            .is_empty());
+        sessions
+    }
+
+    #[test]
+    fn simultaneous_radio_and_inet_accept_only_one_sabm() {
+        use std::sync::{Arc, Barrier};
+        let dedup = SabmDedup::new(Duration::from_secs(2));
+        let barrier = Arc::new(Barrier::new(2));
+        let now = Instant::now();
+        let workers: Vec<_> = [(Owner::Radio, 1, 0), (Owner::Inet, 2, 12)]
+            .into_iter()
+            .map(|(owner, channel, port)| {
+                let mut sessions = dedup_session(dedup.clone(), owner, channel, port);
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    sessions.receive(port, &ax25::build_sabm("NL0MSK", "NL1AS"), now)
+                })
+            })
+            .collect();
+        let results: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        assert_eq!(
+            results
+                .iter()
+                .filter(|actions| actions
+                    .iter()
+                    .any(|action| matches!(action, Action::Event(SessionEvent::Connected { .. }))))
+                .count(),
+            1
+        );
+        assert_eq!(
+            results.iter().filter(|actions| actions.is_empty()).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn sabm_window_preserves_retry_and_expires_from_first_acceptance() {
+        let dedup = SabmDedup::new(Duration::from_millis(2000));
+        let mut radio = dedup_session(dedup.clone(), Owner::Radio, 1, 0);
+        radio.listen_on_every_kiss_port();
+        let mut inet = dedup_session(dedup, Owner::Inet, 2, 12);
+        let now = Instant::now();
+        let sabm = ax25::build_sabm("NL0MSK", "NL1AS");
+        assert_eq!(connected_port(&radio.receive(0, &sabm, now)), Some(0));
+        assert!(radio.receive(1, &sabm, now).is_empty());
+        let _ = radio.receive(0, &ax25::build_rr("NL0MSK", "NL1AS", 0, true, true), now);
+        let retry = radio.receive(0, &sabm, now + Duration::from_millis(1999));
+        assert!(retry.iter().any(|a| matches!(a, Action::Transmit { .. })));
+        assert!(!retry
+            .iter()
+            .any(|a| matches!(a, Action::Event(SessionEvent::Connected { .. }))));
+        assert!(inet
+            .receive(12, &sabm, now + Duration::from_millis(1999))
+            .is_empty());
+        assert_eq!(
+            connected_port(&inet.receive(12, &sabm, now + Duration::from_millis(2000))),
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn rejected_sabm_does_not_reserve_and_zero_disables_filter() {
+        let dedup = SabmDedup::new(Duration::from_secs(2));
+        let mut empty = KissSessions::with_dedup(Settings::default(), dedup.clone(), Owner::Radio);
+        let mut inet = dedup_session(dedup, Owner::Inet, 2, 12);
+        let now = Instant::now();
+        let sabm = ax25::build_sabm("NL0MSK", "NL1AS");
+        let _ = empty.receive(0, &sabm, now);
+        assert_eq!(connected_port(&inet.receive(12, &sabm, now)), Some(12));
+
+        let dedup = SabmDedup::new(Duration::ZERO);
+        let mut radio = dedup_session(dedup.clone(), Owner::Radio, 1, 0);
+        let mut inet = dedup_session(dedup, Owner::Inet, 2, 12);
+        assert_eq!(connected_port(&radio.receive(0, &sabm, now)), Some(0));
+        assert_eq!(connected_port(&inet.receive(12, &sabm, now)), Some(12));
+    }
+
+    #[test]
+    fn dedup_distinguishes_peers_and_destinations() {
+        let dedup = SabmDedup::new(Duration::from_secs(2));
+        let now = Instant::now();
+        let mut state = dedup.lock().unwrap();
+        state.record(
+            "NL1AS",
+            "NL0MSK",
+            Accepted {
+                owner: Owner::Radio,
+                port: 0,
+                channel: 1,
+                at: now,
+            },
+        );
+        assert!(state.find("NL1AS", "NL0MSK", now).is_some());
+        assert!(state.find("NL2AS", "NL0MSK", now).is_none());
+        assert!(state.find("NL1AS", "NL0MSK-1", now).is_none());
     }
 
     #[test]
@@ -1463,12 +1651,14 @@ mod port_tests {
                     port: 1,
                     local: "NL0MSK".into(),
                     elsewhere: false,
+                    peer: None,
                 },
                 ChannelConfig {
                     channel: 2,
                     port: 1,
                     local: "NL0MSK".into(),
                     elsewhere: false,
+                    peer: None,
                 },
             ]),
             now,
@@ -1498,6 +1688,59 @@ mod port_tests {
     }
 
     #[test]
+    fn four_radios_answer_the_same_pair_with_distinct_on_air_calls() {
+        let mut sessions = KissSessions::new(Settings::default());
+        sessions.listen_on_every_kiss_port();
+        let now = Instant::now();
+        let configs = (1..=4)
+            .map(|channel| ChannelConfig {
+                channel,
+                port: 1,
+                local: "NL0MSK".into(),
+                elsewhere: false,
+                peer: None,
+            })
+            .collect();
+        assert!(sessions
+            .command(SessionCommand::Configure(configs), now)
+            .is_empty());
+
+        let sabm = ax25::build_sabm("NL0MSK", "NL1AS");
+        for (channel, port) in (1..=4).zip([0, 1, 7, 11]) {
+            let actions = sessions.receive(port, &sabm, now);
+            let expected = if channel == 1 {
+                "NL0MSK".to_string()
+            } else {
+                format!("NL0MSK-{}", channel - 1)
+            };
+            assert!(actions.iter().any(|action| matches!(
+                action,
+                Action::Event(SessionEvent::Connected { channel: ch, port: radio, local, remote, .. })
+                    if *ch == channel && *radio == port && local == &expected && remote == "NL1AS"
+            )), "{actions:?}");
+            assert!(
+                actions.iter().any(|action| match action {
+                    Action::Transmit { port: radio, frame } => {
+                        *radio == port
+                            && ax25::parse_frame(frame).is_some_and(|reply| {
+                                reply.kind == Ax25FrameType::Ua
+                                    && reply.src == expected
+                                    && reply.dest == "NL1AS"
+                            })
+                    }
+                    _ => false,
+                }),
+                "{actions:?}"
+            );
+            let retry = sessions.receive(port, &sabm, now);
+            assert!(!retry
+                .iter()
+                .any(|action| matches!(action, Action::Event(SessionEvent::Connected { .. }))));
+        }
+        assert_eq!(sessions.held_channels(), (1..=4).collect());
+    }
+
+    #[test]
     fn repeated_sabm_stays_on_the_channel_until_the_link_is_up() {
         let mut sessions = KissSessions::new(Settings::default());
         sessions.listen_on_every_kiss_port();
@@ -1509,12 +1752,14 @@ mod port_tests {
                     port: 1,
                     local: "NL0MSK".into(),
                     elsewhere: false,
+                    peer: None,
                 },
                 ChannelConfig {
                     channel: 2,
                     port: 1,
                     local: "NL0MSK".into(),
                     elsewhere: false,
+                    peer: None,
                 },
             ]),
             now,
@@ -1527,13 +1772,14 @@ mod port_tests {
         )));
         let retry = sessions.receive(1, &ax25::build_sabm("NL0MSK", "NL1AS"), now);
         assert!(
-            retry.iter().all(|action| !matches!(
-                action,
-                Action::Event(SessionEvent::Connected { .. })
-            )),
+            retry
+                .iter()
+                .all(|action| !matches!(action, Action::Event(SessionEvent::Connected { .. }))),
             "a SABM retry must not open another channel"
         );
-        assert!(retry.iter().any(|action| matches!(action, Action::Transmit { .. })));
+        assert!(retry
+            .iter()
+            .any(|action| matches!(action, Action::Transmit { .. })));
         assert!(sessions.links.get(&2).is_none());
         let rr = ax25::build_rr("NL0MSK", "NL1AS", 0, true, true);
         let _ = sessions.receive(1, &rr, now);
@@ -1560,6 +1806,7 @@ mod port_tests {
                 port: if channel == 10 { 2 } else { 1 },
                 local: "NL0MSK".into(),
                 elsewhere: false,
+                peer: None,
             })
             .collect();
         assert!(sessions
@@ -1575,10 +1822,9 @@ mod port_tests {
             },
             now,
         );
-        assert!(started.iter().any(|action| matches!(
-            action,
-            Action::Transmit { port: 1, .. }
-        )));
+        assert!(started
+            .iter()
+            .any(|action| matches!(action, Action::Transmit { port: 1, .. })));
         let _ = sessions.receive(1, &ax25::build_ua("NL0MSK", "NL1AS", true), now);
 
         let actions = sessions.command(
@@ -1629,6 +1875,7 @@ mod port_tests {
                 port: 2,
                 local: "NL0MSK".into(),
                 elsewhere: false,
+                peer: None,
             })
             .collect();
         assert!(sessions
@@ -1697,7 +1944,10 @@ mod ssid_tests {
 
     #[test]
     fn repeated_pair_steps_ssid_and_bbs_keeps_dash_10() {
-        assert_eq!(air_call_for_pair("NL0MSK", "NL1ACC", &[]).as_deref(), Some("NL0MSK"));
+        assert_eq!(
+            air_call_for_pair("NL0MSK", "NL1ACC", &[]).as_deref(),
+            Some("NL0MSK")
+        );
         let first = [("NL0MSK", "NL1ACC")];
         assert_eq!(
             air_call_for_pair("NL0MSK", "NL1ACC", &first).as_deref(),

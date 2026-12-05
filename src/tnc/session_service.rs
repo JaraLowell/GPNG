@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 
 use crate::config::{HostProtocol, TncConfig};
 
+use super::sabm_dedup::{Accepted, Owner, SabmDedup};
 use super::session::{
     air_call_for_pair, canonical_call, command_channel, same_endpoint, steer, validate_configs,
     validate_via, Action, ChannelConfig, KissSessions, SessionCommand, SessionEvent, Settings,
@@ -23,10 +24,12 @@ pub(super) async fn run(
     events: mpsc::Sender<TncEvent>,
     driver_commands: mpsc::Sender<TncCommand>,
     mut driver_events: mpsc::Receiver<TncEvent>,
+    dedup: SabmDedup,
 ) {
     let modem = Modem::from_config(&config);
     let mut sessions = if modem.runs_kiss() {
-        let mut sessions = KissSessions::new(Settings::from_config(&config));
+        let mut sessions =
+            KissSessions::with_dedup(Settings::from_config(&config), dedup.clone(), Owner::Radio);
         if modem.is_switch() {
             sessions.listen_on_every_kiss_port();
         }
@@ -34,7 +37,10 @@ pub(super) async fn run(
     } else {
         None
     };
-    let mut host = HostSessions::default();
+    let mut host = HostSessions {
+        dedup,
+        ..HostSessions::default()
+    };
     let mut timer = tokio::time::interval(Duration::from_millis(20));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_buffers = None;
@@ -486,6 +492,7 @@ async fn apply_session(
 
 #[derive(Default)]
 struct HostSessions {
+    dedup: SabmDedup,
     configs: BTreeMap<u8, ChannelConfig>,
     pending: BTreeMap<u8, (String, Vec<String>)>,
     connected: BTreeMap<u8, String>,
@@ -681,11 +688,25 @@ impl HostSessions {
             if channel == except {
                 continue;
             }
-            let Some(local) = self.configs.get(&channel).map(|config| config.local.clone()) else {
+            let Some(local) = self
+                .configs
+                .get(&channel)
+                .map(|config| config.local.clone())
+            else {
                 continue;
             };
             circuits.push((local, remote.clone()));
         }
+        circuits.extend(self.configs.values().filter_map(|config| {
+            if config.channel != except && config.elsewhere && !self.holds(config.channel) {
+                config
+                    .peer
+                    .as_ref()
+                    .map(|peer| (config.local.clone(), peer.clone()))
+            } else {
+                None
+            }
+        }));
         circuits
     }
 
@@ -716,9 +737,8 @@ impl HostSessions {
                     && self.tnc_of_ui.contains_key(&c.channel)
             })
             .filter_map(|c| {
-                self.tnc_for(c.channel).map(|tnc| {
-                    host_frame(tnc, format!("I {}", c.local).into_bytes())
-                })
+                self.tnc_for(c.channel)
+                    .map(|tnc| host_frame(tnc, format!("I {}", c.local).into_bytes()))
             })
             .collect()
     }
@@ -1037,6 +1057,52 @@ impl HostSessions {
                         .get(&tnc)
                         .cloned()
                         .unwrap_or_else(|| self.configs[&channel].local.clone());
+                    let dedup = self.dedup.clone();
+                    let mut dedup = match dedup.lock() {
+                        Ok(guard) => guard,
+                        Err(reason) => {
+                            self.tnc_of_ui.remove(&channel);
+                            return (
+                                None,
+                                vec![
+                                    Action::HostCommand {
+                                        channel: tnc,
+                                        data: b"D".to_vec(),
+                                    },
+                                    Action::Warning(reason.into()),
+                                ],
+                            );
+                        }
+                    };
+                    let now = Instant::now();
+                    if dedup.find(&remote, &pool, now).is_some() {
+                        self.tnc_of_ui.remove(&channel);
+                        return (
+                            None,
+                            vec![
+                                Action::HostCommand {
+                                    channel: tnc,
+                                    data: b"D".to_vec(),
+                                },
+                                Action::Warning(format!(
+                                    "duplicate incoming connection from {remote} on hostmode port"
+                                )),
+                            ],
+                        );
+                    }
+                    if !dedup.has_capacity() {
+                        self.tnc_of_ui.remove(&channel);
+                        return (
+                            None,
+                            vec![
+                                Action::HostCommand {
+                                    channel: tnc,
+                                    data: b"D".to_vec(),
+                                },
+                                Action::Warning("SABM deduplication table is full".into()),
+                            ],
+                        );
+                    }
                     let circuits = self.pair_circuits(channel);
                     let refs: Vec<(&str, &str)> = circuits
                         .iter()
@@ -1056,11 +1122,20 @@ impl HostSessions {
                         );
                     };
                     if local != pool {
-                        self.call_on_tnc.insert(tnc, local.clone());
                         if let Some(config) = self.configs.get_mut(&channel) {
                             config.local = local;
                         }
                     }
+                    dedup.record(
+                        &remote,
+                        &pool,
+                        Accepted {
+                            owner: Owner::Host,
+                            port: self.configs[&channel].port,
+                            channel,
+                            at: now,
+                        },
+                    );
                 }
                 let via = self
                     .pending
@@ -1069,11 +1144,7 @@ impl HostSessions {
                     .unwrap_or_default();
                 self.connected.insert(channel, remote.clone());
                 let config = &self.configs[&channel];
-                let local = self
-                    .call_on_tnc
-                    .get(&tnc)
-                    .cloned()
-                    .unwrap_or_else(|| config.local.clone());
+                let local = config.local.clone();
                 return (
                     None,
                     vec![Action::Event(SessionEvent::Connected {
@@ -1186,12 +1257,63 @@ mod channel_map {
     const WA8DED: u8 = 3;
     const INET: u8 = 12;
 
+    #[test]
+    fn hostmode_duplicate_is_disconnected_after_radio_accepts() {
+        let mut desk = Desk::new();
+        let dedup = super::SabmDedup::new(std::time::Duration::from_secs(2));
+        desk.kiss =
+            KissSessions::with_dedup(Settings::default(), dedup.clone(), super::Owner::Radio);
+        desk.kiss.listen_on_every_kiss_port();
+        desk.host.dedup = dedup;
+        desk.configure();
+        let modem = desk.modem_for("NL0MSK");
+        let accepted =
+            desk.kiss
+                .receive(KISS, &ax25::build_sabm("NL0MSK", "NL1AS"), Instant::now());
+        assert!(accepted
+            .iter()
+            .any(|a| matches!(a, Action::Event(SessionEvent::Connected { .. }))));
+        let (_, duplicate) = desk.host.event(TncEvent::HostFrame {
+            channel: modem,
+            code: HostCode::LinkStatus,
+            payload: b"CONNECTED TO NL1AS".to_vec(),
+        });
+        assert!(duplicate.iter().any(|a| matches!(a, Action::HostCommand { channel, data } if *channel == modem && data == b"D")));
+        assert!(!duplicate
+            .iter()
+            .any(|a| matches!(a, Action::Event(SessionEvent::Connected { .. }))));
+    }
+
+    #[test]
+    fn hostmode_first_suppresses_inet_duplicate() {
+        let mut desk = Desk::new();
+        let dedup = super::SabmDedup::new(std::time::Duration::from_secs(2));
+        desk.inet =
+            KissSessions::with_dedup(Settings::default(), dedup.clone(), super::Owner::Inet);
+        desk.host.dedup = dedup;
+        desk.configure();
+        let modem = desk.modem_for("NL0MSK");
+        let (_, accepted) = desk.host.event(TncEvent::HostFrame {
+            channel: modem,
+            code: HostCode::LinkStatus,
+            payload: b"CONNECTED TO NL1AS".to_vec(),
+        });
+        assert!(accepted
+            .iter()
+            .any(|a| matches!(a, Action::Event(SessionEvent::Connected { .. }))));
+        let duplicate =
+            desk.inet
+                .receive(INET, &ax25::build_sabm("NL0MSK", "NL1AS"), Instant::now());
+        assert!(duplicate.is_empty());
+    }
+
     struct Desk {
         kiss: KissSessions,
         host: HostSessions,
         inet: KissSessions,
         up: BTreeMap<u8, u8>,
         local: BTreeMap<u8, String>,
+        peer: BTreeMap<u8, String>,
         pool: BTreeMap<u8, String>,
     }
 
@@ -1210,6 +1332,7 @@ mod channel_map {
                 inet: KissSessions::new(Settings::default()),
                 up: BTreeMap::new(),
                 local: pool.clone(),
+                peer: BTreeMap::new(),
                 pool,
             };
             let mut desk = desk;
@@ -1229,18 +1352,19 @@ mod channel_map {
                         .unwrap_or(KISS),
                     local: self.local[&channel].clone(),
                     elsewhere: self.up.get(&channel) == Some(&INET),
+                    peer: self.peer.get(&channel).cloned(),
                 })
                 .collect();
             let kiss_holds = self.kiss.held_channels();
             let host_holds = self.host.held_channels();
-            let (kiss, host) =
-                share_switch_channels(WA8DED, &radio, &kiss_holds, &host_holds);
-            let actions = self.kiss.command(SessionCommand::Configure(kiss), Instant::now());
+            let (kiss, host) = share_switch_channels(WA8DED, &radio, &kiss_holds, &host_holds);
+            let actions = self
+                .kiss
+                .command(SessionCommand::Configure(kiss), Instant::now());
             assert!(
-                !actions.iter().any(|action| matches!(
-                    action,
-                    Action::Event(SessionEvent::Error { .. })
-                )),
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, Action::Event(SessionEvent::Error { .. }))),
                 "kiss configure: {actions:?}"
             );
             self.host.allowed_port = WA8DED;
@@ -1253,14 +1377,16 @@ mod channel_map {
                     port: INET,
                     local: self.local[&channel].clone(),
                     elsewhere: self.up.get(&channel).is_some_and(|port| *port != INET),
+                    peer: self.peer.get(&channel).cloned(),
                 })
                 .collect();
-            let actions = self.inet.command(SessionCommand::Configure(inet), Instant::now());
+            let actions = self
+                .inet
+                .command(SessionCommand::Configure(inet), Instant::now());
             assert!(
-                !actions.iter().any(|action| matches!(
-                    action,
-                    Action::Event(SessionEvent::Error { .. })
-                )),
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, Action::Event(SessionEvent::Error { .. }))),
                 "inet configure: {actions:?}"
             );
         }
@@ -1270,6 +1396,7 @@ mod channel_map {
                 channel,
                 port,
                 local,
+                remote,
                 ..
             } = event
             else {
@@ -1277,6 +1404,7 @@ mod channel_map {
             };
             self.up.insert(*channel, *port);
             self.local.insert(*channel, local.clone());
+            self.peer.insert(*channel, remote.clone());
             self.configure();
         }
 
@@ -1437,6 +1565,8 @@ mod channel_map {
         expect_link(&kiss, 2, KISS, "NL0MSK", "NL2ACC");
         let bay = desk.kiss_in(BAYCOM, "NL3ACC", "NL0MSK");
         expect_link(&bay, 3, BAYCOM, "NL0MSK", "NL3ACC");
+        let confirm = ax25::build_rr("NL0MSK", "NL2ACC", 0, true, true);
+        desk.kiss.receive(KISS, &confirm, Instant::now());
         // Same station, same KISS radio: the next GUI channel, and SSID -1.
         let again = desk.kiss_in(KISS, "NL2ACC", "NL0MSK");
         expect_link(&again, 4, KISS, "NL0MSK-1", "NL2ACC");
@@ -1454,9 +1584,14 @@ mod channel_map {
         assert_ne!(modem, 7);
         let (modem, bbs) = desk.host_in("NL5BBS", "NL0MSK-10");
         expect_link(&bbs, 10, WA8DED, "NL0MSK-10", "NL5BBS");
-        assert_ne!(modem, 10, "bbs stays gui channel 10, on a lower tnc channel");
+        assert_ne!(
+            modem, 10,
+            "bbs stays gui channel 10, on a lower tnc channel"
+        );
         assert_eq!(desk.pool[&10], "NL0MSK-10");
 
+        let confirm = ax25::build_rr("NL0MSK", "NL1ACC", 0, true, true);
+        desk.inet.receive(INET, &confirm, Instant::now());
         let inet_again = desk.inet_in("NL1ACC", "NL0MSK");
         expect_link(&inet_again, 8, INET, "NL0MSK-1", "NL1ACC");
         let last = desk.kiss_in(KISS, "NL8ACC", "NL0MSK");
@@ -1469,6 +1604,26 @@ mod channel_map {
     }
 
     #[test]
+    fn incoming_pair_uses_distinct_identities_across_inet_kiss_and_hostmode() {
+        let mut desk = Desk::new();
+        let inet = desk.inet_in("NL1ACC", "NL0MSK");
+        expect_link(&inet, 1, INET, "NL0MSK", "NL1ACC");
+
+        let kiss = desk.kiss_in(KISS, "NL1ACC", "NL0MSK");
+        expect_link(&kiss, 2, KISS, "NL0MSK-1", "NL1ACC");
+
+        let (hardware, host) = desk.host_in("NL1ACC", "NL0MSK");
+        expect_link(&host, 3, WA8DED, "NL0MSK-2", "NL1ACC");
+        assert_eq!(
+            desk.host.call_on_tnc.get(&hardware).map(String::as_str),
+            Some("NL0MSK")
+        );
+
+        let another = desk.kiss_in(BAYCOM, "NL1ACC", "NL0MSK");
+        expect_link(&another, 4, BAYCOM, "NL0MSK-3", "NL1ACC");
+    }
+
+    #[test]
     fn wa8ded_refuses_a_call_whose_gui_channels_are_on_other_radios() {
         let mut desk = Desk::new();
         for n in 1..=9 {
@@ -1476,7 +1631,11 @@ mod channel_map {
             expect_link(&event, n, KISS, "NL0MSK", &format!("N{n}ABC"));
         }
         let parked = desk.modem_for("NL0MSK");
-        assert!(desk.host.parked.contains(&parked), "map {}", desk.map_text());
+        assert!(
+            desk.host.parked.contains(&parked),
+            "map {}",
+            desk.map_text()
+        );
         let (passthrough, actions) = desk.host.event(TncEvent::HostFrame {
             channel: parked,
             code: HostCode::LinkStatus,
