@@ -279,25 +279,31 @@ fn send_kiss(
     let Some(frame) = ax25::parse_frame(data) else {
         return send_on_logical(tnc, plugins, events, channel, data.to_vec());
     };
-    // I, RR, DISC, UA and the other circuit frames already name their radio.
-    // The heard-station table must not move them when the other station is
-    // also heard on a second radio. SABM and UI still follow the pin or that table.
-    if stays_on_circuit(frame.kind) && kiss_ports.contains(&channel) {
+    // Our own circuit's I/UA/DISC stay on the radio the session named. Digipeated
+    // forwards (any H bit already set) must not: the inbound port is the wrong
+    // outbound radio when the next hop lives on another TFPCX modem
+    // (Lora → via us → 70cm, then UA/I back the other way).
+    if stays_on_circuit(frame.kind)
+        && kiss_ports.contains(&channel)
+        && !digipeater_forward(&frame)
+    {
         return send_on_logical(tnc, plugins, events, channel, data.to_vec());
     }
     // The connect window named this radio. It wins over the port we last
     // heard the station on, so a direct connect can leave on another radio.
-    if let Some(port) = hosts.pinned_port(&frame.src, &frame.dest) {
-        if kiss_ports.contains(&port) {
-            return send_on_logical(tnc, plugins, events, port, data.to_vec());
+    // Digipeated forwards still follow the heard table below.
+    if !digipeater_forward(&frame) {
+        if let Some(port) = hosts.pinned_port(&frame.src, &frame.dest) {
+            if kiss_ports.contains(&port) {
+                return send_on_logical(tnc, plugins, events, port, data.to_vec());
+            }
         }
     }
     if hosts.is_own(&frame.dest) && frame.via.is_empty() {
         return send_on_logical(tnc, plugins, events, channel, data.to_vec());
     }
-    // A digipeated frame must leave toward the station that has not repeated
-    // yet. The first via has often already repeated, and that radio is the
-    // one the frame just arrived on.
+    // Next uncleared via, or dest once every digi has repeated. That station's
+    // last-heard KISS port is the outbound radio.
     let route = hosts.route(&frame.dest, &frame.via, &frame.repeated, kiss_ports);
     let ports = match route {
         Route::Other(port) => {
@@ -337,6 +343,13 @@ fn stays_on_circuit(kind: ax25::Ax25FrameType) -> bool {
             | ax25::Ax25FrameType::Dm
             | ax25::Ax25FrameType::Frmr
     )
+}
+
+/// True after at least one digipeater has set its H bit. Session digipeat TX
+/// flips our hop then queues the frame on the *arrival* port; TFPCX must still
+/// aim the next hop / destination at the radio that station was heard on.
+fn digipeater_forward(frame: &ax25::Ax25Frame) -> bool {
+    frame.repeated.iter().any(|&hop| hop)
 }
 
 /// Beacon (and the mail line after it). Every listed KISS port gets a copy.
@@ -711,6 +724,65 @@ fn link_status(tnc: &TncConfig, slot: usize, link: &TncLink) -> String {
             "link {slot}: KISS {} at {} baud, {ports}",
             link.serial_port, link.baud
         )
+    }
+}
+
+#[cfg(test)]
+mod digipeat_route_tests {
+    use super::{digipeater_forward, stays_on_circuit};
+    use crate::tnc::ax25::{self, Ax25FrameType};
+    use crate::tnc::known_hosts::{KnownHosts, Route};
+
+    #[test]
+    fn digipeated_ua_is_not_locked_to_the_inbound_radio() {
+        assert!(stays_on_circuit(Ax25FrameType::Ua));
+        assert!(stays_on_circuit(Ax25FrameType::Info));
+        let clear = ax25::Ax25Frame {
+            dest: "NL6MSK".into(),
+            src: "NL1AS".into(),
+            via: vec!["NL0MSK".into()],
+            repeated: vec![false],
+            kind: Ax25FrameType::Ua,
+            ns: 0,
+            nr: 0,
+            poll: true,
+            command: false,
+            info: Vec::new(),
+        };
+        assert!(!digipeater_forward(&clear));
+        let forwarded = ax25::Ax25Frame {
+            repeated: vec![true],
+            ..clear
+        };
+        assert!(digipeater_forward(&forwarded));
+    }
+
+    #[test]
+    fn return_path_aims_at_the_origin_radio() {
+        let path = std::env::temp_dir().join(format!(
+            "gpng-tfpcx-hosts-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut hosts = KnownHosts::load(path.clone(), &["NL0MSK".into()]);
+        // SABM arrived on Lora (1); answer came on 70cm (2).
+        hosts.remember("NL6MSK", 1);
+        hosts.remember("NL1AS", 2);
+        let kiss = [1u8, 2];
+        // After we set our H bit, dest NL6MSK must leave on Lora — not 70cm.
+        match hosts.route("NL6MSK", &["NL0MSK".into()], &[true], &kiss) {
+            Route::Kiss(ports) => assert_eq!(ports, vec![1]),
+            other => panic!("expected Lora, got {other:?}"),
+        }
+        match hosts.route("NL1AS", &["NL0MSK".into()], &[true], &kiss) {
+            Route::Kiss(ports) => assert_eq!(ports, vec![2]),
+            other => panic!("expected 70cm, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }
 

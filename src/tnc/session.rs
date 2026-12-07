@@ -587,6 +587,14 @@ impl KissSessions {
         })
     }
 
+    /// Radio that already owns `(local, remote)`, including SSID variants of `local`.
+    fn circuit_port(&self, local: &str, remote: &str) -> Option<u8> {
+        self.links.iter().find_map(|(_, link)| {
+            (same_station(&link.config.local, local) && link.remote == remote)
+                .then_some(link.config.port)
+        })
+    }
+
     /// A connect request on one TFPCX radio can use a channel set up for another.
     pub fn listen_on_every_kiss_port(&mut self) {
         self.any_kiss_port = true;
@@ -931,11 +939,24 @@ impl KissSessions {
             .map(|c| c.local.clone())
             .collect();
         if let Some(repeated) = ax25::repeat_if_ours(payload, &ours) {
+            let Some(again) = ax25::parse_frame(&repeated) else {
+                return out;
+            };
+            // Digipeat turn is done. If we are the destination, consume the
+            // frame on the circuit's radio — do not TX a copy and do not run
+            // endpoint logic on the digipeater RX port (that spawned CALL-1
+            // answers and dropped cross-port UAs via live_elsewhere).
+            if again.path_complete() && self.owns(port, &again.dest) {
+                let deliver = self
+                    .circuit_port(&again.dest, &again.src)
+                    .unwrap_or(port);
+                out.extend(self.receive(deliver, &repeated, now));
+                return out;
+            }
             out.push(Action::Transmit {
                 port,
-                frame: repeated.clone(),
+                frame: repeated,
             });
-            out.extend(self.receive(port, &repeated, now));
             return out;
         }
         if !frame.path_complete() {
@@ -1007,8 +1028,20 @@ impl KissSessions {
                     reply(&frame, port, false, &mut out);
                     return out;
                 }
-                // The link is up. A new SABM is another connection and takes
-                // the next SSID below.
+                // Digipeated SABM for a link that is already up is AX.25 reset
+                // of that circuit — not a second SSID (CALL-1) answer.
+                if !frame.via.is_empty() {
+                    let local = self.links[&ch].config.local.clone();
+                    if let Some(link) = self.links.get_mut(&ch) {
+                        link.reset(now);
+                        link.state = State::Connected;
+                        link.established = false;
+                        link.via = ax25::reply_via(&frame.via);
+                    }
+                    reply_from(&frame, port, &local, &mut out);
+                    return out;
+                }
+                // Direct SABM while the pair is up: another connection, next SSID.
             }
             if let Some(mut config) = self.incoming_config(port, &frame.dest) {
                 if !dedup.has_capacity() {
@@ -1982,6 +2015,174 @@ mod port_tests {
         let ua = ax25::build_ua("NL0MSK", "NL1AS", true);
         assert!(sessions.adopt_port(2, &ua));
         assert_eq!(connected_port(&sessions.receive(2, &ua, now)), Some(2));
+    }
+
+    /// NL6MSK on Lora connects via digi NL0MSK; UA comes back on 70cm.
+    /// Must complete the Lora circuit — not TX a digi copy into receive on 70cm
+    /// (that hit live_elsewhere and left the link Connecting forever).
+    #[test]
+    fn digipeated_ua_completes_outbound_on_other_radio() {
+        let mut sessions = KissSessions::new(Settings::default());
+        sessions.listen_on_every_kiss_port();
+        let now = Instant::now();
+        let lora = 0u8;
+        let cm70 = 1u8;
+        assert!(sessions
+            .command(
+                SessionCommand::Configure(vec![
+                    ChannelConfig {
+                        channel: 1,
+                        port: lora,
+                        local: "NL6MSK".into(),
+                        elsewhere: false,
+                        peer: None,
+                    },
+                    ChannelConfig {
+                        channel: 2,
+                        port: cm70,
+                        local: "NL0MSK".into(),
+                        elsewhere: false,
+                        peer: None,
+                    },
+                ]),
+                now,
+            )
+            .is_empty());
+        let started = sessions.command(
+            SessionCommand::Connect {
+                channel: 1,
+                port: lora,
+                local: "NL6MSK".into(),
+                remote: "NL1AS".into(),
+                via: vec!["NL0MSK".into()],
+            },
+            now,
+        );
+        assert!(started
+            .iter()
+            .any(|a| matches!(a, Action::Transmit { port: p, .. } if *p == lora)));
+
+        let ua = ax25::build_ua_via("NL6MSK", "NL1AS", true, &["NL0MSK"]);
+        let actions = sessions.receive(cm70, &ua, now);
+        assert!(
+            actions
+                .iter()
+                .all(|a| !matches!(a, Action::Transmit { .. })),
+            "endpoint after digi must not retransmit: {actions:?}"
+        );
+        assert_eq!(connected_port(&actions), Some(lora));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            Action::Event(SessionEvent::Connected {
+                local,
+                remote,
+                ..
+            }) if local == "NL6MSK" && remote == "NL1AS"
+        )));
+    }
+
+    /// Peer SABM back through the digi while our NL6MSK link is Connecting
+    /// must UA on that channel — never open NL6MSK-1.
+    #[test]
+    fn digipeated_sabm_does_not_step_ssid_on_live_pair() {
+        let mut sessions = KissSessions::new(Settings::default());
+        sessions.listen_on_every_kiss_port();
+        let now = Instant::now();
+        let lora = 0u8;
+        let cm70 = 1u8;
+        assert!(sessions
+            .command(
+                SessionCommand::Configure(vec![
+                    ChannelConfig {
+                        channel: 1,
+                        port: lora,
+                        local: "NL6MSK".into(),
+                        elsewhere: false,
+                        peer: None,
+                    },
+                    ChannelConfig {
+                        channel: 2,
+                        port: lora,
+                        local: "NL6MSK".into(),
+                        elsewhere: false,
+                        peer: None,
+                    },
+                    ChannelConfig {
+                        channel: 3,
+                        port: cm70,
+                        local: "NL0MSK".into(),
+                        elsewhere: false,
+                        peer: None,
+                    },
+                ]),
+                now,
+            )
+            .is_empty());
+        assert!(sessions
+            .command(
+                SessionCommand::Connect {
+                    channel: 1,
+                    port: lora,
+                    local: "NL6MSK".into(),
+                    remote: "NL1AS".into(),
+                    via: vec!["NL0MSK".into()],
+                },
+                now,
+            )
+            .iter()
+            .any(|a| matches!(a, Action::Transmit { .. })));
+
+        let sabm = ax25::build_sabm_via("NL6MSK", "NL1AS", &["NL0MSK"]);
+        let actions = sessions.receive(cm70, &sabm, now);
+        assert!(
+            actions.iter().any(|a| match a {
+                Action::Transmit { frame, .. } => ax25::parse_frame(frame).is_some_and(|f| {
+                    f.kind == Ax25FrameType::Ua && f.src == "NL6MSK" && f.dest == "NL1AS"
+                }),
+                _ => false,
+            }),
+            "expected UA as NL6MSK, got {actions:?}"
+        );
+        assert!(
+            actions.iter().all(|a| match a {
+                Action::Transmit { frame, .. } => {
+                    ax25::parse_frame(frame).is_none_or(|f| f.src != "NL6MSK-1")
+                }
+                Action::Event(SessionEvent::Connected { local, .. }) => local != "NL6MSK-1",
+                _ => true,
+            }),
+            "must not answer as NL6MSK-1: {actions:?}"
+        );
+        assert_eq!(sessions.held_channels(), [1].into_iter().collect());
+    }
+
+    /// Pure digipeater forward (dest is not us) still TX-only.
+    #[test]
+    fn digipeat_forward_does_not_run_endpoint() {
+        let mut sessions = KissSessions::new(Settings::default());
+        sessions.listen_on_every_kiss_port();
+        let now = Instant::now();
+        assert!(sessions
+            .command(
+                SessionCommand::Configure(vec![ChannelConfig {
+                    channel: 1,
+                    port: 0,
+                    local: "NL0MSK".into(),
+                    elsewhere: false,
+                    peer: None,
+                }]),
+                now,
+            )
+            .is_empty());
+        let sabm = ax25::build_sabm_via("NL1AS", "NL6MSK", &["NL0MSK"]);
+        let actions = sessions.receive(0, &sabm, now);
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert!(matches!(
+            &actions[0],
+            Action::Transmit { port: 0, frame } if ax25::parse_frame(frame).is_some_and(|f| {
+                f.repeated == vec![true] && f.dest == "NL1AS" && f.src == "NL6MSK"
+            })
+        ));
     }
 }
 
