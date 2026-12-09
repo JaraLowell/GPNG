@@ -75,7 +75,7 @@ Prompts, external-program streams, and file-transfer data retain their own frami
 | `//Help [cmd]` | `H` | Serve `data/LOCALES/*.toml` help |
 | `//Info` | `I` | Prefers `<mycall>.GPI` (our station base call, SSID dropped). If that file is missing, falls back to `INFO.GPI`. Releases ship `INFO.GPI` as the example because the operator’s call is unknown at build time; rename/copy to `<call>.GPI` for a personal info text |
 | `//Language <lang>` | `L` | Switch UI / help language (ISO: `en`, `de`, …) |
-| `//MHeard [n\|call]` | `MH` | MH list or last-heard for call |
+| `//MHeard [n\|call]` | `MH` | MH list or last-heard for call. Calls never heard directly have `*`; relayed rows show `Via CALL` (nearest repeated hop) instead of the link type, keeping the port name. Older saved paths without repeat markers use their last hop until refreshed. |
 | `//Name <name>` | `N` | Store the linked station's name in `NAMES.GP` (used by `%N`; not shown in the MHeard pane) |
 | `//NEws` | `NE` | `NEWS.GPI` |
 | `//PARameters` | `PAR` | TNC/system parameters (**DL/F** help) |

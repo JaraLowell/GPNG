@@ -49,9 +49,12 @@ pub struct HeardStation {
     pub time: String,
     pub call: String,
     pub to: String,
-    /// Digipeater path, comma-separated (no leading comma).
+    /// Digipeater path, comma-separated; repeated hops retain their `*`.
     #[serde(default)]
     pub via: String,
+    /// Ever heard without a repeated hop. None identifies older, unmarked paths.
+    #[serde(default)]
+    pub heard_direct: Option<bool>,
     /// Sort key — last heard UTC millis.
     pub heard_ms: i64,
     /// Packets heard from this station.
@@ -93,6 +96,8 @@ pub struct HeardRadio {
     pub to: String,
     #[serde(default)]
     pub via: String,
+    #[serde(default)]
+    pub heard_direct: Option<bool>,
     #[serde(default = "one_packet")]
     pub packets: u64,
     #[serde(default)]
@@ -120,6 +125,7 @@ impl HeardStation {
             call: frame.src.clone(),
             to: frame.dest.clone(),
             via: frame.via.join(","),
+            heard_direct: Some(!frame.via.iter().any(|hop| hop.trim().ends_with('*'))),
             heard_ms: when.timestamp_millis(),
             packets: 1,
             last_msg: normalize_last_msg(&frame.info),
@@ -148,14 +154,20 @@ impl HeardStation {
 
     /// Keep the previous single line, then record `incoming` on its radio.
     fn remember_radio(&mut self, incoming: &HeardStation) {
+        let heard_direct = self.has_heard_direct() || incoming.has_heard_direct();
         if self.radios.is_empty() {
             self.radios.push(HeardRadio::from_station(self));
         }
+        self.heard_direct = Some(heard_direct);
         if let Some(radio) = self
             .radios
             .iter_mut()
             .find(|radio| radio.port == incoming.port)
         {
+            radio.heard_direct = Some(
+                radio.heard_direct.unwrap_or_else(|| radio.via.is_empty())
+                    || incoming.has_heard_direct(),
+            );
             radio.date.clone_from(&incoming.date);
             radio.time.clone_from(&incoming.time);
             radio.heard_ms = incoming.heard_ms;
@@ -203,6 +215,8 @@ impl HeardStation {
                 time: &self.time,
                 port: self.port,
                 packets: self.packets,
+                heard_direct: self.has_heard_direct(),
+                via: nearest_via(&self.via, self.heard_direct.is_none()),
             }];
         }
         let mut order: Vec<usize> = (0..self.radios.len()).collect();
@@ -223,9 +237,21 @@ impl HeardStation {
                     time: &radio.time,
                     port: radio.port,
                     packets: radio.packets,
+                    heard_direct: radio.heard_direct.unwrap_or_else(|| radio.via.is_empty()),
+                    via: nearest_via(&radio.via, radio.heard_direct.is_none()),
                 }
             })
             .collect()
+    }
+
+    fn has_heard_direct(&self) -> bool {
+        self.heard_direct.unwrap_or_else(|| {
+            self.via.is_empty()
+                || self
+                    .radios
+                    .iter()
+                    .any(|radio| radio.heard_direct.unwrap_or_else(|| radio.via.is_empty()))
+        })
     }
 
     /// Shown in the MHeard pane and in `//MHeard`.
@@ -275,6 +301,7 @@ impl HeardRadio {
             heard_ms: station.heard_ms,
             to: station.to.clone(),
             via: station.via.clone(),
+            heard_direct: station.heard_direct,
             packets: station.packets,
             last_msg: station.last_msg.clone(),
         }
@@ -288,6 +315,18 @@ struct RemoteHeard<'a> {
     time: &'a str,
     port: Option<u8>,
     packets: u64,
+    heard_direct: bool,
+    via: Option<&'a str>,
+}
+
+/// The last repeated hop transmitted the received frame; later hops are unused.
+/// Older lists stripped the H-bit markers, so use their last stored hop.
+fn nearest_via(path: &str, legacy: bool) -> Option<&str> {
+    let hops = || path.split(',').map(str::trim).filter(|hop| !hop.is_empty());
+    hops()
+        .rev()
+        .find_map(|hop| hop.strip_suffix('*'))
+        .or_else(|| if legacy { hops().next_back() } else { None })
 }
 
 #[derive(Debug, Clone)]
@@ -469,6 +508,8 @@ impl MheardList {
     /// `Network-link` is one character longer than `Serial-link`.
     /// Columns are Callsign, Date, Time (`yyyy/mm/dd hh:mm`), Port, and
     /// packet count (`12`, `1.2K`, `1.0M`, `1.0B`, `1.0T`).
+    /// Calls never heard directly carry `*`; relayed rows replace the link
+    /// description with `Via CALL`, retaining the port name.
     pub fn remote_table(
         &self,
         args: &str,
@@ -476,7 +517,21 @@ impl MheardList {
         mut port_label: impl FnMut(Option<u8>) -> String,
     ) -> String {
         let rows = self.remote_rows(args, port);
-        let labels: Vec<String> = rows.iter().map(|row| port_label(row.port)).collect();
+        let labels: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                let label = port_label(row.port);
+                match row.via {
+                    Some(via) => {
+                        let name = label
+                            .split_once(' ')
+                            .map_or(label.as_str(), |(name, _)| name);
+                        format!("{name:<4} Via {via}")
+                    }
+                    None => label,
+                }
+            })
+            .collect();
         let port_w = labels
             .iter()
             .map(|label| label.chars().count())
@@ -496,9 +551,14 @@ impl MheardList {
         lines.push(format!(" {}", "-".repeat(rule)));
         for (row, label) in rows.iter().zip(labels) {
             let count = remote_packet_count(row.packets);
+            let call = if row.heard_direct {
+                row.call.to_string()
+            } else {
+                format!("{}*", row.call)
+            };
             lines.push(format!(
                 " {}{}{}{}{}",
-                fit_left(&row.call, REMOTE_CALL_W),
+                fit_left(&call, REMOTE_CALL_W),
                 fit_left(&row.date, REMOTE_DATE_W),
                 fit_left(&row.time, REMOTE_TIME_W),
                 fit_left(&label, port_w),
@@ -567,7 +627,7 @@ pub fn port_query_matches(port: u8, shown_name: &str, query: &str) -> bool {
 }
 
 /// `//MHeard` columns. Date is `yyyy/mm/dd` plus one space; time is `hh:mm` plus two.
-const REMOTE_CALL_W: usize = 10;
+const REMOTE_CALL_W: usize = 11;
 const REMOTE_DATE_W: usize = 11;
 const REMOTE_TIME_W: usize = 7;
 /// How the station was heard, written after the port or modem name.
@@ -799,6 +859,86 @@ mod per_radio {
     }
 
     #[test]
+    fn relayed_calls_keep_nearest_used_hop_and_full_callsign() {
+        let path =
+            std::env::temp_dir().join(format!("gpng-mheard-via-{}.json", std::process::id()));
+        let mut list = MheardList::load_from(path.clone());
+        list.clear().unwrap();
+        let mut raw = crate::tnc::ax25::build_ui(
+            "APRS", "NL0PEL-15", &["NL1WNB", "NL1AS-15", "UNUSED"], b"relayed",
+        );
+        // Set the H bits of the two digipeaters that already repeated.
+        raw[20] |= 0x80;
+        raw[27] |= 0x80;
+        let packet = crate::ui::session::parse_ax25_ui(&raw).unwrap();
+        list.hear(&packet, Some(1));
+        list.hear(&frame("NL2ACC", "APRS", "direct"), Some(1));
+
+        let list = MheardList::load_from(path.clone());
+        let table = list.remote_table("", None, |port| {
+            remote_port_label(port, Some("fm1"), PortLink::Serial)
+        });
+        assert!(table.contains("NL0PEL-15* "), "{table}");
+        assert!(table.contains("fm1  Via NL1AS-15"), "{table}");
+        assert!(table.contains("fm1  Serial-link"), "{table}");
+        assert!(!table.contains("Via UNUSED"), "{table}");
+        let widths: Vec<usize> = table.split('\r').map(str::len).collect();
+        assert!(widths.iter().all(|width| *width == widths[0]), "{table}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn direct_reception_is_remembered_across_radios_and_restart() {
+        let path =
+            std::env::temp_dir().join(format!("gpng-mheard-direct-{}.json", std::process::id()));
+        let mut list = MheardList::load_from(path.clone());
+        list.clear().unwrap();
+        let mut packet = frame("NL0PEL", "APRS", "test");
+        packet.via = vec!["NL1WNB*".into(), "NL1AS*".into()];
+        list.hear(&packet, Some(1));
+        assert!(list
+            .remote_table("", None, |_| "fm   Serial-link".into())
+            .contains("NL0PEL*"));
+
+        // A requested but unused digipeater path is still direct reception.
+        packet.via = vec!["NL1WNB".into(), "NL1AS".into()];
+        list.hear(&packet, Some(2));
+        let mut list = MheardList::load_from(path.clone());
+        packet.via = vec!["NL1WNB*".into(), "NL1AS*".into()];
+        list.hear(&packet, Some(1));
+        let table = list.remote_table("", None, |port| {
+            remote_port_label(port, Some("fm"), PortLink::Network)
+        });
+        let lines: Vec<&str> = table.split('\r').collect();
+        assert!(lines[2].starts_with(" NL0PEL*"), "{table}");
+        assert!(lines[3].starts_with(" NL0PEL "), "{table}");
+        assert!(table.contains("1    Via NL1AS"), "{table}");
+        assert!(table.contains("2    Network-link"), "{table}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn legacy_paths_use_last_hop_until_refreshed() {
+        let path =
+            std::env::temp_dir().join(format!("gpng-mheard-legacy-{}.json", std::process::id()));
+        let packet = frame("NL0PEL", "APRS", "legacy");
+        let mut legacy =
+            serde_json::to_value(HeardStation::from_ax25(&packet, Local::now(), Some(1))).unwrap();
+        legacy.as_object_mut().unwrap().remove("heard_direct");
+        legacy["via"] = serde_json::json!("NL1WNB,NL1AS");
+        std::fs::write(&path, serde_json::to_string(&vec![legacy]).unwrap()).unwrap();
+        let mut list = MheardList::load_from(path.clone());
+        let table = list.remote_table("", None, |_| "fm   Serial-link".into());
+        assert!(table.contains("NL0PEL*"), "{table}");
+        assert!(table.contains("fm   Via NL1AS"), "{table}");
+        list.hear(&packet, Some(1));
+        let table = list.remote_table("", None, |_| "fm   Serial-link".into());
+        assert!(!table.contains("NL0PEL*"), "{table}");
+        assert!(table.contains("fm   Serial-link"), "{table}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn each_radio_keeps_its_last_line() {
         let path = std::env::temp_dir().join(format!("gpng-mheard-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -913,4 +1053,3 @@ mod per_radio {
         let _ = std::fs::remove_file(&path);
     }
 }
-

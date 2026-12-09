@@ -2933,7 +2933,7 @@ impl GpGuiApp {
         }
         let via = via
             .iter()
-            .map(|hop| hop.trim_end_matches('*').trim().to_string())
+            .map(|hop| hop.trim().to_string())
             .filter(|hop| !hop.is_empty())
             .collect();
         let info_raw = info_raw
@@ -4386,7 +4386,7 @@ impl GpGuiApp {
                 self.note_heard_on_monitor(
                     &frame.src,
                     &frame.dest,
-                    &frame.via,
+                    &frame.via_labels(),
                     &info_text,
                     Some(frame.info.as_slice()),
                     Some(port),
@@ -16563,7 +16563,7 @@ fn heard_from_fm(line: &str) -> Option<(String, String, Vec<String>)> {
             .unwrap_or(via_txt.len());
         via_txt[..via_end]
             .split(',')
-            .map(|hop| hop.trim().trim_end_matches('*').to_string())
+            .map(|hop| hop.trim().to_string())
             .filter(|hop| !hop.is_empty())
             .collect()
     } else {

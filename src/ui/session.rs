@@ -628,10 +628,11 @@ pub fn parse_ax25_ui(payload: &[u8]) -> Option<Ax25UiFrame> {
             }
         })
         .collect::<String>();
+    let via = frame.via_labels();
     Some(Ax25UiFrame {
         dest: frame.dest,
         src: frame.src,
-        via: frame.via,
+        via,
         info,
         info_raw: frame.info,
     })
