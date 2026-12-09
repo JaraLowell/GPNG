@@ -24,14 +24,7 @@ pub fn run(
     events: mpsc::Sender<TncEvent>,
     mut commands: mpsc::Receiver<TncCommand>,
 ) -> Result<(), TncError> {
-    let label = {
-        let port = serial.port.trim();
-        if port.is_empty() {
-            "COM".to_string()
-        } else {
-            port.to_string()
-        }
-    };
+    let label = crate::tnc::modem_name(&serial, &config);
     let mut failures = 0u8;
     loop {
         match run_once(
@@ -76,8 +69,8 @@ fn run_once(
     };
     link.watch(events.clone());
     let _ = events.blocking_send(TncEvent::Status(format!(
-        "Opening WA8DED TNC2 on {} ({} baud)",
-        link.port_name, link.baud
+        "Opening WA8DED TNC2 on {label} ({} baud)",
+        link.baud
     )));
     let mut parked = false;
     let result = run_hostmode(

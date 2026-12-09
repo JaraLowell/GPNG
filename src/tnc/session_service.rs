@@ -13,8 +13,9 @@ use crate::config::{HostProtocol, TncConfig};
 
 use super::sabm_dedup::{Accepted, Owner, SabmDedup};
 use super::session::{
-    air_call_for_pair, canonical_call, command_channel, same_endpoint, steer, validate_configs,
-    validate_via, Action, ChannelConfig, KissSessions, SessionCommand, SessionEvent, Settings,
+    air_call_for_pair_reserved, canonical_call, command_channel, occupied_ssid, same_endpoint,
+    steer, validate_configs, validate_via, Action, ChannelConfig, KissSessions, SessionCommand,
+    SessionEvent, Settings, MODEM_CHANNEL_MAX,
 };
 use super::{HostCode, TncCommand, TncEvent};
 
@@ -39,6 +40,7 @@ pub(super) async fn run(
     };
     let mut host = HostSessions {
         dedup,
+        modem_max: config.modem_max(),
         ..HostSessions::default()
     };
     let mut timer = tokio::time::interval(Duration::from_millis(20));
@@ -382,9 +384,9 @@ impl Modem {
                     *wa8ded == Some(*port)
                 }
                 SessionCommand::UnprotoBroadcast { .. } => false,
-                SessionCommand::Disconnect { channel } | SessionCommand::Send { channel, .. } => {
-                    host.holds(*channel)
-                }
+                SessionCommand::Disconnect { channel }
+                | SessionCommand::Send { channel, .. }
+                | SessionCommand::SetRxBusy { channel, .. } => host.holds(*channel),
                 SessionCommand::Configure(_) => false,
             },
         }
@@ -490,7 +492,6 @@ async fn apply_session(
     }
 }
 
-#[derive(Default)]
 struct HostSessions {
     dedup: SabmDedup,
     configs: BTreeMap<u8, ChannelConfig>,
@@ -508,6 +509,26 @@ struct HostSessions {
     parked: BTreeSet<u8>,
     /// Last `Y` value sent. `0` means incoming is closed.
     y_limit: u8,
+    /// Hardware channels this modem may use (`1..=MODEM_CHANNEL_MAX`).
+    modem_max: u8,
+}
+
+impl Default for HostSessions {
+    fn default() -> Self {
+        Self {
+            dedup: SabmDedup::default(),
+            configs: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            connected: BTreeMap::new(),
+            outgoing: BTreeSet::new(),
+            allowed_port: 0,
+            tnc_of_ui: BTreeMap::new(),
+            call_on_tnc: BTreeMap::new(),
+            parked: BTreeSet::new(),
+            y_limit: 0,
+            modem_max: MODEM_CHANNEL_MAX,
+        }
+    }
 }
 
 impl HostSessions {
@@ -547,7 +568,7 @@ impl HostSessions {
         if let Some(tnc) = self.tnc_of_ui.get(&ui).copied() {
             return Ok(tnc);
         }
-        if let Some(tnc) = (1..=10).find(|channel| !self.tnc_busy(*channel)) {
+        if let Some(tnc) = (1..=self.modem_max).find(|channel| !self.tnc_busy(*channel)) {
             self.tnc_of_ui.insert(ui, tnc);
             return Ok(tnc);
         }
@@ -592,7 +613,7 @@ impl HostSessions {
             .collect();
         let mut raw = Vec::new();
         for (ui, local) in wanted {
-            let Some(tnc) = (1..=10).find(|channel| !self.tnc_busy(*channel)) else {
+            let Some(tnc) = (1..=self.modem_max).find(|channel| !self.tnc_busy(*channel)) else {
                 break;
             };
             self.tnc_of_ui.insert(ui, tnc);
@@ -619,7 +640,7 @@ impl HostSessions {
             if covered.contains(&call) {
                 continue;
             }
-            let Some(tnc) = (1..=10).find(|channel| !self.tnc_busy(*channel)) else {
+            let Some(tnc) = (1..=self.modem_max).find(|channel| !self.tnc_busy(*channel)) else {
                 break;
             };
             self.parked.insert(tnc);
@@ -628,21 +649,16 @@ impl HostSessions {
         raw
     }
 
-    fn mapping_fits(&self, ui: u8, call: &str) -> bool {
-        self.configs
-            .get(&ui)
-            .is_some_and(|config| !config.elsewhere && config.local == call)
-    }
-
     /// GUI channel for a modem channel. A live circuit keeps its GUI channel.
-    /// An idle pair that no longer matches the destination call is dropped,
-    /// and the circuit takes the next free GUI channel with that call.
+    /// A new inbound always takes the lowest free GUI slot with that callsign.
     fn place(&mut self, tnc: u8) -> Option<u8> {
         let call = self.call_on_tnc.get(&tnc).cloned()?;
         if let Some(ui) = self.ui_of_tnc(tnc) {
-            if self.live(ui) || self.mapping_fits(ui, &call) {
+            if self.live(ui) {
                 return Some(ui);
             }
+            // Idle pre-maps are soft parking only — drop them so steer can
+            // pick the first free GUI slot (often a lower number than this TNC).
             self.tnc_of_ui.remove(&ui);
         }
         let ui = self.steer_ui(&call)?;
@@ -655,18 +671,23 @@ impl HostSessions {
         for ui in stale {
             self.tnc_of_ui.remove(&ui);
         }
+        // This GUI may have been soft-mapped to another idle TNC channel.
+        if let Some(old) = self.tnc_of_ui.get(&ui).copied() {
+            if old != tnc && !self.live(ui) {
+                self.tnc_of_ui.remove(&ui);
+            }
+        }
         self.parked.remove(&tnc);
         self.tnc_of_ui.insert(ui, tnc);
         Some(ui)
     }
 
-    /// Terminal channel that answers as `local`, skipping channels in use.
+    /// Terminal channel that answers as `local`, skipping live channels only.
     fn steer_ui(&self, local: &str) -> Option<u8> {
         let busy: Vec<u8> = self
             .connected
             .keys()
             .chain(self.pending.keys())
-            .chain(self.tnc_of_ui.keys())
             .copied()
             .collect();
         steer(
@@ -677,7 +698,34 @@ impl HostSessions {
         .map(|config| config.channel)
     }
 
-    /// Live `(our call, their call)` pairs, skipping the channel being placed.
+    /// Reclaim a hardware channel that has no live GUI owner (ghost lock).
+    fn reclaim_tnc(&mut self, tnc: u8) -> Vec<TncCommand> {
+        self.parked.remove(&tnc);
+        let stale: Vec<u8> = self
+            .tnc_of_ui
+            .iter()
+            .filter(|(&ui, &hardware)| hardware == tnc && !self.live(ui))
+            .map(|(&ui, _)| ui)
+            .collect();
+        for ui in stale {
+            self.tnc_of_ui.remove(&ui);
+        }
+        let mut raw = self.align();
+        let limit = self
+            .tnc_of_ui
+            .values()
+            .copied()
+            .chain(self.parked.iter().copied())
+            .max()
+            .unwrap_or(0);
+        if self.y_limit != limit {
+            raw.push(host_frame(0, format!("Y {limit}").into_bytes()));
+            self.y_limit = limit;
+        }
+        raw
+    }
+
+    /// Live `(our call, their call)` pairs on this hostmode radio only.
     fn pair_circuits(&self, except: u8) -> Vec<(String, String)> {
         let mut circuits = Vec::new();
         for (&channel, remote) in self.connected.iter().chain(
@@ -697,17 +745,21 @@ impl HostSessions {
             };
             circuits.push((local, remote.clone()));
         }
-        circuits.extend(self.configs.values().filter_map(|config| {
-            if config.channel != except && config.elsewhere && !self.holds(config.channel) {
-                config
-                    .peer
-                    .as_ref()
-                    .map(|peer| (config.local.clone(), peer.clone()))
-            } else {
-                None
-            }
-        }));
         circuits
+    }
+
+    /// Dedicated channel SSIDs for `pool` (e.g. user-named `MYCALL-1` / `-10`).
+    fn reserved_ssids(&self, pool: &str) -> Vec<u8> {
+        self.configs
+            .values()
+            .filter(|config| !config.elsewhere)
+            .filter_map(|config| {
+                if config.local.eq_ignore_ascii_case(pool) {
+                    return None;
+                }
+                occupied_ssid(&config.local, pool)
+            })
+            .collect()
     }
 
     fn incoming_limit(&self) -> TncCommand {
@@ -756,9 +808,7 @@ impl HostSessions {
                         "this hostmode adapter has no verified multi-radio port selector".into(),
                     );
                 }
-                if configs.keys().any(|&ch| ch > 10) {
-                    return Err("TNC2 hostmode supports logical channels 1..10".into());
-                }
+                // GUI may be 1..=16; hardware stays within modem_max via align/Y.
                 for ch in self.pending.keys().chain(self.connected.keys()) {
                     match (self.configs.get(ch), configs.get(ch)) {
                         (Some(old), Some(new)) if same_endpoint(old, new) => {}
@@ -856,6 +906,9 @@ impl HostSessions {
                 };
                 raw.push(TncCommand::HostData { channel: tnc, data });
             }
+            SessionCommand::SetRxBusy { .. } => {
+                // WA8DED TNC owns AX.25 flow control; hostmode has no RNR remap.
+            }
         }
         Ok(raw)
     }
@@ -898,11 +951,22 @@ impl HostSessions {
         }
         let tnc = channel;
         let connecting = status && upper.contains("CONNECTED TO ");
+        let ending = status
+            && [
+                "DISCONNECTED",
+                "LINK FAIL",
+                "BUSY FROM",
+                "BUSY FM",
+                "FAILURE WITH",
+                "RETRY OUT",
+                "NO ANSWER",
+            ]
+            .iter()
+            .any(|s| upper.contains(s));
         if let Some(ui) = self.ui_of_tnc(tnc) {
             channel = ui;
         } else if !connecting {
-            // Channel 0 is the modem's command and monitor channel. Any other
-            // unmapped modem channel is not a GUI channel, so it stays off the pads.
+            // Channel 0 is the modem's command and monitor channel.
             if tnc == 0 {
                 return (
                     Some(TncEvent::HostFrame {
@@ -921,7 +985,24 @@ impl HostSessions {
                     ))],
                 );
             }
-            return (None, Vec::new());
+            // Unmapped link-status still reaches the monitor, and ending
+            // statuses reclaim a ghost-locked modem channel.
+            let mut actions = Vec::new();
+            if ending && tnc >= 1 && tnc <= self.modem_max {
+                for cmd in self.reclaim_tnc(tnc) {
+                    if let TncCommand::HostFrame { channel, data } = cmd {
+                        actions.push(Action::HostCommand { channel, data });
+                    }
+                }
+            }
+            return (
+                Some(TncEvent::HostFrame {
+                    channel: tnc,
+                    code,
+                    payload,
+                }),
+                actions,
+            );
         }
         if !connecting && (channel == 0 || !self.configs.contains_key(&channel)) {
             return (
@@ -1075,20 +1156,30 @@ impl HostSessions {
                         }
                     };
                     let now = Instant::now();
-                    if dedup.find(&remote, &pool, now).is_some() {
-                        self.tnc_of_ui.remove(&channel);
-                        return (
-                            None,
-                            vec![
-                                Action::HostCommand {
-                                    channel: tnc,
-                                    data: b"D".to_vec(),
-                                },
-                                Action::Warning(format!(
-                                    "duplicate incoming connection from {remote} on hostmode port"
-                                )),
-                            ],
-                        );
+                    let host_port = self.configs[&channel].port;
+                    if let Some(accepted) = dedup.find(host_port, &remote, &pool, now) {
+                        // Another live GUI already has this peer: modem opened a
+                        // second circuit — SSID-bump below. Otherwise refuse.
+                        let second_qso = self.connected.get(&accepted.channel) == Some(&remote)
+                            || self
+                                .pending
+                                .get(&accepted.channel)
+                                .is_some_and(|(peer, _)| peer == &remote);
+                        if !second_qso {
+                            self.tnc_of_ui.remove(&channel);
+                            return (
+                                None,
+                                vec![
+                                    Action::HostCommand {
+                                        channel: tnc,
+                                        data: b"D".to_vec(),
+                                    },
+                                    Action::Warning(format!(
+                                        "duplicate incoming connection from {remote} on hostmode port"
+                                    )),
+                                ],
+                            );
+                        }
                     }
                     if !dedup.has_capacity() {
                         self.tnc_of_ui.remove(&channel);
@@ -1104,11 +1195,14 @@ impl HostSessions {
                         );
                     }
                     let circuits = self.pair_circuits(channel);
+                    let reserved = self.reserved_ssids(&pool);
                     let refs: Vec<(&str, &str)> = circuits
                         .iter()
                         .map(|(ours, theirs)| (ours.as_str(), theirs.as_str()))
                         .collect();
-                    let Some(local) = air_call_for_pair(&pool, &remote, &refs) else {
+                    let Some(local) =
+                        air_call_for_pair_reserved(&pool, &remote, &refs, &reserved)
+                    else {
                         self.tnc_of_ui.retain(|_, hardware| *hardware != tnc);
                         return (
                             None,
@@ -1127,11 +1221,12 @@ impl HostSessions {
                         }
                     }
                     dedup.record(
+                        host_port,
                         &remote,
                         &pool,
                         Accepted {
                             owner: Owner::Host,
-                            port: self.configs[&channel].port,
+                            port: host_port,
                             channel,
                             at: now,
                         },
@@ -1258,7 +1353,7 @@ mod channel_map {
     const INET: u8 = crate::tnc::mqtt::MQTT_PORT;
 
     #[test]
-    fn hostmode_duplicate_is_disconnected_after_radio_accepts() {
+    fn hostmode_and_kiss_each_accept_same_pair_on_own_radio() {
         let mut desk = Desk::new();
         let dedup = super::SabmDedup::new(std::time::Duration::from_secs(2));
         desk.kiss =
@@ -1266,26 +1361,19 @@ mod channel_map {
         desk.kiss.listen_on_every_kiss_port();
         desk.host.dedup = dedup;
         desk.configure();
-        let modem = desk.modem_for("NL0MSK");
         let accepted =
             desk.kiss
                 .receive(KISS, &ax25::build_sabm("NL0MSK", "NL1AS"), Instant::now());
-        assert!(accepted
-            .iter()
-            .any(|a| matches!(a, Action::Event(SessionEvent::Connected { .. }))));
-        let (_, duplicate) = desk.host.event(TncEvent::HostFrame {
-            channel: modem,
-            code: HostCode::LinkStatus,
-            payload: b"CONNECTED TO NL1AS".to_vec(),
-        });
-        assert!(duplicate.iter().any(|a| matches!(a, Action::HostCommand { channel, data } if *channel == modem && data == b"D")));
-        assert!(!duplicate
-            .iter()
-            .any(|a| matches!(a, Action::Event(SessionEvent::Connected { .. }))));
+        let kiss_event = connected(&accepted);
+        expect_link(&kiss_event, 1, KISS, "NL0MSK", "NL1AS");
+        desk.note(&kiss_event);
+        let (modem, host) = desk.host_in("NL1AS", "NL0MSK");
+        expect_link(&host, 2, WA8DED, "NL0MSK", "NL1AS");
+        assert_ne!(modem, 2, "hardware channel is remapped under the GUI slot");
     }
 
     #[test]
-    fn hostmode_first_suppresses_inet_duplicate() {
+    fn hostmode_and_inet_each_accept_same_pair_on_own_path() {
         let mut desk = Desk::new();
         let dedup = super::SabmDedup::new(std::time::Duration::from_secs(2));
         desk.inet =
@@ -1298,13 +1386,28 @@ mod channel_map {
             code: HostCode::LinkStatus,
             payload: b"CONNECTED TO NL1AS".to_vec(),
         });
-        assert!(accepted
-            .iter()
-            .any(|a| matches!(a, Action::Event(SessionEvent::Connected { .. }))));
-        let duplicate =
-            desk.inet
-                .receive(INET, &ax25::build_sabm("NL0MSK", "NL1AS"), Instant::now());
-        assert!(duplicate.is_empty());
+        let host_event = connected(&accepted);
+        expect_link(&host_event, 1, WA8DED, "NL0MSK", "NL1AS");
+        desk.note(&host_event);
+        let inet = desk.inet_in("NL1AS", "NL0MSK");
+        expect_link(&inet, 2, INET, "NL0MSK", "NL1AS");
+    }
+
+    #[test]
+    fn wa8ded_inbound_takes_first_free_gui_slot() {
+        let mut desk = Desk::new();
+        desk.configure();
+        // Soft-map parks GUI2↔TNC2. Firmware answering on hardware 2 must still
+        // open the first free GUI slot (1), not sticky-map to GUI 2.
+        assert_eq!(desk.host.tnc_of_ui.get(&2), Some(&2));
+        let (_, actions) = desk.host.event(TncEvent::HostFrame {
+            channel: 2,
+            code: HostCode::LinkStatus,
+            payload: b"CONNECTED TO NL1ACC".to_vec(),
+        });
+        let event = connected(&actions);
+        expect_link(&event, 1, WA8DED, "NL0MSK", "NL1ACC");
+        assert_eq!(desk.host.tnc_of_ui.get(&1), Some(&2));
     }
 
     struct Desk {
@@ -1567,13 +1670,12 @@ mod channel_map {
         expect_link(&bay, 3, BAYCOM, "NL0MSK", "NL3ACC");
         let confirm = ax25::build_rr("NL0MSK", "NL2ACC", 0, true, true);
         desk.kiss.receive(KISS, &confirm, Instant::now());
-        // Same station, same KISS radio: the next GUI channel, and SSID -1.
+        // Handshake done on KISS: same peer SABM again is a new QSO as -1.
         let again = desk.kiss_in(KISS, "NL2ACC", "NL0MSK");
         expect_link(&again, 4, KISS, "NL0MSK-1", "NL2ACC");
-        // Same station on another radio. The pair is already in use, so the
-        // station being connected to answers with the next SSID.
+        // Same station on another radio: own SID space, base call again.
         let other = desk.kiss_in(BAYCOM, "NL2ACC", "NL0MSK");
-        expect_link(&other, 5, BAYCOM, "NL0MSK-2", "NL2ACC");
+        expect_link(&other, 5, BAYCOM, "NL0MSK", "NL2ACC");
 
         let (modem, wa) = desk.host_in("NL4ACC", "NL0MSK");
         expect_link(&wa, 6, WA8DED, "NL0MSK", "NL4ACC");
@@ -1592,35 +1694,37 @@ mod channel_map {
 
         let confirm = ax25::build_rr("NL0MSK", "NL1ACC", 0, true, true);
         desk.inet.receive(INET, &confirm, Instant::now());
+        // Handshake done on iNET: same peer again is a new QSO as -1.
         let inet_again = desk.inet_in("NL1ACC", "NL0MSK");
         expect_link(&inet_again, 8, INET, "NL0MSK-1", "NL1ACC");
         let last = desk.kiss_in(KISS, "NL8ACC", "NL0MSK");
         expect_link(&last, 9, KISS, "NL0MSK", "NL8ACC");
         // Every NL0MSK channel is up. Channel 10 is the BBS and is not a substitute.
-        desk.kiss_refused(KISS, "NL9ACC", "NL0MSK");
+        desk.kiss_refused(KISS, "NL7ACC", "NL0MSK");
         assert_eq!(desk.up[&10], WA8DED);
         assert_eq!(desk.local[&10], "NL0MSK-10");
         assert_eq!(desk.up.len(), 10);
     }
 
     #[test]
-    fn incoming_pair_uses_distinct_identities_across_inet_kiss_and_hostmode() {
+    fn incoming_pair_keeps_base_call_across_inet_kiss_and_hostmode() {
         let mut desk = Desk::new();
         let inet = desk.inet_in("NL1ACC", "NL0MSK");
         expect_link(&inet, 1, INET, "NL0MSK", "NL1ACC");
 
+        // Each radio/path has its own SID space — base call again.
         let kiss = desk.kiss_in(KISS, "NL1ACC", "NL0MSK");
-        expect_link(&kiss, 2, KISS, "NL0MSK-1", "NL1ACC");
+        expect_link(&kiss, 2, KISS, "NL0MSK", "NL1ACC");
 
         let (hardware, host) = desk.host_in("NL1ACC", "NL0MSK");
-        expect_link(&host, 3, WA8DED, "NL0MSK-2", "NL1ACC");
+        expect_link(&host, 3, WA8DED, "NL0MSK", "NL1ACC");
         assert_eq!(
             desk.host.call_on_tnc.get(&hardware).map(String::as_str),
             Some("NL0MSK")
         );
 
         let another = desk.kiss_in(BAYCOM, "NL1ACC", "NL0MSK");
-        expect_link(&another, 4, BAYCOM, "NL0MSK-3", "NL1ACC");
+        expect_link(&another, 4, BAYCOM, "NL0MSK", "NL1ACC");
     }
 
     #[test]

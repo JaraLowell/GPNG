@@ -52,6 +52,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS,
     WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
     WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_ENDSESSION, WM_QUERYENDSESSION,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
     WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
@@ -93,6 +94,22 @@ use runner::{EventLoopRunner, EventLoopRunnerShared};
 
 use super::window::set_skip_taskbar;
 use super::SelectedCursor;
+
+/// Optional sync hook for Windows session end (`WM_ENDSESSION`). Keep it short.
+static SESSION_ENDING_HOOK: Mutex<Option<fn()>> = Mutex::new(None);
+
+pub fn set_session_ending_hook(hook: Option<fn()>) {
+    if let Ok(mut slot) = SESSION_ENDING_HOOK.lock() {
+        *slot = hook;
+    }
+}
+
+fn run_session_ending_hook() {
+    let hook = SESSION_ENDING_HOOK.lock().ok().and_then(|g| *g);
+    if let Some(hook) = hook {
+        hook();
+    }
+}
 
 /// some backends like macos uses an uninhabited `Never` type,
 /// on windows, `UserEvent`s are also dispatched through the
@@ -1254,6 +1271,24 @@ unsafe fn public_window_callback_inner(
                 window_id: RootWindowId(WindowId(window)),
                 event: CloseRequested,
             });
+            result = ProcResult::Value(0);
+        },
+
+        // Logoff / shutdown / Restart Manager. These are SendMessage'd, so the
+        // PeekMessage msg_hook never sees them — handle them here.
+        WM_QUERYENDSESSION => {
+            result = ProcResult::Value(1); // TRUE: allow the session to end
+        },
+
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                run_session_ending_hook();
+                use crate::event::WindowEvent::CloseRequested;
+                userdata.send_event(Event::WindowEvent {
+                    window_id: RootWindowId(WindowId(window)),
+                    event: CloseRequested,
+                });
+            }
             result = ProcResult::Value(0);
         },
 

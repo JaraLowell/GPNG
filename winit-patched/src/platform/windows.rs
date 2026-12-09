@@ -6,6 +6,15 @@ use std::borrow::Borrow;
 use std::ffi::c_void;
 use std::path::Path;
 
+/// Register a callback for Windows session end (`WM_ENDSESSION`).
+///
+/// Invoked synchronously from the window procedure while Windows still waits
+/// on the handler. Keep it short — the process may be killed soon after.
+/// Pass `None` to clear.
+pub fn set_session_ending_hook(hook: Option<fn()>) {
+    crate::platform_impl::set_session_ending_hook(hook);
+}
+
 use crate::dpi::PhysicalSize;
 use crate::event::DeviceId;
 use crate::event_loop::EventLoopBuilder;

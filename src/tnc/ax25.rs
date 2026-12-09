@@ -7,12 +7,14 @@
 //!
 //! Monitor / unproto → **UI** frames. The path is the beacon address (`CQ`, or
 //! `APMI03 WIDE1-1 WIDE2-2`). Source is the active mycall.
-//! Connected channels → **SABM** / **UA** / **I** / **RR** / **REJ** / **DISC** / **DM**.
+//! Connected channels → **SABM** / **UA** / **I** / **RR** / **RNR** / **REJ** /
+//! **FRMR** / **DISC** / **DM**. SREJ / XID / TEST / SABME (mod-128) are not in
+//! the `ax25` 0.4 crate surface we use, so they stay out of scope here.
 
 use ax25::frame::{
     Address, Ax25Frame as LibFrame, CommandResponse, Disconnect, DisconnectedMode, FrameContent,
-    Information, ProtocolIdentifier, ReceiveReady, Reject, RouteEntry, SetAsynchronousBalancedMode,
-    UnnumberedAcknowledge, UnnumberedInformation,
+    FrameReject, Information, ProtocolIdentifier, ReceiveNotReady, ReceiveReady, Reject, RouteEntry,
+    SetAsynchronousBalancedMode, UnnumberedAcknowledge, UnnumberedInformation,
 };
 
 /// AX.25 PID: no layer 3 (`0xF0`).
@@ -51,6 +53,10 @@ pub struct Ax25Frame {
     pub poll: bool,
     /// AX.25 v2 command (vs response) from address C-bits.
     pub command: bool,
+    /// Protocol ID for I/UI (`0xF0` = no L3). Other frame kinds keep [`PID_NO_L3`].
+    pub pid: u8,
+    /// Raw control octet (first byte after the address field), when parseable.
+    pub control: u8,
     pub info: Vec<u8>,
 }
 
@@ -66,7 +72,7 @@ pub fn pf_mark(command: bool, poll: bool) -> char {
 
 /// GP DOS / axlisten header: `fm SRC to DEST [via …] ctl …`.
 ///
-/// I/S order is N(R) then N(S) (`I00^`, `RR1v`). I/UI append `pid F0`.
+/// I/S order is N(R) then N(S) (`I00^`, `RR1v`). I/UI append the real `pid XX`.
 pub fn monitor_ctl_line(
     src: &str,
     dest: &str,
@@ -76,6 +82,7 @@ pub fn monitor_ctl_line(
     nr: u8,
     poll: bool,
     command: bool,
+    pid: u8,
 ) -> String {
     let via = if via.is_empty() {
         String::new()
@@ -83,8 +90,9 @@ pub fn monitor_ctl_line(
         format!(" via {}", via.join(","))
     };
     let m = pf_mark(command, poll);
+    let pid_txt = format!("pid {pid:02X}");
     let ctl = match kind {
-        Ax25FrameType::Ui => format!("UI{m} pid F0"),
+        Ax25FrameType::Ui => format!("UI{m} {pid_txt}"),
         Ax25FrameType::Sabm => format!("SABM{m}"),
         Ax25FrameType::Ua => format!("UA{m}"),
         Ax25FrameType::Disc => format!("DISC{m}"),
@@ -93,7 +101,7 @@ pub fn monitor_ctl_line(
         Ax25FrameType::Rnr => format!("RNR{nr}{m}"),
         Ax25FrameType::Rej => format!("REJ{nr}{m}"),
         Ax25FrameType::Frmr => format!("FRMR{m}"),
-        Ax25FrameType::Info => format!("I{nr}{ns}{m} pid F0"),
+        Ax25FrameType::Info => format!("I{nr}{ns}{m} {pid_txt}"),
         Ax25FrameType::Other => format!("???{m}"),
     };
     format!("fm {src} to {dest}{via} ctl {ctl}")
@@ -341,6 +349,7 @@ impl Ax25Frame {
             self.nr,
             self.poll,
             self.command,
+            self.pid,
         )
     }
 }
@@ -565,47 +574,62 @@ fn address(call: &str) -> Result<Address, String> {
     Address::from_parts(base, ssid).map_err(|e| e.to_string())
 }
 
-fn route_entries(via: &[&str]) -> Result<Vec<RouteEntry>, String> {
-    via.iter()
-        .map(|v| {
-            Ok(RouteEntry {
-                repeater: address(v)?,
-                has_repeated: false,
-            })
-        })
-        .collect()
-}
-
 fn encode(frame: LibFrame) -> Vec<u8> {
     frame.to_bytes()
 }
 
 fn command_frame(dest: &str, src: &str, via: &[&str], content: FrameContent) -> Vec<u8> {
-    let (Ok(source), Ok(destination), Ok(route)) =
-        (address(src), address(dest), route_entries(via))
-    else {
-        return Vec::new();
-    };
-    encode(LibFrame {
-        source,
-        destination,
-        route,
-        command_or_response: Some(CommandResponse::Command),
+    command_frame_hops(
+        dest,
+        src,
+        &via.iter().map(|hop| (*hop, false)).collect::<Vec<_>>(),
+        true,
         content,
-    })
+    )
 }
 
 fn response_frame(dest: &str, src: &str, via: &[&str], content: FrameContent) -> Vec<u8> {
-    let (Ok(source), Ok(destination), Ok(route)) =
-        (address(src), address(dest), route_entries(via))
-    else {
+    command_frame_hops(
+        dest,
+        src,
+        &via.iter().map(|hop| (*hop, false)).collect::<Vec<_>>(),
+        false,
+        content,
+    )
+}
+
+fn command_frame_hops(
+    dest: &str,
+    src: &str,
+    via: &[(&str, bool)],
+    command: bool,
+    content: FrameContent,
+) -> Vec<u8> {
+    let Ok(source) = address(src) else {
         return Vec::new();
     };
+    let Ok(destination) = address(dest) else {
+        return Vec::new();
+    };
+    let mut route = Vec::with_capacity(via.len());
+    for (call, repeated) in via {
+        let Ok(repeater) = address(call) else {
+            return Vec::new();
+        };
+        route.push(RouteEntry {
+            repeater,
+            has_repeated: *repeated,
+        });
+    }
     encode(LibFrame {
         source,
         destination,
         route,
-        command_or_response: Some(CommandResponse::Response),
+        command_or_response: Some(if command {
+            CommandResponse::Command
+        } else {
+            CommandResponse::Response
+        }),
         content,
     })
 }
@@ -672,6 +696,20 @@ pub fn build_sabm_via(dest: &str, src: &str, via: &[&str]) -> Vec<u8> {
         dest,
         src,
         via,
+        FrameContent::SetAsynchronousBalancedMode(SetAsynchronousBalancedMode { poll: true }),
+    )
+}
+
+/// SABM that has already passed every digipeater (all H bits set).
+///
+/// Use this for endpoint tests: AX.25 only delivers to the destination after
+/// the path is complete.
+pub fn build_sabm_via_complete(dest: &str, src: &str, via: &[&str]) -> Vec<u8> {
+    command_frame_hops(
+        dest,
+        src,
+        &via.iter().map(|hop| (*hop, true)).collect::<Vec<_>>(),
+        true,
         FrameContent::SetAsynchronousBalancedMode(SetAsynchronousBalancedMode { poll: true }),
     )
 }
@@ -837,6 +875,17 @@ pub fn build_ua_via(dest: &str, src: &str, final_: bool, via: &[&str]) -> Vec<u8
     )
 }
 
+/// UA that has already passed every digipeater (all H bits set).
+pub fn build_ua_via_complete(dest: &str, src: &str, final_: bool, via: &[&str]) -> Vec<u8> {
+    command_frame_hops(
+        dest,
+        src,
+        &via.iter().map(|hop| (*hop, true)).collect::<Vec<_>>(),
+        false,
+        FrameContent::UnnumberedAcknowledge(UnnumberedAcknowledge { final_bit: final_ }),
+    )
+}
+
 /// DM response (busy / refuse connect / unexpected command while disconnected).
 pub fn build_dm(dest: &str, src: &str, final_: bool) -> Vec<u8> {
     build_dm_via(dest, src, final_, &[])
@@ -885,12 +934,26 @@ pub fn build_i_via(
     info: &[u8],
     via: &[&str],
 ) -> Vec<u8> {
+    build_i_via_pid(dest, src, ns, nr, poll, info, via, PID_NO_L3)
+}
+
+/// Connected-mode **I** frame with an explicit PID.
+pub fn build_i_via_pid(
+    dest: &str,
+    src: &str,
+    ns: u8,
+    nr: u8,
+    poll: bool,
+    info: &[u8],
+    via: &[&str],
+    pid: u8,
+) -> Vec<u8> {
     command_frame(
         dest,
         src,
         via,
         FrameContent::Information(Information {
-            pid: ProtocolIdentifier::None,
+            pid: protocol_id(pid),
             info: info.to_vec(),
             receive_sequence: nr & 7,
             send_sequence: ns & 7,
@@ -924,24 +987,178 @@ pub fn build_rr_via(
     }
 }
 
-fn classify(content: &FrameContent) -> (Ax25FrameType, u8, u8, bool, Vec<u8>) {
-    match content {
-        FrameContent::UnnumberedInformation(ui) => {
-            (Ax25FrameType::Ui, 0, 0, ui.poll_or_final, ui.info.clone())
+/// RNR — local receive busy. Same command/response rules as RR.
+pub fn build_rnr(dest: &str, src: &str, nr: u8, poll_or_final: bool, as_command: bool) -> Vec<u8> {
+    build_rnr_via(dest, src, nr, poll_or_final, as_command, &[])
+}
+
+/// RNR through the same digipeater path as the link.
+pub fn build_rnr_via(
+    dest: &str,
+    src: &str,
+    nr: u8,
+    poll_or_final: bool,
+    as_command: bool,
+    via: &[&str],
+) -> Vec<u8> {
+    let content = FrameContent::ReceiveNotReady(ReceiveNotReady {
+        receive_sequence: nr & 7,
+        poll_or_final,
+    });
+    if as_command {
+        command_frame(dest, src, via, content)
+    } else {
+        response_frame(dest, src, via, content)
+    }
+}
+
+/// FRMR response — peer sent an illegal / unexpected control field.
+///
+/// Flag bits match the AX.25 names: `w` invalid control, `x` U/S with info,
+/// `y` info too long, `z` invalid N(R).
+pub fn build_frmr(
+    dest: &str,
+    src: &str,
+    final_: bool,
+    rejected_control: u8,
+    w: bool,
+    x: bool,
+    y: bool,
+    z: bool,
+    vr: u8,
+    vs: u8,
+    rejected_was_command: bool,
+) -> Vec<u8> {
+    build_frmr_via(
+        dest,
+        src,
+        final_,
+        rejected_control,
+        w,
+        x,
+        y,
+        z,
+        vr,
+        vs,
+        rejected_was_command,
+        &[],
+    )
+}
+
+/// FRMR through the digipeater path of the link.
+pub fn build_frmr_via(
+    dest: &str,
+    src: &str,
+    final_: bool,
+    rejected_control: u8,
+    w: bool,
+    x: bool,
+    y: bool,
+    z: bool,
+    vr: u8,
+    vs: u8,
+    rejected_was_command: bool,
+    via: &[&str],
+) -> Vec<u8> {
+    response_frame(
+        dest,
+        src,
+        via,
+        FrameContent::FrameReject(FrameReject {
+            final_bit: final_,
+            rejected_control_field_raw: rejected_control,
+            z,
+            y,
+            x,
+            w,
+            receive_sequence: vr & 7,
+            send_sequence: vs & 7,
+            command_response: if rejected_was_command {
+                CommandResponse::Command
+            } else {
+                CommandResponse::Response
+            },
+        }),
+    )
+}
+
+/// Control octet after the address field, if the frame is long enough.
+pub fn control_byte(payload: &[u8]) -> Option<u8> {
+    let end = payload.iter().position(|&b| b & 0x01 == 0x01)?;
+    payload.get(end + 1).copied()
+}
+
+fn protocol_id(pid: u8) -> ProtocolIdentifier {
+    match pid {
+        0x01 => ProtocolIdentifier::X25Plp,
+        0x06 => ProtocolIdentifier::CompressedTcpIp,
+        0x07 => ProtocolIdentifier::UncompressedTcpIp,
+        0x08 => ProtocolIdentifier::SegmentationFragment,
+        0xC3 => ProtocolIdentifier::TexnetDatagram,
+        0xC4 => ProtocolIdentifier::LinkQuality,
+        0xCA => ProtocolIdentifier::Appletalk,
+        0xCB => ProtocolIdentifier::AppletalkArp,
+        0xCC => ProtocolIdentifier::ArpaIp,
+        0xCD => ProtocolIdentifier::ArpaAddress,
+        0xCE => ProtocolIdentifier::Flexnet,
+        0xCF => ProtocolIdentifier::NetRom,
+        0xF0 => ProtocolIdentifier::None,
+        0xFF => ProtocolIdentifier::Escape,
+        pid if pid & 0b0011_0000 == 0b0001_0000 || pid & 0b0011_0000 == 0b0010_0000 => {
+            ProtocolIdentifier::Layer3Impl
         }
+        pid => ProtocolIdentifier::Unknown(pid),
+    }
+}
+
+fn pid_byte(pid: &ProtocolIdentifier) -> u8 {
+    match *pid {
+        ProtocolIdentifier::Layer3Impl => 0b0001_0000,
+        ProtocolIdentifier::X25Plp => 0x01,
+        ProtocolIdentifier::CompressedTcpIp => 0x06,
+        ProtocolIdentifier::UncompressedTcpIp => 0x07,
+        ProtocolIdentifier::SegmentationFragment => 0x08,
+        ProtocolIdentifier::TexnetDatagram => 0xC3,
+        ProtocolIdentifier::LinkQuality => 0xC4,
+        ProtocolIdentifier::Appletalk => 0xCA,
+        ProtocolIdentifier::AppletalkArp => 0xCB,
+        ProtocolIdentifier::ArpaIp => 0xCC,
+        ProtocolIdentifier::ArpaAddress => 0xCD,
+        ProtocolIdentifier::Flexnet => 0xCE,
+        ProtocolIdentifier::NetRom => 0xCF,
+        ProtocolIdentifier::None => 0xF0,
+        ProtocolIdentifier::Escape => 0xFF,
+        ProtocolIdentifier::Unknown(pid) => pid,
+    }
+}
+
+/// `(kind, ns, nr, poll, pid, info)`
+fn classify(content: &FrameContent) -> (Ax25FrameType, u8, u8, bool, u8, Vec<u8>) {
+    match content {
+        FrameContent::UnnumberedInformation(ui) => (
+            Ax25FrameType::Ui,
+            0,
+            0,
+            ui.poll_or_final,
+            pid_byte(&ui.pid),
+            ui.info.clone(),
+        ),
         FrameContent::SetAsynchronousBalancedMode(s) => {
-            (Ax25FrameType::Sabm, 0, 0, s.poll, Vec::new())
+            (Ax25FrameType::Sabm, 0, 0, s.poll, PID_NO_L3, Vec::new())
         }
         FrameContent::UnnumberedAcknowledge(ua) => {
-            (Ax25FrameType::Ua, 0, 0, ua.final_bit, Vec::new())
+            (Ax25FrameType::Ua, 0, 0, ua.final_bit, PID_NO_L3, Vec::new())
         }
-        FrameContent::Disconnect(d) => (Ax25FrameType::Disc, 0, 0, d.poll, Vec::new()),
-        FrameContent::DisconnectedMode(dm) => (Ax25FrameType::Dm, 0, 0, dm.final_bit, Vec::new()),
+        FrameContent::Disconnect(d) => (Ax25FrameType::Disc, 0, 0, d.poll, PID_NO_L3, Vec::new()),
+        FrameContent::DisconnectedMode(dm) => {
+            (Ax25FrameType::Dm, 0, 0, dm.final_bit, PID_NO_L3, Vec::new())
+        }
         FrameContent::ReceiveReady(rr) => (
             Ax25FrameType::Rr,
             0,
             rr.receive_sequence,
             rr.poll_or_final,
+            PID_NO_L3,
             Vec::new(),
         ),
         FrameContent::ReceiveNotReady(rnr) => (
@@ -949,6 +1166,7 @@ fn classify(content: &FrameContent) -> (Ax25FrameType, u8, u8, bool, Vec<u8>) {
             0,
             rnr.receive_sequence,
             rnr.poll_or_final,
+            PID_NO_L3,
             Vec::new(),
         ),
         FrameContent::Reject(rej) => (
@@ -956,17 +1174,21 @@ fn classify(content: &FrameContent) -> (Ax25FrameType, u8, u8, bool, Vec<u8>) {
             0,
             rej.receive_sequence,
             rej.poll_or_final,
+            PID_NO_L3,
             Vec::new(),
         ),
-        FrameContent::FrameReject(fr) => (Ax25FrameType::Frmr, 0, 0, fr.final_bit, Vec::new()),
+        FrameContent::FrameReject(fr) => {
+            (Ax25FrameType::Frmr, 0, 0, fr.final_bit, PID_NO_L3, Vec::new())
+        }
         FrameContent::Information(i) => (
             Ax25FrameType::Info,
             i.send_sequence,
             i.receive_sequence,
             i.poll,
+            pid_byte(&i.pid),
             i.info.clone(),
         ),
-        _ => (Ax25FrameType::Other, 0, 0, false, Vec::new()),
+        _ => (Ax25FrameType::Other, 0, 0, false, PID_NO_L3, Vec::new()),
     }
 }
 
@@ -1029,7 +1251,7 @@ pub fn classify_rej(vs_next: u8, rej_nr: u8) -> RecvRej {
 /// Decode a KISS payload (AX.25 without FCS).
 pub fn parse_frame(payload: &[u8]) -> Option<Ax25Frame> {
     let f = decode_frame(payload)?;
-    let (kind, ns, nr, poll, info) = classify(&f.content);
+    let (kind, ns, nr, poll, pid, info) = classify(&f.content);
     let command = !matches!(f.command_or_response, Some(CommandResponse::Response));
     Some(Ax25Frame {
         dest: f.destination.to_string(),
@@ -1041,6 +1263,8 @@ pub fn parse_frame(payload: &[u8]) -> Option<Ax25Frame> {
         nr,
         poll,
         command,
+        pid,
+        control: control_byte(payload).unwrap_or(0),
         info,
     })
 }
@@ -1075,6 +1299,31 @@ mod address_validation_tests {
         let frame = build_ui("APRS", "NL0MSK", &["WIDE1-1"; 9], b"test");
         assert!(parse_frame(&frame).is_none());
         assert!(repeat_if_ours(&frame, &["WIDE1-1".into()]).is_none());
+    }
+
+    #[test]
+    fn i_frame_pid_is_preserved_on_monitor_line() {
+        let raw = build_i_via_pid("NL0MSK", "NL1AS", 0, 0, false, b"ip", &[], 0xCC);
+        let frame = parse_frame(&raw).expect("I frame");
+        assert_eq!(frame.kind, Ax25FrameType::Info);
+        assert_eq!(frame.pid, 0xCC);
+        assert!(frame.monitor_line().contains("pid CC"));
+    }
+
+    #[test]
+    fn rnr_and_frmr_round_trip() {
+        let rnr = build_rnr("NL0MSK", "NL1AS", 3, true, false);
+        let parsed = parse_frame(&rnr).expect("RNR");
+        assert_eq!(parsed.kind, Ax25FrameType::Rnr);
+        assert_eq!(parsed.nr, 3);
+        assert!(parsed.poll);
+        assert!(!parsed.command);
+
+        let frmr = build_frmr("NL0MSK", "NL1AS", true, 0x41, false, false, true, false, 1, 2, true);
+        let parsed = parse_frame(&frmr).expect("FRMR");
+        assert_eq!(parsed.kind, Ax25FrameType::Frmr);
+        assert!(parsed.poll);
+        assert!(!parsed.command);
     }
 }
 

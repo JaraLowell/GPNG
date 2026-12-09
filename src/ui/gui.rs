@@ -673,6 +673,10 @@ pub struct GpGuiApp {
     window_dirty: bool,
     /// When the place last changed. The file is written after it settles.
     window_dirty_at: Instant,
+    /// Last hourly pad/monitor backup. First write is one hour after start.
+    pad_backup_at: Instant,
+    /// Exit cleanup already ran (close request, `on_exit`, or both).
+    exit_done: bool,
     /// ALT-Enter exclusive fullscreen (title bar off). Session-only.
     fullscreen: bool,
 }
@@ -697,7 +701,8 @@ fn inet_unix() -> i64 {
 
 impl GpGuiApp {
     pub fn new(ctx: &Context, cfg: Config, config_path: PathBuf, radio: RadioLink) -> Self {
-        let channels = cfg.session.channels.clamp(1, 15) as u8;
+        // GUI slots are independent of modem CHANNELS. Always start at 10, room to 16.
+        let channels = crate::tnc::GUI_CHANNEL_MIN;
         let mon_max = cfg.buffers.text_buffer.first().copied().unwrap_or(600) as usize;
         let ch_max = cfg.buffers.text_buffer.get(1).copied().unwrap_or(300) as usize;
         let spy_max = cfg.buffers.spy_buffer.max(1) as usize;
@@ -706,17 +711,18 @@ impl GpGuiApp {
         let mh_limit = cfg.buffers.mh_buffer.max(1) as usize;
         let log_dir = cfg.paths.log_dir.clone();
 
-        let mut pads = Vec::with_capacity(channels as usize + 1);
-        let mut channel_peer = Vec::with_capacity(channels as usize + 1);
-        let mut channel_lock = Vec::with_capacity(channels as usize + 1);
-        let mut channel_chat = Vec::with_capacity(channels as usize + 1);
-        let mut channel_unread = Vec::with_capacity(channels as usize + 1);
-        let mut qso_open = Vec::with_capacity(channels as usize + 1);
-        let mut gpw_armed = Vec::with_capacity(channels as usize + 1);
-        let mut channel_connecting = Vec::with_capacity(channels as usize + 1);
-        let mut channel_outgoing = Vec::with_capacity(channels as usize + 1);
-        let mut temp_slot_call = Vec::with_capacity(channels as usize + 1);
-        for n in 0..=channels {
+        let slot_cap = crate::tnc::GUI_CHANNEL_MAX;
+        let mut pads = Vec::with_capacity(slot_cap as usize + 1);
+        let mut channel_peer = Vec::with_capacity(slot_cap as usize + 1);
+        let mut channel_lock = Vec::with_capacity(slot_cap as usize + 1);
+        let mut channel_chat = Vec::with_capacity(slot_cap as usize + 1);
+        let mut channel_unread = Vec::with_capacity(slot_cap as usize + 1);
+        let mut qso_open = Vec::with_capacity(slot_cap as usize + 1);
+        let mut gpw_armed = Vec::with_capacity(slot_cap as usize + 1);
+        let mut channel_connecting = Vec::with_capacity(slot_cap as usize + 1);
+        let mut channel_outgoing = Vec::with_capacity(slot_cap as usize + 1);
+        let mut temp_slot_call = Vec::with_capacity(slot_cap as usize + 1);
+        for n in 0..=slot_cap {
             let max = if n == 0 { mon_max } else { ch_max };
             let mut pad = TextPad::new(max);
             if n == 0 {
@@ -735,11 +741,11 @@ impl GpGuiApp {
             channel_outgoing.push(false);
             temp_slot_call.push(None);
         }
-        let mut channel_via = Vec::with_capacity(channels as usize + 1);
-        let mut channel_down = Vec::with_capacity(channels as usize + 1);
-        let mut channel_down_wait = Vec::with_capacity(channels as usize + 1);
-        let mut channel_link_port = Vec::with_capacity(channels as usize + 1);
-        for _ in 0..=channels {
+        let mut channel_via = Vec::with_capacity(slot_cap as usize + 1);
+        let mut channel_down = Vec::with_capacity(slot_cap as usize + 1);
+        let mut channel_down_wait = Vec::with_capacity(slot_cap as usize + 1);
+        let mut channel_link_port = Vec::with_capacity(slot_cap as usize + 1);
+        for _ in 0..=slot_cap {
             channel_via.push(Vec::new());
             channel_down.push(Vec::new());
             channel_down_wait.push(None);
@@ -764,7 +770,7 @@ impl GpGuiApp {
         let mut box_pad = TextPad::new(box_max);
         box_pad.load_log(&padlog::box_path(&log_dir));
 
-        let slots = channels as usize + 1;
+        let slots = slot_cap as usize + 1;
         let console_bold = zoom_bold(cfg.session.zoom);
         install_console_font(ctx, console_bold);
         let icon_tex = load_icon_textures(ctx, &cfg.session.icon_file);
@@ -913,7 +919,7 @@ impl GpGuiApp {
             channel_peer,
             channel_last_call: load_last_calls(
                 &padlog::pads_dir(&log_dir).join("lastcall.txt"),
-                channels as usize + 1,
+                slots,
             ),
             channel_lock,
             rtt_probe: vec![None; slots],
@@ -925,7 +931,7 @@ impl GpGuiApp {
             last_gpw: String::new(),
             channel_connecting,
             channel_outgoing,
-            disconnecting: vec![false; channels as usize + 1],
+            disconnecting: vec![false; slots],
             next_packet_id: 0,
             temp_slot_call,
             channel_via,
@@ -943,7 +949,7 @@ impl GpGuiApp {
             show_connect_names: false,
             connect_radio_pick: None,
             connect_force_port: None,
-            channel_radio: vec![None; channels as usize + 1],
+            channel_radio: vec![None; slots],
             icon_tex,
             min_window_size_ppp: None,
             start_screen,
@@ -1063,6 +1069,8 @@ impl GpGuiApp {
             digipeat_seen: VecDeque::new(),
             window_dirty: false,
             window_dirty_at: Instant::now(),
+            pad_backup_at: Instant::now(),
+            exit_done: false,
             fullscreen: false,
         }
     }
@@ -1738,7 +1746,9 @@ impl GpGuiApp {
     /// Tell every path which channels it may answer. A channel already in use
     /// on the other path stays listed, with its callsign, but is marked taken.
     fn configure_sessions(&mut self) -> bool {
-        let configs = (1..=self.channels)
+        // Always offer the full GUI map (10..16) so another modem/iNET can land
+        // on the first free slot even when lower channels are busy elsewhere.
+        let configs = (1..=crate::tnc::GUI_CHANNEL_MAX)
             .map(|channel| ChannelConfig {
                 channel,
                 port: self.radio_port_for_channel(channel),
@@ -1819,9 +1829,10 @@ impl GpGuiApp {
                 outgoing,
             } => {
                 let idx = usize::from(channel);
-                if idx == 0 || idx > usize::from(self.channels) {
+                if idx == 0 || idx > usize::from(crate::tnc::GUI_CHANNEL_MAX) {
                     return;
                 }
+                self.note_gui_channel(channel);
                 if self.channel_linked(channel) {
                     let shown = self.channel_link_port.get(idx).and_then(|slot| *slot);
                     if shown.is_some() && shown != Some(port) {
@@ -1861,9 +1872,10 @@ impl GpGuiApp {
                 port,
                 reason,
             } => {
-                if !(1..=self.channels).contains(&channel) {
+                if !(1..=crate::tnc::GUI_CHANNEL_MAX).contains(&channel) {
                     return;
                 }
+                self.note_gui_channel(channel);
                 let shown = self
                     .channel_link_port
                     .get(usize::from(channel))
@@ -1880,9 +1892,10 @@ impl GpGuiApp {
                 remote,
                 data,
             } => {
-                if !(1..=self.channels).contains(&channel) {
+                if !(1..=crate::tnc::GUI_CHANNEL_MAX).contains(&channel) {
                     return;
                 }
+                self.note_gui_channel(channel);
                 self.note_rx_calls(channel, &remote, &local);
                 if let Some(bytes) = self.autobin_channel_text(channel, &data) {
                     self.note_seven_payload(channel, &bytes);
@@ -1891,9 +1904,10 @@ impl GpGuiApp {
             }
             SessionEvent::Acknowledged { channel, id } => self.note_bin_tx_ack(channel, id),
             SessionEvent::Reset { channel, reason } => {
-                if !(1..=self.channels).contains(&channel) {
+                if !(1..=crate::tnc::GUI_CHANNEL_MAX).contains(&channel) {
                     return;
                 }
+                self.note_gui_channel(channel);
                 let idx = usize::from(channel);
                 self.channel_connecting[idx] = self.channel_peer[idx].take();
                 if let Some(port) = self.channel_link_port.get_mut(idx) {
@@ -2002,31 +2016,56 @@ impl GpGuiApp {
     /// The bare pool name while this from↔to pair (either direction) is free,
     /// even when the free channel is 2 or 3. The next link of that same pair
     /// takes the next free SSID (`NAME-1` when the pool is the bare call,
-    /// `NAME-11` when it is `NAME-10`), including when the first link is on
-    /// another radio. `port` is the radio the connect goes out on; it does not
-    /// keep the old call. The number stays until that channel disconnects.
+    /// `NAME-11` when it is `NAME-10`). Dedicated names (`MYCALL-1`, `-10`)
+    /// are skipped. SSID steps only for the same radio (`port`).
     fn air_call_for_peer(
         &self,
         pool: &str,
         peer: &str,
         except: Option<u8>,
-        _port: u8,
+        port: u8,
     ) -> Option<String> {
         let mut circuits: Vec<(String, String)> = Vec::new();
-        for n in 1..=self.channels {
-            if except == Some(n) || !self.pool_name(n).eq_ignore_ascii_case(pool) {
+        let mut reserved: Vec<u8> = Vec::new();
+        let pool_base = crate::cipher::base_call(pool);
+        for n in 1..=crate::tnc::GUI_CHANNEL_MAX {
+            let named = self.effective_mycall(n);
+            if !crate::cipher::base_call(&named).eq_ignore_ascii_case(&pool_base) {
+                continue;
+            }
+            if !named.eq_ignore_ascii_case(pool) {
+                if let Some(ssid) = crate::tnc::occupied_ssid(&named, pool) {
+                    reserved.push(ssid);
+                }
+            }
+            if except == Some(n) {
+                continue;
+            }
+            let link_port = self
+                .channel_link_port
+                .get(usize::from(n))
+                .and_then(|slot| *slot)
+                .unwrap_or_else(|| self.radio_port_for_channel(n));
+            if link_port != port {
                 continue;
             }
             let Some(other) = self.channel_other_call(n) else {
                 continue;
             };
-            circuits.push((self.effective_mycall(n), other));
+            circuits.push((named, other));
         }
         let refs: Vec<(&str, &str)> = circuits
             .iter()
             .map(|(our, other)| (our.as_str(), other.as_str()))
             .collect();
-        crate::tnc::air_call_for_pair(pool, peer, &refs)
+        crate::tnc::air_call_for_pair_reserved(pool, peer, &refs, &reserved)
+    }
+
+    /// Grow the visible GUI bar when a higher slot is used (up to 16).
+    fn note_gui_channel(&mut self, channel: u8) {
+        if (1..=crate::tnc::GUI_CHANNEL_MAX).contains(&channel) && channel > self.channels {
+            self.channels = channel;
+        }
     }
 
     fn sync_channel_identities(&mut self) {
@@ -2555,7 +2594,17 @@ impl GpGuiApp {
             };
             format!("fm {src} to {dest}{via} ctl I pid F0")
         } else {
-            ax25::monitor_ctl_line(&src, &dest, &via, Ax25FrameType::Ui, 0, 0, false, true)
+            ax25::monitor_ctl_line(
+                &src,
+                &dest,
+                &via,
+                Ax25FrameType::Ui,
+                0,
+                0,
+                false,
+                true,
+                ax25::PID_NO_L3,
+            )
         };
         let port = self.heard_text_port(channel);
         let shown =
@@ -2829,6 +2878,7 @@ impl GpGuiApp {
         nr: u8,
         poll: bool,
         command: bool,
+        pid: u8,
         info_text: Option<&str>,
         heard_info: &str,
         heard_raw: Option<&[u8]>,
@@ -2846,7 +2896,7 @@ impl GpGuiApp {
         }
         let hdr = self.dress_monitor_line(
             &stamp_monitor_fm(&ax25::tag_kiss_port(
-                &ax25::monitor_ctl_line(src, dest, via, frame_kind, ns, nr, poll, command),
+                &ax25::monitor_ctl_line(src, dest, via, frame_kind, ns, nr, poll, command, pid),
                 port,
             )),
             port,
@@ -3083,6 +3133,7 @@ impl GpGuiApp {
             frame.nr,
             frame.poll,
             frame.command,
+            frame.pid,
             colored_info.as_deref(),
             heard_info,
             Some(frame.info.as_slice()),
@@ -9734,6 +9785,40 @@ impl GpGuiApp {
         self.box_pad.save_log(&padlog::box_path(dir));
     }
 
+    /// Once an hour while Backup is on, so a forced kill loses at most ~1 h.
+    fn maybe_backup_pads(&mut self) {
+        if !self.cfg.session.backup {
+            return;
+        }
+        if self.pad_backup_at.elapsed() < Duration::from_secs(60 * 60) {
+            return;
+        }
+        self.pad_backup_at = Instant::now();
+        self.save_pad_logs();
+        tracing::info!("hourly pad backup written");
+    }
+
+    /// Idempotent close path: pads, window place, MQTT, then COM/hostmode.
+    fn prepare_exit(&mut self) {
+        if self.exit_done {
+            return;
+        }
+        self.exit_done = true;
+        self.external_run.clear();
+        self.flush_window();
+        if self.cfg.session.backup {
+            self.save_pad_logs();
+        }
+        // Leave JHOST1 before the window drops the radio channels.
+        self.store_inet_enabled(matches!(
+            self.mqtt_phase,
+            MqttPhase::On | MqttPhase::Connecting
+        ));
+        self.stop_mqtt();
+        self.radio.shutdown();
+        crate::tnc::disarm_emergency_shutdown();
+    }
+
     fn show_session_bar(&self) -> bool {
         matches!(
             self.active,
@@ -10290,21 +10375,19 @@ fn eat_key(ctx: &Context, mods: egui::Modifiers, key: egui::Key) -> bool {
 
 impl eframe::App for GpGuiApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.external_run.clear();
-        self.flush_window();
-        if self.cfg.session.backup {
-            self.save_pad_logs();
-        }
-        // Leave JHOST1 before the window drops the radio channels.
-        self.store_inet_enabled(matches!(
-            self.mqtt_phase,
-            MqttPhase::On | MqttPhase::Connecting
-        ));
-        self.stop_mqtt();
-        self.radio.shutdown();
+        self.prepare_exit();
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // Close / logoff / Restart Manager: write pads before the loop dies.
+        // Full COM teardown stays in `on_exit` / the WM_ENDSESSION hook so this
+        // frame does not talk to a radio that was just shut down.
+        if !self.exit_done && ctx.input(|i| i.viewport().close_requested()) {
+            self.flush_window();
+            if self.cfg.session.backup {
+                self.save_pad_logs();
+            }
+        }
         self.mqtt_after_modem_setup();
         self.touch_sysop_activity(ctx);
         self.sync_console_font(ctx);
@@ -10317,6 +10400,7 @@ impl eframe::App for GpGuiApp {
         self.flush_own_tx();
         self.poll_qrt_disconnects();
         self.maybe_hour_gong();
+        self.maybe_backup_pads();
         self.maybe_clean_mheard();
         self.poll_beacon();
         let now = Instant::now();
@@ -11484,6 +11568,7 @@ impl GpGuiApp {
         if !self.radio.is_open() {
             let mut tnc = self.cfg.tnc.clone();
             tnc.runtime_log_dir = self.cfg.paths.log_dir.clone();
+            tnc.runtime_modem_max = self.cfg.session.channels.clamp(1, 10) as u8;
             let (events, cmd_tx) = self.radio.open(self.cfg.serial.clone(), tnc);
             self.events = events;
             self.cmd_tx = cmd_tx;
@@ -14468,9 +14553,9 @@ impl GpGuiApp {
             SessionCommand::Connect { port, .. } | SessionCommand::Unproto { port, .. } => {
                 *port == MQTT_PORT
             }
-            SessionCommand::Disconnect { channel } | SessionCommand::Send { channel, .. } => {
-                self.channel_on_mqtt(*channel)
-            }
+            SessionCommand::Disconnect { channel }
+            | SessionCommand::Send { channel, .. }
+            | SessionCommand::SetRxBusy { channel, .. } => self.channel_on_mqtt(*channel),
             SessionCommand::Configure(_) | SessionCommand::UnprotoBroadcast { .. } => false,
         }
     }
@@ -14497,7 +14582,7 @@ impl GpGuiApp {
             return;
         };
         let _ = tx.try_send(MqttCmd::Calls(self.own_air_calls()));
-        let configs = (1..=self.channels)
+        let configs = (1..=crate::tnc::GUI_CHANNEL_MAX)
             .map(|channel| ChannelConfig {
                 channel,
                 port: MQTT_PORT,
@@ -16637,14 +16722,6 @@ impl ModemFace {
     }
 }
 
-fn com_badge(port: &str) -> String {
-    let port = port.trim();
-    if port.is_empty() {
-        "COM".into()
-    } else {
-        port.to_string()
-    }
-}
 
 struct HeardSheetRow {
     date: String,
@@ -17016,20 +17093,27 @@ fn modem_faces(cfg: &Config) -> Vec<ModemFace> {
             .links
             .iter()
             .filter(|link| link.is_enabled())
-            .map(|link| {
-                let label = if link.uses_tcp() {
-                    "TCP".into()
-                } else {
-                    com_badge(&link.serial_port)
-                };
-                ModemFace::new(label)
-            })
+            .map(|link| ModemFace::new(crate::tnc::modem_name_from_link(link)))
             .collect::<Vec<_>>(),
-        HostProtocol::Kiss if cfg.tnc.kiss_use_tcp() => vec![ModemFace::new("TCP".into())],
-        _ => vec![ModemFace::new(com_badge(&cfg.serial.port))],
+        HostProtocol::Kiss if cfg.tnc.kiss_use_tcp() => {
+            vec![ModemFace::new(crate::config::display_modem_name(
+                "",
+                &cfg.serial.port,
+                true,
+            ))]
+        }
+        _ => vec![ModemFace::new(crate::config::display_modem_name(
+            "",
+            &cfg.serial.port,
+            false,
+        ))],
     };
     if faces.is_empty() {
-        vec![ModemFace::new(com_badge(&cfg.serial.port))]
+        vec![ModemFace::new(crate::config::display_modem_name(
+            "",
+            &cfg.serial.port,
+            cfg.tnc.kiss_use_tcp(),
+        ))]
     } else {
         faces
     }
@@ -18896,6 +18980,11 @@ pub fn run(cfg: Config, config_path: PathBuf, radio: RadioLink) -> anyhow::Resul
         viewport = viewport.with_maximized(true);
     }
 
+    // Logoff / shutdown: close COM from WM_ENDSESSION if egui never runs again.
+    crate::tnc::arm_emergency_shutdown(radio.clone());
+    #[cfg(windows)]
+    winit::platform::windows::set_session_ending_hook(Some(crate::tnc::run_emergency_shutdown));
+
     let native = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -18903,7 +18992,7 @@ pub fn run(cfg: Config, config_path: PathBuf, radio: RadioLink) -> anyhow::Resul
 
     let cfg = Arc::new(cfg);
     let config_path = Arc::new(config_path);
-    eframe::run_native(
+    let ui_result = eframe::run_native(
         &title,
         native,
         Box::new(move |cc| {
@@ -18911,7 +19000,13 @@ pub fn run(cfg: Config, config_path: PathBuf, radio: RadioLink) -> anyhow::Resul
             Ok(Box::new(app))
         }),
     )
-    .map_err(|e| anyhow::anyhow!("eframe: {e}"))?;
+    .map_err(|e| anyhow::anyhow!("eframe: {e}"));
+
+    #[cfg(windows)]
+    winit::platform::windows::set_session_ending_hook(None);
+    crate::tnc::disarm_emergency_shutdown();
+
+    ui_result?;
     Ok(())
 }
 

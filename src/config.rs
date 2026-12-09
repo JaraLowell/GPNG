@@ -209,7 +209,9 @@ impl Config {
 
         cfg.capture_own_calls();
         cfg.normalize_spy_calls();
-        cfg.session.channels = cfg.session.channels.clamp(1, 15);
+        // CHANNELS = per-modem max connections (not GUI slot count). GUI is always 10..16.
+        cfg.session.channels = cfg.session.channels.clamp(1, 10);
+        cfg.tnc.runtime_modem_max = cfg.session.channels.clamp(1, 10) as u8;
         cfg.session.language = crate::i18n::migrate_language(&cfg.session.language);
         crate::i18n::set_language(&cfg.session.language);
         // Relative dirs follow Config.toml, so a release copy works even when
@@ -1285,6 +1287,7 @@ impl SerialConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionConfig {
+    /// Per-modem max connections (`CHANNELS`), `1..=10`. Not the GUI slot count.
     pub channels: u32,
     /// `MAXSPY`. How many spy windows the session bar shows. GP DOS allows 1..=8.
     pub max_spy: u32,
@@ -1651,6 +1654,35 @@ mod buffer_step_tests {
     }
 }
 
+#[cfg(test)]
+mod modem_name_tests {
+    use super::{display_modem_name, TncLink};
+
+    #[test]
+    fn custom_alias_wins_over_com_and_tcp() {
+        assert_eq!(display_modem_name("CB24", "COM6", false), "CB24");
+        assert_eq!(display_modem_name("Lora", "COM8", true), "Lora");
+    }
+
+    #[test]
+    fn fm_or_empty_falls_back_to_physical() {
+        assert_eq!(display_modem_name("fm", "COM6", false), "COM6");
+        assert_eq!(display_modem_name("", "COM7", false), "COM7");
+        assert_eq!(display_modem_name("fm", "", true), "TCP");
+        assert_eq!(display_modem_name("", "", false), "COM");
+    }
+
+    #[test]
+    fn link_display_name_matches_helper() {
+        let mut link = TncLink::default();
+        link.serial_port = "COM6".into();
+        link.alias = "70CM".into();
+        assert_eq!(link.display_name(), "70CM");
+        link.alias = "fm".into();
+        assert_eq!(link.display_name(), "COM6");
+    }
+}
+
 /// Filesystem layout — legacy `*DIR` keys.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1765,6 +1797,13 @@ pub struct TncConfig {
     /// Not stored. Empty uses `data/LOG`.
     #[serde(skip)]
     pub runtime_log_dir: PathBuf,
+    /// Per-modem max connections from `[session].channels` (`1..=10`). Not in TOML.
+    #[serde(skip)]
+    pub runtime_modem_max: u8,
+    /// Alias for this driver instance (TFPCX child). Empty means resolve from
+    /// [`Self::links`] or fall back to the COM / TCP name.
+    #[serde(skip)]
+    pub runtime_alias: String,
     /// TFPCX hardware links. Empty unless protocol is `tfpcx`. At most three are used.
     pub links: Vec<TncLink>,
 }
@@ -1826,8 +1865,17 @@ impl Default for TncConfig {
             runtime_mycall: String::new(),
             runtime_own_calls: Vec::new(),
             runtime_log_dir: PathBuf::new(),
+            runtime_modem_max: 10,
+            runtime_alias: String::new(),
             links: Vec::new(),
         }
+    }
+}
+
+impl TncConfig {
+    /// Max simultaneous connects on one modem (`1..=10`).
+    pub fn modem_max(&self) -> u8 {
+        self.runtime_modem_max.clamp(1, 10)
     }
 }
 
@@ -1866,7 +1914,69 @@ pub fn link_alias_is_default(alias: &str) -> bool {
     alias.is_empty() || alias.eq_ignore_ascii_case("fm")
 }
 
+/// Status-bar and message name for one modem.
+///
+/// A custom alias (`CB24`, `70CM`, …) wins. When the alias is empty or `fm`,
+/// the physical link is shown: `TCP` or the COM port string (`COM6`).
+pub fn display_modem_name(alias: &str, serial_port: &str, tcp: bool) -> String {
+    let alias = normalize_link_alias(alias);
+    if !link_alias_is_default(&alias) {
+        return alias;
+    }
+    if tcp {
+        return "TCP".into();
+    }
+    let port = serial_port.trim();
+    if port.is_empty() {
+        "COM".into()
+    } else {
+        port.to_string()
+    }
+}
+
+/// Resolve the on-screen modem name from live serial settings and TNC config.
+///
+/// Prefers [`TncConfig::runtime_alias`], then a matching TFPCX link row, then
+/// the physical COM / TCP name. Call this from drivers and UI instead of
+/// formatting `COM…` locally.
+pub fn display_modem_name_for(serial: &SerialConfig, tnc: &TncConfig) -> String {
+    if !link_alias_is_default(&tnc.runtime_alias) {
+        return normalize_link_alias(&tnc.runtime_alias);
+    }
+    if let Some(link) = tnc
+        .links
+        .iter()
+        .find(|link| link.is_enabled() && link_matches_modem(link, serial, tnc))
+    {
+        return link.display_name();
+    }
+    display_modem_name("", &serial.port, tnc.kiss_use_tcp())
+}
+
+fn link_matches_modem(link: &TncLink, serial: &SerialConfig, tnc: &TncConfig) -> bool {
+    if link.uses_tcp() {
+        tnc.kiss_use_tcp()
+            && link
+                .tcp_host
+                .trim()
+                .eq_ignore_ascii_case(tnc.kiss_tcp_host.trim())
+            && link.tcp_port == tnc.kiss_tcp_port
+    } else {
+        !tnc.kiss_use_tcp()
+            && !serial.port.trim().is_empty()
+            && link
+                .serial_port
+                .trim()
+                .eq_ignore_ascii_case(serial.port.trim())
+    }
+}
+
 impl TncLink {
+    /// Status-bar / message name: custom alias, else `TCP` or the COM port.
+    pub fn display_name(&self) -> String {
+        display_modem_name(&self.alias, &self.serial_port, self.uses_tcp())
+    }
+
     pub fn is_enabled(&self) -> bool {
         !matches!(
             self.protocol.trim().to_ascii_lowercase().as_str(),

@@ -160,7 +160,7 @@ pub fn run(
     events: mpsc::Sender<TncEvent>,
     mut commands: mpsc::Receiver<TncCommand>,
 ) -> Result<(), TncError> {
-    let label = kiss_badge(&serial, &tnc_cfg);
+    let label = crate::tnc::modem_name(&serial, &tnc_cfg);
     let mut failures = 0u8;
     loop {
         match run_link(
@@ -204,17 +204,6 @@ pub fn run(
     }
 }
 
-fn kiss_badge(serial: &SerialConfig, tnc_cfg: &TncConfig) -> String {
-    if tnc_cfg.kiss_use_tcp() {
-        return "TCP".into();
-    }
-    let port = serial.port.trim();
-    if port.is_empty() {
-        "COM".into()
-    } else {
-        port.to_string()
-    }
-}
 
 fn run_link(
     serial: &SerialConfig,
@@ -244,10 +233,17 @@ fn run_link(
         return super::super::reconnect::Attempt::Again(err);
     }
 
-    let status = if link.is_tcp() {
-        format!("TCP OPEN {} — KISS listen", link.label())
+    let detail = link.label();
+    let status = if detail.eq_ignore_ascii_case(label) || detail.starts_with(label) {
+        if link.is_tcp() {
+            format!("TCP OPEN {detail} — KISS listen")
+        } else {
+            format!("serial OPEN {detail} — KISS listen")
+        }
+    } else if link.is_tcp() {
+        format!("TCP OPEN {label} ({detail}) — KISS listen")
     } else {
-        format!("serial OPEN {} — KISS listen", link.label())
+        format!("serial OPEN {label} ({detail}) — KISS listen")
     };
     *failures = 0;
     let _ = events.blocking_send(TncEvent::Modem {
@@ -367,7 +363,7 @@ fn park_kiss(
         release_serial(link, tnc_cfg);
     }
     drop(std::mem::replace(link, KissLink::Idle));
-    let label = kiss_badge(serial, tnc_cfg);
+    let label = crate::tnc::modem_name(serial, tnc_cfg);
     let _ = events.blocking_send(TncEvent::Modem {
         index: 0,
         label: label.clone(),
@@ -394,14 +390,14 @@ fn recycle_serial(
     link.flush_input();
     let timing = load_kiss_params(tnc_cfg);
     apply_configured_params(link, tnc_cfg, &timing, events)?;
+    let label = crate::tnc::modem_name(serial, tnc_cfg);
     let _ = events.blocking_send(TncEvent::Modem {
         index: 0,
-        label: kiss_badge(serial, tnc_cfg),
+        label: label.clone(),
         phase: super::super::LinkPhase::Open,
     });
     let _ = events.blocking_send(TncEvent::Status(format!(
-        "serial OPEN {} — serial refresh",
-        link.label()
+        "serial OPEN {label} — serial refresh"
     )));
     publish_kiss_timing_banner(tnc_cfg, &timing, events);
     Ok(())
@@ -538,9 +534,9 @@ fn handle_command(
             if link.is_tcp() {
                 *link = KissLink::open(serial, tnc_cfg)?;
                 link.watch(events.clone());
+                let label = crate::tnc::modem_name(serial, tnc_cfg);
                 let _ = events.blocking_send(TncEvent::Status(format!(
-                    "TCP OPEN {} — KISS listen",
-                    link.label()
+                    "TCP OPEN {label} — KISS listen"
                 )));
             } else {
                 link.leave_kiss_for_commands(tnc_cfg.kiss_dtr_pulse);

@@ -47,21 +47,30 @@ pub(super) fn same_endpoint(left: &ChannelConfig, right: &ChannelConfig) -> bool
 ///
 /// `circuits` are `(our call, their call)`. The same two calls in either
 /// order are one pair. The first link of that pair keeps the pool name,
-/// including when that name is already `CALL-10` on the BBS channel.
-/// The next link of the same pair takes the next free SSID after that
-/// number, then wraps through 0..=15. A different station stays on the
-/// pool name. `None` when SSIDs 0..=15 are already in use for this pair.
-pub(crate) fn air_call_for_pair(
+/// Pick the air call for `pool` answering `peer`.
+///
+/// The next link of the same pair takes the next free SSID after the pool
+/// number, then wraps through 0..=15. SSIDs in `reserved` are never chosen
+/// (dedicated identities such as `MYCALL-1` on channel 10, BBS `-10`, …).
+/// A different station stays on the pool name. `None` when every SSID is
+/// already in use for this pair.
+pub(crate) fn air_call_for_pair_reserved(
     pool: &str,
     peer: &str,
     circuits: &[(&str, &str)],
+    reserved: &[u8],
 ) -> Option<String> {
-    let ssid = pair_ssid(pool, peer, circuits)?;
+    let ssid = pair_ssid(pool, peer, circuits, reserved)?;
     Some(call_with_ssid(pool, ssid))
 }
 
-fn pair_ssid(pool: &str, peer: &str, circuits: &[(&str, &str)]) -> Option<u8> {
+fn pair_ssid(pool: &str, peer: &str, circuits: &[(&str, &str)], reserved: &[u8]) -> Option<u8> {
     let mut used = [false; 16];
+    for &ssid in reserved {
+        if (ssid as usize) < used.len() {
+            used[ssid as usize] = true;
+        }
+    }
     for &(a, b) in circuits {
         let Some(our) = our_call_in_circuit(pool, peer, a, b) else {
             continue;
@@ -114,7 +123,7 @@ fn our_call_in_circuit<'a>(pool: &str, peer: &str, a: &'a str, b: &'a str) -> Op
 
 /// SSID this call occupies against `pool`. `CALL-10` occupies 10 even when
 /// the pool itself is `CALL-10`, so a BBS does not consume the bare call.
-fn occupied_ssid(call: &str, pool: &str) -> Option<u8> {
+pub(crate) fn occupied_ssid(call: &str, pool: &str) -> Option<u8> {
     let base = crate::cipher::base_call(pool);
     if !crate::cipher::base_call(call).eq_ignore_ascii_case(&base) {
         return None;
@@ -222,6 +231,12 @@ pub enum SessionCommand {
         /// Application receipt, independent of wrapping AX.25 sequence numbers.
         id: Option<u64>,
     },
+    /// KISS/iNET only: local receive busy → RNR instead of RR until cleared.
+    /// WA8DED flow control stays inside the TNC hardware.
+    SetRxBusy {
+        channel: u8,
+        busy: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,11 +293,20 @@ pub(super) enum Action {
     Warning(String),
 }
 
+/// GUI QSO slots always start here; expand only when live links need more.
+pub const GUI_CHANNEL_MIN: u8 = 10;
+/// Hard ceiling for GUI mapping slots (overflow across modems / iNET).
+pub const GUI_CHANNEL_MAX: u8 = 16;
+/// Per-modem connection ceiling (WA8DED and KISS), including config `CHANNELS`.
+pub const MODEM_CHANNEL_MAX: u8 = 10;
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Settings {
     pub t1: Duration,
     pub t3: Duration,
     pub retries: u32,
+    /// Max simultaneous connects on one radio/modem (`1..=MODEM_CHANNEL_MAX`).
+    pub modem_max: u8,
 }
 
 impl Default for Settings {
@@ -291,6 +315,7 @@ impl Default for Settings {
             t1: Duration::from_secs(5),
             t3: Duration::from_secs(300),
             retries: 10,
+            modem_max: MODEM_CHANNEL_MAX,
         }
     }
 }
@@ -300,6 +325,7 @@ impl Settings {
         let timing = super::timing::timing_from_tnc_config(config);
         Self {
             t1: Duration::from_secs(u64::from(timing.frack.unwrap_or(5).max(1))),
+            modem_max: config.modem_max(),
             ..Self::default()
         }
     }
@@ -332,7 +358,10 @@ struct Link {
     vs: u8,
     va: u8,
     vr: u8,
+    /// Peer sent RNR — pause our I-frame TX.
     busy: bool,
+    /// We cannot accept more I-frames — TX RNR instead of RR.
+    rx_busy: bool,
     reject_sent: bool,
     received: bool,
     queued: VecDeque<Packet>,
@@ -343,8 +372,8 @@ struct Link {
     activity: Instant,
     local_peer: Option<u8>,
     awaiting_write: bool,
-    /// The peer has moved past SABM/UA. Until then a repeated SABM is the
-    /// same handshake, not another connection.
+    /// Handshake done and first I/RR data ack heard. Until then a repeated
+    /// SABM is the same handshake, not another connection.
     established: bool,
 }
 
@@ -359,6 +388,7 @@ impl Link {
             va: 0,
             vr: 0,
             busy: false,
+            rx_busy: false,
             reject_sent: false,
             received: false,
             queued: VecDeque::new(),
@@ -377,6 +407,7 @@ impl Link {
         self.va = 0;
         self.vr = 0;
         self.busy = false;
+        self.rx_busy = false;
         self.reject_sent = false;
         self.received = false;
         self.queued.clear();
@@ -419,6 +450,58 @@ impl Link {
                 self.vr,
                 pf,
                 command,
+                &refs(&self.via),
+            ),
+            out,
+        );
+    }
+
+    fn rnr(&self, pf: bool, command: bool, out: &mut Vec<Action>) {
+        self.tx(
+            ax25::build_rnr_via(
+                &self.remote,
+                &self.config.local,
+                self.vr,
+                pf,
+                command,
+                &refs(&self.via),
+            ),
+            out,
+        );
+    }
+
+    /// RR when clear, RNR while local RX is busy.
+    fn recv_ready(&self, pf: bool, command: bool, out: &mut Vec<Action>) {
+        if self.rx_busy {
+            self.rnr(pf, command, out);
+        } else {
+            self.rr(pf, command, out);
+        }
+    }
+
+    fn frmr(
+        &self,
+        rejected_control: u8,
+        w: bool,
+        x: bool,
+        y: bool,
+        z: bool,
+        rejected_was_command: bool,
+        out: &mut Vec<Action>,
+    ) {
+        self.tx(
+            ax25::build_frmr_via(
+                &self.remote,
+                &self.config.local,
+                true,
+                rejected_control,
+                w,
+                x,
+                y,
+                z,
+                self.vr,
+                self.vs,
+                rejected_was_command,
                 &refs(&self.via),
             ),
             out,
@@ -574,6 +657,7 @@ impl KissSessions {
         }
     }
 
+    #[allow(dead_code)] // kept for pin lookups when radio-stickiness checks return
     fn pinned_port(&self, local: &str, remote: &str) -> Option<u8> {
         let local = canonical_call(local).unwrap_or_else(|_| local.to_ascii_uppercase());
         let remote = canonical_call(remote).unwrap_or_else(|_| remote.to_ascii_uppercase());
@@ -860,27 +944,60 @@ impl KissSessions {
                     link.send_next(now, out);
                 }
             }
+            SessionCommand::SetRxBusy { channel, busy } => {
+                let link = self
+                    .links
+                    .get_mut(&channel)
+                    .ok_or_else(|| format!("ch{channel}: not connected"))?;
+                if link.state != State::Connected {
+                    return Err(format!("ch{channel}: not connected"));
+                }
+                if link.local_peer.is_some() {
+                    link.rx_busy = busy;
+                    return Ok(());
+                }
+                let was = link.rx_busy;
+                link.rx_busy = busy;
+                if was != busy {
+                    link.recv_ready(false, false, out);
+                }
+            }
         }
         Ok(())
     }
 
-    fn pair_circuits(&self) -> Vec<(String, String)> {
-        let mut circuits: Vec<_> = self
-            .links
+    /// Live `(our call, their call)` pairs on this radio only.
+    /// Other radios / iNET do not step this radio's SSID.
+    fn pair_circuits(&self, port: u8) -> Vec<(String, String)> {
+        self.links
             .values()
+            .filter(|link| link.config.port == port)
             .map(|link| (link.config.local.clone(), link.remote.clone()))
-            .collect();
-        circuits.extend(self.configs.values().filter_map(|config| {
-            if config.elsewhere && !self.links.contains_key(&config.channel) {
-                config
-                    .peer
-                    .as_ref()
-                    .map(|peer| (config.local.clone(), peer.clone()))
-            } else {
-                None
-            }
-        }));
-        circuits
+            .collect()
+    }
+
+    /// SSIDs tied to a dedicated channel identity for `pool` on this radio.
+    /// Bare/template `MYCALL` slots are not reserved; `MYCALL-1` / `-10` are.
+    fn reserved_ssids(&self, port: u8, pool: &str) -> Vec<u8> {
+        self.configs
+            .values()
+            .filter(|config| {
+                !config.elsewhere && (self.any_kiss_port || config.port == port)
+            })
+            .filter_map(|config| {
+                if config.local.eq_ignore_ascii_case(pool) {
+                    return None;
+                }
+                occupied_ssid(&config.local, pool)
+            })
+            .collect()
+    }
+
+    fn modem_links_on(&self, port: u8) -> usize {
+        self.links
+            .values()
+            .filter(|link| link.config.port == port)
+            .count()
     }
 
     /// UA whose source SSID is not the call we sent SABM to. The called
@@ -978,15 +1095,20 @@ impl KissSessions {
                 Ok(guard) => guard,
                 Err(reason) => return vec![Action::Warning(reason.into())],
             };
-            if let Some(accepted) = dedup.find(&frame.src, &frame.dest, now) {
+            if let Some(accepted) = dedup.find(port, &frame.src, &frame.dest, now) {
                 if accepted.owner != self.owner || accepted.port != port {
                     return out;
                 }
                 if let Some(link) = self.links.get(&accepted.channel) {
-                    reply_from(&frame, port, &link.config.local, &mut out);
-                    return out;
+                    // Handshake retry only. Once the link is established, another
+                    // SABM is a new QSO and must fall through to SSID bump.
+                    if !link.established {
+                        reply_from(&frame, port, &link.config.local, &mut out);
+                        return out;
+                    }
+                } else {
+                    dedup.release(self.owner, port, accepted.channel);
                 }
-                dedup.release(self.owner, port, accepted.channel);
             }
             if let Some(ch) = self.open_handshake(port, &frame.dest, &frame.src) {
                 if !dedup.has_capacity() {
@@ -1010,6 +1132,7 @@ impl KissSessions {
                     link.connected(true, &mut out);
                 }
                 dedup.record(
+                    port,
                     &frame.src,
                     &frame.dest,
                     Accepted {
@@ -1024,13 +1147,14 @@ impl KissSessions {
             if let Some(ch) = channel {
                 let state = self.links[&ch].state;
                 let local_peer = self.links[&ch].local_peer.is_some();
+                let established = self.links[&ch].established;
                 if state == State::Disconnecting || local_peer {
                     reply(&frame, port, false, &mut out);
                     return out;
                 }
-                // Digipeated SABM for a link that is already up is AX.25 reset
-                // of that circuit — not a second SSID (CALL-1) answer.
-                if !frame.via.is_empty() {
+                // Handshake not finished: peer likely missed our UA. Reset this
+                // channel, keep from/to, stay on this radio. VIA follows SABM.
+                if !established {
                     let local = self.links[&ch].config.local.clone();
                     if let Some(link) = self.links.get_mut(&ch) {
                         link.reset(now);
@@ -1039,9 +1163,25 @@ impl KissSessions {
                         link.via = ax25::reply_via(&frame.via);
                     }
                     reply_from(&frame, port, &local, &mut out);
+                    dedup.record(
+                        port,
+                        &frame.src,
+                        &frame.dest,
+                        Accepted {
+                            owner: self.owner,
+                            port,
+                            channel: ch,
+                            at: now,
+                        },
+                    );
                     return out;
                 }
-                // Direct SABM while the pair is up: another connection, next SSID.
+                // Link is up: a new SABM on this radio is another QSO. Fall
+                // through and answer as the next free SSID ({to}-1, -2, …).
+            }
+            if self.modem_links_on(port) >= usize::from(self.settings.modem_max) {
+                reply(&frame, port, false, &mut out);
+                return out;
             }
             if let Some(mut config) = self.incoming_config(port, &frame.dest) {
                 if !dedup.has_capacity() {
@@ -1049,14 +1189,16 @@ impl KissSessions {
                     out.push(Action::Warning("SABM deduplication table is full".into()));
                     return out;
                 }
-                // The pair counts on every radio. The station being connected
-                // to answers the next one as the next SSID (`CALL-1`).
-                let circuits = self.pair_circuits();
+                // Same radio only. Dedicated channel SSIDs are reserved.
+                let circuits = self.pair_circuits(port);
+                let reserved = self.reserved_ssids(port, &config.local);
                 let refs: Vec<(&str, &str)> = circuits
                     .iter()
                     .map(|(ours, theirs)| (ours.as_str(), theirs.as_str()))
                     .collect();
-                let Some(local) = air_call_for_pair(&config.local, &frame.src, &refs) else {
+                let Some(local) =
+                    air_call_for_pair_reserved(&config.local, &frame.src, &refs, &reserved)
+                else {
                     reply(&frame, port, false, &mut out);
                     return out;
                 };
@@ -1076,6 +1218,7 @@ impl KissSessions {
                 link.connected(false, &mut out);
                 self.links.insert(config.channel, link);
                 dedup.record(
+                    port,
                     &frame.src,
                     &frame.dest,
                     Accepted {
@@ -1129,12 +1272,10 @@ impl KissSessions {
                 State::Connecting => {
                     link.reset(now);
                     link.state = State::Connected;
-                    link.established = true;
+                    // Established only after the first I/RR data ack — not on UA.
                     link.connected(true, &mut out);
                 }
-                State::Connected => {
-                    link.established = true;
-                }
+                State::Connected => {}
                 State::Disconnecting => {
                     let link_port = link.config.port;
                     self.links.remove(&ch);
@@ -1150,6 +1291,11 @@ impl KissSessions {
             link.recover(now, "peer rejected a frame", &mut out);
             return out;
         }
+        if frame.kind == Ax25FrameType::Other {
+            link.frmr(frame.control, true, false, false, false, frame.command, &mut out);
+            link.recover(now, "unimplemented or invalid AX.25 control field", &mut out);
+            return out;
+        }
         if !matches!(
             frame.kind,
             Ax25FrameType::Info | Ax25FrameType::Rr | Ax25FrameType::Rnr | Ax25FrameType::Rej
@@ -1158,14 +1304,16 @@ impl KissSessions {
             return out;
         }
         if frame.info.len() > 256 {
+            link.frmr(frame.control, false, false, true, false, frame.command, &mut out);
             link.recover(now, "AX.25 information exceeds the receive limit", &mut out);
             return out;
         }
         if !link.acknowledge(frame.nr, &mut out) {
+            link.frmr(frame.control, false, false, false, true, frame.command, &mut out);
             link.recover(now, "invalid acknowledgement sequence", &mut out);
             return out;
         }
-        // I or RR means the peer heard the UA. The handshake is over.
+        // First I or RR after UA: peer confirmed the link. Handshake is done.
         link.established = true;
         link.activity = now;
         if frame.kind == Ax25FrameType::Info {
@@ -1180,10 +1328,10 @@ impl KissSessions {
                         remote: link.remote.clone(),
                         data: frame.info,
                     }));
-                    link.rr(frame.poll, false, &mut out);
+                    link.recv_ready(frame.poll, false, &mut out);
                 }
                 ax25::RecvI::Duplicate => {
-                    link.rr(frame.poll, false, &mut out);
+                    link.recv_ready(frame.poll, false, &mut out);
                 }
                 ax25::RecvI::Reject { expected, .. } => {
                     if !link.reject_sent {
@@ -1199,7 +1347,7 @@ impl KissSessions {
                             &mut out,
                         );
                     } else if frame.poll {
-                        link.rr(true, false, &mut out);
+                        link.recv_ready(true, false, &mut out);
                     }
                 }
             }
@@ -1212,13 +1360,14 @@ impl KissSessions {
                 link.retries = 0;
             }
             if frame.command && frame.poll {
-                link.rr(true, false, &mut out);
+                link.recv_ready(true, false, &mut out);
             }
             if frame.kind == Ax25FrameType::Rej {
                 match ax25::classify_rej(link.vs, frame.nr) {
                     ax25::RecvRej::Resend if !link.busy => link.retransmit(now, &mut out),
                     ax25::RecvRej::Ack => {}
                     ax25::RecvRej::Reset { .. } => {
+                        link.frmr(frame.control, false, false, false, true, frame.command, &mut out);
                         link.recover(now, "REJ N(R) outside the send window", &mut out);
                     }
                     ax25::RecvRej::Resend => {}
@@ -1237,26 +1386,36 @@ impl KissSessions {
             .any(|c| (self.any_kiss_port || c.port == port) && c.local == call)
     }
 
-    /// Free channel whose callsign is `local`. TFPCX may move it onto the radio that called.
+    /// Free channel whose callsign is `local`, or another free slot in the same
+    /// callsign pool (so a second QSO to `MYCALL-1` can land as `MYCALL-2`).
+    /// TFPCX may move it onto the radio that called.
     fn incoming_config(&self, port: u8, local: &str) -> Option<ChannelConfig> {
         let busy: Vec<u8> = self.links.keys().copied().collect();
         let taken = |channel: u8| busy.contains(&channel);
+        let on_port = |c: &&ChannelConfig| self.any_kiss_port || c.port == port;
         if let Some(config) = steer(
-            self.configs.values().filter(|c| c.port == port),
+            self.configs.values().filter(on_port),
             &taken,
             local,
         ) {
             let mut config = config.clone();
+            config.port = port;
             config.elsewhere = false;
             return Some(config);
         }
-        if !self.any_kiss_port {
-            return None;
-        }
-        steer(self.configs.values(), &taken, local).map(|config| {
+        // Exact identity is busy or absent: take the lowest free pool slot.
+        let base = crate::cipher::base_call(local);
+        self.configs.values().find(|c| {
+            on_port(&c)
+                && !c.elsewhere
+                && !taken(c.channel)
+                && crate::cipher::base_call(&c.local).eq_ignore_ascii_case(&base)
+        }).map(|config| {
             let mut config = config.clone();
             config.port = port;
             config.elsewhere = false;
+            // Answer from the requested pool name (SSID bump applied by caller).
+            config.local = local.to_string();
             config
         })
     }
@@ -1296,7 +1455,7 @@ impl KissSessions {
             match link.state {
                 State::Connecting => link.sabm(&mut out),
                 State::Disconnecting => link.disc(&mut out),
-                State::Connected => link.rr(true, true, &mut out),
+                State::Connected => link.recv_ready(true, true, &mut out),
             }
         }
         for ch in failed {
@@ -1311,39 +1470,11 @@ impl KissSessions {
         out
     }
 
-    /// Lock an unanswered probe onto the radio that sent UA or DM.
-    /// A connect that already named its radio does not move. Once the link
-    /// is up, hearing the station on another radio does not move it either.
-    /// Standalone KISS never calls this.
-    pub fn adopt_port(&mut self, port: u8, payload: &[u8]) -> bool {
-        let Some(frame) = ax25::parse_frame(payload) else {
-            return false;
-        };
-        if frame.command || !matches!(frame.kind, Ax25FrameType::Ua | Ax25FrameType::Dm) {
-            return false;
-        }
-        if self.find(port, &frame.dest, &frame.src).is_some() {
-            return false;
-        }
-        if self.pinned_port(&frame.dest, &frame.src).is_some() {
-            return false;
-        }
-        let Some(channel) = self.links.iter().find_map(|(&channel, link)| {
-            (link.state == State::Connecting
-                && link.config.local == frame.dest
-                && link.remote == frame.src
-                && link.config.port != port)
-                .then_some(channel)
-        }) else {
-            return false;
-        };
-        if let Some(link) = self.links.get_mut(&channel) {
-            link.config.port = port;
-        }
-        if let Some(config) = self.configs.get_mut(&channel) {
-            config.port = port;
-        }
-        true
+    /// Answers heard on another radio must not move a live or connecting circuit.
+    /// Digipeated UA/DM still complete via [`Self::receive`] on the circuit's radio.
+    /// Standalone KISS never needs this; TFPCX calls it so copies stay monitor-only.
+    pub fn adopt_port(&mut self, _port: u8, _payload: &[u8]) -> bool {
+        false
     }
 
     /// Credit a write to the circuit with these calls, whichever port carried it.
@@ -1488,7 +1619,8 @@ pub(super) fn command_channel(command: &SessionCommand) -> Option<u8> {
     match command {
         SessionCommand::Connect { channel, .. }
         | SessionCommand::Send { channel, .. }
-        | SessionCommand::Disconnect { channel } => Some(*channel),
+        | SessionCommand::Disconnect { channel }
+        | SessionCommand::SetRxBusy { channel, .. } => Some(*channel),
         _ => None,
     }
 }
@@ -1499,13 +1631,12 @@ pub(super) fn validate_configs(
     let mut result = BTreeMap::new();
     for mut config in configs {
         if config.channel == 0
-            || config.channel > 15
+            || config.channel > GUI_CHANNEL_MAX
             || !crate::tnc::is_logical_port(config.port)
         {
-            return Err(
-                "session channel must be 1..=15 and radio port must be KISS 0..15 or iNET 99"
-                    .into(),
-            );
+            return Err(format!(
+                "session channel must be 1..={GUI_CHANNEL_MAX} and radio port must be KISS 0..15 or iNET 99"
+            ));
         }
         config.local = canonical_call(&config.local)?;
         if let Some(peer) = &mut config.peer {
@@ -1613,7 +1744,7 @@ mod port_tests {
     }
 
     #[test]
-    fn simultaneous_radio_and_inet_accept_only_one_sabm() {
+    fn simultaneous_radio_and_inet_each_accept_on_their_port() {
         use std::sync::{Arc, Barrier};
         let dedup = SabmDedup::new(Duration::from_secs(2));
         let barrier = Arc::new(Barrier::new(2));
@@ -1634,6 +1765,7 @@ mod port_tests {
             .into_iter()
             .map(|worker| worker.join().unwrap())
             .collect();
+        // Dedup is per radio/port: radio and iNET may both take the same pair.
         assert_eq!(
             results
                 .iter()
@@ -1641,16 +1773,12 @@ mod port_tests {
                     .iter()
                     .any(|action| matches!(action, Action::Event(SessionEvent::Connected { .. }))))
                 .count(),
-            1
-        );
-        assert_eq!(
-            results.iter().filter(|actions| actions.is_empty()).count(),
-            1
+            2
         );
     }
 
     #[test]
-    fn sabm_window_preserves_retry_and_expires_from_first_acceptance() {
+    fn sabm_window_retries_reset_same_radio_without_blocking_other_ports() {
         let dedup = SabmDedup::new(Duration::from_millis(2000));
         let inet_port = crate::tnc::mqtt::MQTT_PORT;
         let mut radio = dedup_session(dedup.clone(), Owner::Radio, 1, 0);
@@ -1659,18 +1787,20 @@ mod port_tests {
         let now = Instant::now();
         let sabm = ax25::build_sabm("NL0MSK", "NL1AS");
         assert_eq!(connected_port(&radio.receive(0, &sabm, now)), Some(0));
-        assert!(radio.receive(1, &sabm, now).is_empty());
+        // Same pair already up on port 0: copy on another KISS port is not a channel move.
+        assert!(radio
+            .receive(1, &sabm, now)
+            .iter()
+            .all(|a| !matches!(a, Action::Event(SessionEvent::Connected { .. }))));
         let _ = radio.receive(0, &ax25::build_rr("NL0MSK", "NL1AS", 0, true, true), now);
         let retry = radio.receive(0, &sabm, now + Duration::from_millis(1999));
         assert!(retry.iter().any(|a| matches!(a, Action::Transmit { .. })));
         assert!(!retry
             .iter()
             .any(|a| matches!(a, Action::Event(SessionEvent::Connected { .. }))));
-        assert!(inet
-            .receive(inet_port, &sabm, now + Duration::from_millis(1999))
-            .is_empty());
+        // iNET is a different port: it may accept while the radio link is up.
         assert_eq!(
-            connected_port(&inet.receive(inet_port, &sabm, now + Duration::from_millis(2000))),
+            connected_port(&inet.receive(inet_port, &sabm, now + Duration::from_millis(1999))),
             Some(inet_port)
         );
     }
@@ -1705,6 +1835,7 @@ mod port_tests {
         let now = Instant::now();
         let mut state = dedup.lock().unwrap();
         state.record(
+            0,
             "NL1AS",
             "NL0MSK",
             Accepted {
@@ -1714,13 +1845,14 @@ mod port_tests {
                 at: now,
             },
         );
-        assert!(state.find("NL1AS", "NL0MSK", now).is_some());
-        assert!(state.find("NL2AS", "NL0MSK", now).is_none());
-        assert!(state.find("NL1AS", "NL0MSK-1", now).is_none());
+        assert!(state.find(0, "NL1AS", "NL0MSK", now).is_some());
+        assert!(state.find(1, "NL1AS", "NL0MSK", now).is_none());
+        assert!(state.find(0, "NL2AS", "NL0MSK", now).is_none());
+        assert!(state.find(0, "NL1AS", "NL0MSK-1", now).is_none());
     }
 
     #[test]
-    fn second_port_answers_the_same_station_as_ssid_1() {
+    fn second_port_answers_the_same_station_with_base_call() {
         let mut sessions = KissSessions::new(Settings::default());
         sessions.listen_on_every_kiss_port();
         let now = Instant::now();
@@ -1750,8 +1882,7 @@ mod port_tests {
             action,
             Action::Event(SessionEvent::Connected { local, .. }) if local == "NL0MSK"
         )));
-        // The pair is already up on port 1. Port 2 is a new connect, so the
-        // answer is NL0MSK-1. Port 1 is left alone.
+        // Another radio is its own SID space: answer as NL0MSK again.
         let second = sessions.receive(2, &ax25::build_sabm("NL0MSK", "NL1AS"), now);
         assert!(second.iter().any(|action| matches!(
             action,
@@ -1761,14 +1892,41 @@ mod port_tests {
                 local,
                 remote,
                 ..
-            }) if local == "NL0MSK-1" && remote == "NL1AS"
+            }) if local == "NL0MSK" && remote == "NL1AS"
         )));
+        // I-frame for the port-1 circuit heard on port 2 before that radio has
+        // its own link must not move or feed the port-1 channel machine.
+        let mut only = KissSessions::new(Settings::default());
+        only.listen_on_every_kiss_port();
+        assert!(only
+            .command(
+                SessionCommand::Configure(vec![
+                    ChannelConfig {
+                        channel: 1,
+                        port: 1,
+                        local: "NL0MSK".into(),
+                        elsewhere: false,
+                        peer: None,
+                    },
+                    ChannelConfig {
+                        channel: 2,
+                        port: 1,
+                        local: "NL0MSK".into(),
+                        elsewhere: false,
+                        peer: None,
+                    },
+                ]),
+                now,
+            )
+            .is_empty());
+        let _ = only.receive(1, &ax25::build_sabm("NL0MSK", "NL1AS"), now);
         let copy = ax25::build_i("NL0MSK", "NL1AS", 0, 0, false, b"heard on 2");
-        assert!(sessions.receive(2, &copy, now).is_empty());
+        assert!(only.receive(2, &copy, now).is_empty());
+        assert_eq!(only.links.get(&1).map(|l| l.config.port), Some(1));
     }
 
     #[test]
-    fn four_radios_answer_the_same_pair_with_distinct_on_air_calls() {
+    fn four_radios_answer_the_same_pair_with_base_call_each() {
         let mut sessions = KissSessions::new(Settings::default());
         sessions.listen_on_every_kiss_port();
         let now = Instant::now();
@@ -1788,23 +1946,21 @@ mod port_tests {
         let sabm = ax25::build_sabm("NL0MSK", "NL1AS");
         for (channel, port) in (1..=4).zip([0, 1, 7, 11]) {
             let actions = sessions.receive(port, &sabm, now);
-            let expected = if channel == 1 {
-                "NL0MSK".to_string()
-            } else {
-                format!("NL0MSK-{}", channel - 1)
-            };
-            assert!(actions.iter().any(|action| matches!(
+            assert!(
+                actions.iter().any(|action| matches!(
                 action,
                 Action::Event(SessionEvent::Connected { channel: ch, port: radio, local, remote, .. })
-                    if *ch == channel && *radio == port && local == &expected && remote == "NL1AS"
-            )), "{actions:?}");
+                    if *ch == channel && *radio == port && local == "NL0MSK" && remote == "NL1AS"
+            )),
+                "{actions:?}"
+            );
             assert!(
                 actions.iter().any(|action| match action {
                     Action::Transmit { port: radio, frame } => {
                         *radio == port
                             && ax25::parse_frame(frame).is_some_and(|reply| {
                                 reply.kind == Ax25FrameType::Ua
-                                    && reply.src == expected
+                                    && reply.src == "NL0MSK"
                                     && reply.dest == "NL1AS"
                             })
                     }
@@ -1863,6 +2019,7 @@ mod port_tests {
         assert!(sessions.links.get(&2).is_none());
         let rr = ax25::build_rr("NL0MSK", "NL1AS", 0, true, true);
         let _ = sessions.receive(1, &rr, now);
+        // Handshake done: another SABM on this radio is a new QSO as {to}-1.
         let again = sessions.receive(1, &ax25::build_sabm("NL0MSK", "NL1AS"), now);
         assert!(again.iter().any(|action| matches!(
             action,
@@ -1873,6 +2030,111 @@ mod port_tests {
                 ..
             }) if local == "NL0MSK-1" && remote == "NL1AS"
         )));
+        assert!(sessions.links.contains_key(&1));
+        assert!(sessions.links.contains_key(&2));
+    }
+
+    #[test]
+    fn dedicated_channel_ssid_is_skipped_on_second_qso() {
+        let mut sessions = KissSessions::new(Settings::default());
+        let now = Instant::now();
+        assert!(sessions
+            .command(
+                SessionCommand::Configure(vec![
+                    ChannelConfig {
+                        channel: 1,
+                        port: 0,
+                        local: "NL0MSK".into(),
+                        elsewhere: false,
+                        peer: None,
+                    },
+                    ChannelConfig {
+                        channel: 2,
+                        port: 0,
+                        local: "NL0MSK".into(),
+                        elsewhere: false,
+                        peer: None,
+                    },
+                    ChannelConfig {
+                        channel: 10,
+                        port: 0,
+                        local: "NL0MSK-1".into(),
+                        elsewhere: false,
+                        peer: None,
+                    },
+                ]),
+                now,
+            )
+            .is_empty());
+        let first = sessions.receive(0, &ax25::build_sabm("NL0MSK", "NL1AS"), now);
+        assert!(first.iter().any(|action| matches!(
+            action,
+            Action::Event(SessionEvent::Connected { channel: 1, local, .. }) if local == "NL0MSK"
+        )));
+        let _ = sessions.receive(0, &ax25::build_rr("NL0MSK", "NL1AS", 0, true, true), now);
+        let again = sessions.receive(0, &ax25::build_sabm("NL0MSK", "NL1AS"), now);
+        assert!(
+            again.iter().any(|action| matches!(
+                action,
+                Action::Event(SessionEvent::Connected {
+                    channel: 2,
+                    local,
+                    remote,
+                    ..
+                }) if local == "NL0MSK-2" && remote == "NL1AS"
+            )),
+            "dedicated MYCALL-1 on ch10 must be skipped: {again:?}"
+        );
+    }
+
+    #[test]
+    fn second_connect_to_dedicated_dash1_bumps_to_dash2() {
+        let mut sessions = KissSessions::new(Settings::default());
+        let now = Instant::now();
+        assert!(sessions
+            .command(
+                SessionCommand::Configure(vec![
+                    ChannelConfig {
+                        channel: 2,
+                        port: 0,
+                        local: "NL0MSK".into(),
+                        elsewhere: false,
+                        peer: None,
+                    },
+                    ChannelConfig {
+                        channel: 10,
+                        port: 0,
+                        local: "NL0MSK-1".into(),
+                        elsewhere: false,
+                        peer: None,
+                    },
+                ]),
+                now,
+            )
+            .is_empty());
+        let first = sessions.receive(0, &ax25::build_sabm("NL0MSK-1", "NL1AS"), now);
+        assert!(first.iter().any(|action| matches!(
+            action,
+            Action::Event(SessionEvent::Connected {
+                channel: 10,
+                local,
+                ..
+            }) if local == "NL0MSK-1"
+        )));
+        let _ = sessions.receive(0, &ax25::build_rr("NL0MSK-1", "NL1AS", 0, true, true), now);
+        let again = sessions.receive(0, &ax25::build_sabm("NL0MSK-1", "NL1AS"), now);
+        assert!(
+            again.iter().any(|action| matches!(
+                action,
+                Action::Event(SessionEvent::Connected {
+                    channel: 2,
+                    local,
+                    remote,
+                    ..
+                }) if local == "NL0MSK-2" && remote == "NL1AS"
+            )),
+            "second QSO to MYCALL-1 must count up: {again:?}"
+        );
     }
 
     #[test]
@@ -2010,11 +2272,13 @@ mod port_tests {
     }
 
     #[test]
-    fn unnamed_probe_locks_onto_the_radio_that_answers() {
+    fn unnamed_probe_stays_on_its_radio_when_answer_is_heard_elsewhere() {
         let (mut sessions, now) = connecting();
         let ua = ax25::build_ua("NL0MSK", "NL1AS", true);
-        assert!(sessions.adopt_port(2, &ua));
-        assert_eq!(connected_port(&sessions.receive(2, &ua, now)), Some(2));
+        assert!(!sessions.adopt_port(2, &ua));
+        // Copy on another radio is monitor-only for the channel machine.
+        assert!(sessions.receive(2, &ua, now).is_empty());
+        assert_eq!(connected_port(&sessions.receive(1, &ua, now)), Some(1));
     }
 
     /// NL6MSK on Lora connects via digi NL0MSK; UA comes back on 70cm.
@@ -2188,38 +2452,43 @@ mod port_tests {
 
 #[cfg(test)]
 mod ssid_tests {
-    use super::air_call_for_pair;
+    use super::air_call_for_pair_reserved;
 
     #[test]
     fn repeated_pair_steps_ssid_and_bbs_keeps_dash_10() {
         assert_eq!(
-            air_call_for_pair("NL0MSK", "NL1ACC", &[]).as_deref(),
+            air_call_for_pair_reserved("NL0MSK", "NL1ACC", &[], &[]).as_deref(),
             Some("NL0MSK")
         );
         let first = [("NL0MSK", "NL1ACC")];
         assert_eq!(
-            air_call_for_pair("NL0MSK", "NL1ACC", &first).as_deref(),
+            air_call_for_pair_reserved("NL0MSK", "NL1ACC", &first, &[]).as_deref(),
             Some("NL0MSK-1")
+        );
+        assert_eq!(
+            air_call_for_pair_reserved("NL0MSK", "NL1ACC", &first, &[1]).as_deref(),
+            Some("NL0MSK-2"),
+            "dedicated -1 is skipped"
         );
         // A different station still gets the pool name.
         assert_eq!(
-            air_call_for_pair("NL0MSK", "NL2ACC", &first).as_deref(),
+            air_call_for_pair_reserved("NL0MSK", "NL2ACC", &first, &[]).as_deref(),
             Some("NL0MSK")
         );
         // The BBS pool is CALL-10. The same station already on the bare call
         // does not push the BBS off -10, and the reverse does not consume SSID 0.
         let personal = [("NL0MSK", "NL1ACC")];
         assert_eq!(
-            air_call_for_pair("NL0MSK-10", "NL1ACC", &personal).as_deref(),
+            air_call_for_pair_reserved("NL0MSK-10", "NL1ACC", &personal, &[]).as_deref(),
             Some("NL0MSK-10")
         );
         let bbs = [("NL0MSK-10", "NL1ACC")];
         assert_eq!(
-            air_call_for_pair("NL0MSK", "NL1ACC", &bbs).as_deref(),
+            air_call_for_pair_reserved("NL0MSK", "NL1ACC", &bbs, &[]).as_deref(),
             Some("NL0MSK")
         );
         assert_eq!(
-            air_call_for_pair("NL0MSK-10", "NL1ACC", &bbs).as_deref(),
+            air_call_for_pair_reserved("NL0MSK-10", "NL1ACC", &bbs, &[]).as_deref(),
             Some("NL0MSK-11")
         );
 
@@ -2237,7 +2506,10 @@ mod ssid_tests {
             .iter()
             .map(|(ours, theirs)| (ours.as_str(), theirs.as_str()))
             .collect();
-        assert_eq!(air_call_for_pair("NL0MSK", "NL1ACC", &refs), None);
+        assert_eq!(
+            air_call_for_pair_reserved("NL0MSK", "NL1ACC", &refs, &[]),
+            None
+        );
         // Either direction is the same pair.
         circuits[0].0 = "NL1ACC".into();
         circuits[0].1 = "NL0MSK".into();
@@ -2245,6 +2517,527 @@ mod ssid_tests {
             .iter()
             .map(|(ours, theirs)| (ours.as_str(), theirs.as_str()))
             .collect();
-        assert_eq!(air_call_for_pair("NL0MSK", "NL1ACC", &refs), None);
+        assert_eq!(
+            air_call_for_pair_reserved("NL0MSK", "NL1ACC", &refs, &[]),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod via_connect_map_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn slots(port: u8, n: u8) -> Vec<ChannelConfig> {
+        (1..=n)
+            .map(|channel| ChannelConfig {
+                channel,
+                port,
+                local: "NL0MSK".into(),
+                elsewhere: false,
+                peer: None,
+            })
+            .collect()
+    }
+
+    fn connected(actions: &[Action]) -> Option<&SessionEvent> {
+        actions.iter().find_map(|a| match a {
+            Action::Event(event @ SessionEvent::Connected { .. }) => Some(event),
+            _ => None,
+        })
+    }
+
+    fn sabm_tx<'a>(actions: &'a [Action]) -> Option<&'a [u8]> {
+        actions.iter().find_map(|a| match a {
+            Action::Transmit { frame, .. } => {
+                let f = ax25::parse_frame(frame)?;
+                (f.kind == Ax25FrameType::Sabm).then_some(frame.as_slice())
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn digipeater_cap_is_eight_and_validate_rejects_nine() {
+        assert_eq!(ax25::digipeater_via_max(), 8);
+        assert!(validate_via((1..=8).map(|n| format!("DIGI{n}")).collect()).is_ok());
+        assert!(validate_via((1..=9).map(|n| format!("DIGI{n}")).collect()).is_err());
+    }
+
+    #[test]
+    fn single_modem_outbound_via_stays_on_link_and_gui_channel() {
+        let mut sessions = KissSessions::new(Settings::default());
+        let now = Instant::now();
+        assert!(sessions
+            .command(SessionCommand::Configure(slots(0, 3)), now)
+            .is_empty());
+        let via = vec!["NL0DIG".into(), "NL1DIG".into()];
+        let started = sessions.command(
+            SessionCommand::Connect {
+                channel: 1,
+                port: 0,
+                local: "NL0MSK".into(),
+                remote: "NL1AS".into(),
+                via: via.clone(),
+            },
+            now,
+        );
+        let frame = sabm_tx(&started).expect("SABM");
+        let parsed = ax25::parse_frame(frame).unwrap();
+        assert_eq!(parsed.via, via);
+        assert_eq!(sessions.links[&1].via, via);
+        assert_eq!(sessions.links[&1].config.port, 0);
+
+        // Digis already repeated: endpoint sees a completed path.
+        let ua = ax25::build_ua_via_complete("NL0MSK", "NL1AS", true, &["NL1DIG", "NL0DIG"]);
+        let up = sessions.receive(0, &ua, now);
+        match connected(&up) {
+            Some(SessionEvent::Connected {
+                channel: 1,
+                port: 0,
+                local,
+                remote,
+                ..
+            }) => {
+                assert_eq!(local, "NL0MSK");
+                assert_eq!(remote, "NL1AS");
+            }
+            other => panic!("expected GUI ch1 on port 0, got {other:?}"),
+        }
+        assert_eq!(sessions.links[&1].via, via);
+        assert_eq!(sessions.held_channels(), [1].into_iter().collect());
+    }
+
+    #[test]
+    fn single_modem_inbound_via_reverses_path_on_first_free_gui() {
+        let mut sessions = KissSessions::new(Settings::default());
+        let now = Instant::now();
+        assert!(sessions
+            .command(SessionCommand::Configure(slots(0, 3)), now)
+            .is_empty());
+        let sabm = ax25::build_sabm_via_complete("NL0MSK", "NL1AS", &["NL0DIG", "NL1DIG"]);
+        let actions = sessions.receive(0, &sabm, now);
+        match connected(&actions) {
+            Some(SessionEvent::Connected {
+                channel: 1,
+                port: 0,
+                local,
+                remote,
+                ..
+            }) => {
+                assert_eq!(local, "NL0MSK");
+                assert_eq!(remote, "NL1AS");
+            }
+            other => panic!("expected first free GUI 1, got {other:?}"),
+        }
+        assert_eq!(
+            sessions.links[&1].via,
+            vec!["NL1DIG".to_string(), "NL0DIG".to_string()]
+        );
+        let ua = actions.iter().find_map(|a| match a {
+            Action::Transmit { frame, .. } => ax25::parse_frame(frame),
+            _ => None,
+        });
+        let ua = ua.expect("UA");
+        assert_eq!(ua.kind, Ax25FrameType::Ua);
+        assert_eq!(ua.via, vec!["NL1DIG".to_string(), "NL0DIG".to_string()]);
+    }
+
+    #[test]
+    fn cross_modem_via_keeps_circuit_radio_and_completes() {
+        let mut sessions = KissSessions::new(Settings::default());
+        sessions.listen_on_every_kiss_port();
+        let now = Instant::now();
+        let lora = 0u8;
+        let cm70 = 1u8;
+        assert!(sessions
+            .command(
+                SessionCommand::Configure(vec![
+                    ChannelConfig {
+                        channel: 1,
+                        port: lora,
+                        local: "NL6MSK".into(),
+                        elsewhere: false,
+                        peer: None,
+                    },
+                    ChannelConfig {
+                        channel: 2,
+                        port: cm70,
+                        local: "NL0MSK".into(),
+                        elsewhere: false,
+                        peer: None,
+                    },
+                ]),
+                now,
+            )
+            .is_empty());
+        let started = sessions.command(
+            SessionCommand::Connect {
+                channel: 1,
+                port: lora,
+                local: "NL6MSK".into(),
+                remote: "NL1AS".into(),
+                via: vec!["NL0MSK".into()],
+            },
+            now,
+        );
+        assert!(started
+            .iter()
+            .any(|a| matches!(a, Action::Transmit { port: p, .. } if *p == lora)));
+        assert_eq!(sessions.links[&1].config.port, lora);
+        assert_eq!(sessions.links[&1].via, vec!["NL0MSK".to_string()]);
+
+        // Digipeated UA arrives on the other radio; circuit stays on Lora.
+        let ua = ax25::build_ua_via("NL6MSK", "NL1AS", true, &["NL0MSK"]);
+        let actions = sessions.receive(cm70, &ua, now);
+        match connected(&actions) {
+            Some(SessionEvent::Connected {
+                channel: 1,
+                port: p,
+                local,
+                remote,
+                ..
+            }) => {
+                assert_eq!(*p, lora);
+                assert_eq!(local, "NL6MSK");
+                assert_eq!(remote, "NL1AS");
+            }
+            other => panic!("expected stay on Lora GUI 1, got {other:?}"),
+        }
+        assert_eq!(sessions.links[&1].config.port, lora);
+        assert!(!sessions.adopt_port(cm70, &ua));
+    }
+
+    #[test]
+    fn long_via_path_up_to_eight_hops_on_connect() {
+        let mut sessions = KissSessions::new(Settings::default());
+        let now = Instant::now();
+        assert!(sessions
+            .command(SessionCommand::Configure(slots(0, 2)), now)
+            .is_empty());
+        let hops: Vec<String> = (1..=8).map(|n| format!("DIGI{n}")).collect();
+        let started = sessions.command(
+            SessionCommand::Connect {
+                channel: 1,
+                port: 0,
+                local: "NL0MSK".into(),
+                remote: "NL1AS".into(),
+                via: hops.clone(),
+            },
+            now,
+        );
+        let frame = sabm_tx(&started).expect("SABM with 8 vias");
+        let parsed = ax25::parse_frame(frame).unwrap();
+        assert_eq!(parsed.via.len(), 8);
+        assert_eq!(parsed.via, hops);
+        assert_eq!(sessions.links[&1].via, hops);
+
+        let inbound = ax25::build_sabm_via_complete(
+            "NL0MSK",
+            "NL2AS",
+            &hops.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let actions = sessions.receive(0, &inbound, now);
+        match connected(&actions) {
+            Some(SessionEvent::Connected { channel: 2, .. }) => {}
+            other => panic!("expected GUI 2 for second via path, got {other:?}"),
+        }
+        assert_eq!(
+            sessions.links[&2].via,
+            hops.iter().rev().cloned().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn multiconnect_maps_gui_1_then_2_with_ssid_bump() {
+        let mut sessions = KissSessions::new(Settings::default());
+        let now = Instant::now();
+        assert!(sessions
+            .command(SessionCommand::Configure(slots(0, 4)), now)
+            .is_empty());
+        let a = sessions.receive(0, &ax25::build_sabm("NL0MSK", "NL1AS"), now);
+        match connected(&a) {
+            Some(SessionEvent::Connected {
+                channel: 1,
+                local,
+                remote,
+                ..
+            }) => {
+                assert_eq!(local, "NL0MSK");
+                assert_eq!(remote, "NL1AS");
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = sessions.receive(0, &ax25::build_rr("NL0MSK", "NL1AS", 0, true, true), now);
+        let b = sessions.receive(0, &ax25::build_sabm("NL0MSK", "NL1AS"), now);
+        match connected(&b) {
+            Some(SessionEvent::Connected {
+                channel: 2,
+                local,
+                remote,
+                ..
+            }) => {
+                assert_eq!(local, "NL0MSK-1");
+                assert_eq!(remote, "NL1AS");
+            }
+            other => panic!("expected GUI 2 as -1, got {other:?}"),
+        }
+        let c = sessions.receive(
+            0,
+            &ax25::build_sabm_via_complete("NL0MSK", "NL3AS", &["NL0DIG"]),
+            now,
+        );
+        match connected(&c) {
+            Some(SessionEvent::Connected {
+                channel: 3,
+                local,
+                remote,
+                ..
+            }) => {
+                assert_eq!(local, "NL0MSK");
+                assert_eq!(remote, "NL3AS");
+            }
+            other => panic!("different peer still first free pool slot: {other:?}"),
+        }
+        assert_eq!(sessions.held_channels(), [1, 2, 3].into_iter().collect());
+    }
+
+    #[test]
+    fn fail_connect_when_modem_full_returns_dm_without_stealing_gui() {
+        let mut sessions = KissSessions::new(Settings {
+            modem_max: 1,
+            ..Settings::default()
+        });
+        let now = Instant::now();
+        assert!(sessions
+            .command(SessionCommand::Configure(slots(0, 3)), now)
+            .is_empty());
+        let first = sessions.receive(0, &ax25::build_sabm("NL0MSK", "NL1AS"), now);
+        assert!(connected(&first).is_some());
+        let held = sessions.held_channels();
+        let refuse = sessions.receive(0, &ax25::build_sabm("NL0MSK", "NL2AS"), now);
+        assert!(
+            connected(&refuse).is_none(),
+            "modem_max=1 must not open GUI 2: {refuse:?}"
+        );
+        assert!(refuse.iter().any(|a| match a {
+            Action::Transmit { frame, .. } => {
+                ax25::parse_frame(frame).is_some_and(|f| f.kind == Ax25FrameType::Dm)
+            }
+            _ => false,
+        }));
+        assert_eq!(sessions.held_channels(), held);
+    }
+
+    #[test]
+    fn fail_outbound_when_gui_channel_busy() {
+        let mut sessions = KissSessions::new(Settings::default());
+        let now = Instant::now();
+        assert!(sessions
+            .command(SessionCommand::Configure(slots(0, 2)), now)
+            .is_empty());
+        assert!(sessions
+            .command(
+                SessionCommand::Connect {
+                    channel: 1,
+                    port: 0,
+                    local: "NL0MSK".into(),
+                    remote: "NL1AS".into(),
+                    via: vec!["NL0DIG".into()],
+                },
+                now,
+            )
+            .iter()
+            .any(|a| matches!(a, Action::Transmit { .. })));
+        let err = sessions.command(
+            SessionCommand::Connect {
+                channel: 1,
+                port: 0,
+                local: "NL0MSK".into(),
+                remote: "NL2AS".into(),
+                via: Vec::new(),
+            },
+            now,
+        );
+        assert!(
+            err.iter().any(|a| matches!(a, Action::Event(SessionEvent::Error { .. }))),
+            "busy GUI channel must fail: {err:?}"
+        );
+        assert_eq!(sessions.links[&1].remote, "NL1AS");
+        assert_eq!(sessions.links[&1].via, vec!["NL0DIG".to_string()]);
+    }
+
+    #[test]
+    fn handshake_retry_via_keeps_gui_channel_without_ssid_bump() {
+        let mut sessions = KissSessions::new(Settings::default());
+        let now = Instant::now();
+        assert!(sessions
+            .command(SessionCommand::Configure(slots(0, 3)), now)
+            .is_empty());
+        let sabm = ax25::build_sabm_via_complete("NL0MSK", "NL1AS", &["NL0DIG"]);
+        let first = sessions.receive(0, &sabm, now);
+        assert!(matches!(
+            connected(&first),
+            Some(SessionEvent::Connected { channel: 1, .. })
+        ));
+        // Not established yet: retry stays on GUI 1 with same names.
+        let retry = sessions.receive(0, &sabm, now);
+        assert!(
+            connected(&retry).is_none(),
+            "handshake retry must not open another GUI: {retry:?}"
+        );
+        assert!(sessions.links.get(&2).is_none());
+        assert_eq!(sessions.links[&1].config.local, "NL0MSK");
+        assert_eq!(sessions.links[&1].remote, "NL1AS");
+        assert_eq!(sessions.links[&1].via, vec!["NL0DIG".to_string()]);
+    }
+
+    #[test]
+    fn outbound_ua_alone_is_not_established_so_sabm_retry_resets() {
+        let mut sessions = KissSessions::new(Settings::default());
+        let now = Instant::now();
+        assert!(sessions
+            .command(SessionCommand::Configure(slots(0, 3)), now)
+            .is_empty());
+        let _ = sessions.command(
+            SessionCommand::Connect {
+                channel: 1,
+                port: 0,
+                local: "NL0MSK".into(),
+                remote: "NL1AS".into(),
+                via: Vec::new(),
+            },
+            now,
+        );
+        let ua = sessions.receive(0, &ax25::build_ua("NL0MSK", "NL1AS", true), now);
+        assert!(connected(&ua).is_some());
+        assert!(!sessions.links[&1].established);
+        // Peer missed our post-UA traffic and re-SABMs: same GUI, not -1.
+        let retry = sessions.receive(0, &ax25::build_sabm("NL0MSK", "NL1AS"), now);
+        assert!(
+            connected(&retry).is_none(),
+            "pre-data-ack SABM must reset in place: {retry:?}"
+        );
+        assert!(sessions.links.get(&2).is_none());
+        assert!(sessions.links.contains_key(&1));
+        assert!(!sessions.links[&1].established);
+    }
+
+    #[test]
+    fn outbound_first_rr_marks_established_then_sabm_is_new_qso() {
+        let mut sessions = KissSessions::new(Settings::default());
+        let now = Instant::now();
+        assert!(sessions
+            .command(SessionCommand::Configure(slots(0, 3)), now)
+            .is_empty());
+        let _ = sessions.command(
+            SessionCommand::Connect {
+                channel: 1,
+                port: 0,
+                local: "NL0MSK".into(),
+                remote: "NL1AS".into(),
+                via: Vec::new(),
+            },
+            now,
+        );
+        let _ = sessions.receive(0, &ax25::build_ua("NL0MSK", "NL1AS", true), now);
+        let _ = sessions.receive(0, &ax25::build_rr("NL0MSK", "NL1AS", 0, true, true), now);
+        assert!(sessions.links[&1].established);
+        let again = sessions.receive(0, &ax25::build_sabm("NL0MSK", "NL1AS"), now);
+        assert!(again.iter().any(|action| matches!(
+            action,
+            Action::Event(SessionEvent::Connected {
+                channel: 2,
+                local,
+                ..
+            }) if local == "NL0MSK-1"
+        )));
+    }
+
+    #[test]
+    fn local_rx_busy_answers_i_with_rnr() {
+        let mut sessions = KissSessions::new(Settings::default());
+        let now = Instant::now();
+        assert!(sessions
+            .command(SessionCommand::Configure(slots(0, 2)), now)
+            .is_empty());
+        let _ = sessions.receive(0, &ax25::build_sabm("NL0MSK", "NL1AS"), now);
+        let _ = sessions.receive(0, &ax25::build_rr("NL0MSK", "NL1AS", 0, true, true), now);
+        assert!(sessions
+            .command(
+                SessionCommand::SetRxBusy {
+                    channel: 1,
+                    busy: true,
+                },
+                now,
+            )
+            .iter()
+            .any(|a| match a {
+                Action::Transmit { frame, .. } => {
+                    ax25::parse_frame(frame).is_some_and(|f| f.kind == Ax25FrameType::Rnr)
+                }
+                _ => false,
+            }));
+        let info = sessions.receive(
+            0,
+            &ax25::build_i("NL0MSK", "NL1AS", 0, 0, false, b"hi"),
+            now,
+        );
+        assert!(info.iter().any(|a| matches!(
+            a,
+            Action::Event(SessionEvent::Data { channel: 1, .. })
+        )));
+        assert!(info.iter().any(|a| match a {
+            Action::Transmit { frame, .. } => {
+                ax25::parse_frame(frame).is_some_and(|f| f.kind == Ax25FrameType::Rnr)
+            }
+            _ => false,
+        }));
+        let clear = sessions.command(
+            SessionCommand::SetRxBusy {
+                channel: 1,
+                busy: false,
+            },
+            now,
+        );
+        assert!(clear.iter().any(|a| match a {
+            Action::Transmit { frame, .. } => {
+                ax25::parse_frame(frame).is_some_and(|f| f.kind == Ax25FrameType::Rr)
+            }
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn oversized_i_frame_sends_frmr_then_recovers() {
+        let mut sessions = KissSessions::new(Settings::default());
+        let now = Instant::now();
+        assert!(sessions
+            .command(SessionCommand::Configure(slots(0, 2)), now)
+            .is_empty());
+        let _ = sessions.receive(0, &ax25::build_sabm("NL0MSK", "NL1AS"), now);
+        let _ = sessions.receive(0, &ax25::build_rr("NL0MSK", "NL1AS", 0, true, true), now);
+        let huge = ax25::build_i("NL0MSK", "NL1AS", 0, 0, false, &vec![b'x'; 300]);
+        let actions = sessions.receive(0, &huge, now);
+        let kinds: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Transmit { frame, .. } => ax25::parse_frame(frame).map(|f| f.kind),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            kinds.contains(&Ax25FrameType::Frmr),
+            "expected FRMR: {kinds:?}"
+        );
+        assert!(
+            kinds.contains(&Ax25FrameType::Sabm),
+            "expected recover SABM: {kinds:?}"
+        );
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            Action::Event(SessionEvent::Reset { channel: 1, .. })
+        )));
     }
 }

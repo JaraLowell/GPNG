@@ -85,8 +85,8 @@ pub struct PaneRects {
 
 /// Allocate regions approximating the VGA composition (terminal cells, not pixels).
 ///
-/// `channels` is the configured QSO count (`1..=15`). The top band is two
-/// rows for ≤10 channels, three when 11..=15 need an extra button row.
+/// `channels` is the visible QSO count (`10..=16`). The top band is two
+/// rows for ≤10 channels, three when 11..=16 need an extra button row.
 pub fn compute(area: Rect, split: SplitState, channels: u8) -> PaneRects {
     let bar_rows = super::channel_bits::channel_bar_rows(channels) as u16;
     let vertical = Layout::default()

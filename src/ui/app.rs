@@ -89,7 +89,7 @@ pub struct UiApp {
 
 impl UiApp {
     pub fn new(cfg: Config) -> Self {
-        let channels = cfg.session.channels.clamp(1, 15) as u8;
+        let channels = crate::tnc::GUI_CHANNEL_MIN;
         let mut pads = Vec::with_capacity(channels as usize + 1);
         for _ in 0..=channels {
             pads.push(TextPad::default());
@@ -471,7 +471,7 @@ impl UiApp {
         let mut lines: Vec<Vec<Span<'_>>> = (0..bar_rows).map(|_| Vec::new()).collect();
         let mut xs: Vec<u16> = grid_rows.iter().map(|r| r.x).collect();
 
-        for n in 1..=self.channels.min(15) {
+        for n in 1..=self.channels.min(crate::tnc::GUI_CHANNEL_MAX) {
             let row = ((n - 1) / 6) as usize;
             if row >= bar_rows {
                 break;

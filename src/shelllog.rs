@@ -7,10 +7,15 @@
 //! new file, so a restart leaves the previous run beside the current one.
 //! A process left up for days rolls the same way once the file reaches
 //! [`ROTATE_AT`], which keeps the two files from growing without bound.
+//!
+//! A `gpng.running` marker tracks unclean exits. Catchable forced closes
+//! (session end, Ctrl+C, SIGTERM, …) write a `FORCED CLOSE:` line before the
+//! process dies. A hard kill leaves the marker; the next start notes it.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tracing_subscriber::fmt::MakeWriter;
@@ -22,6 +27,9 @@ use crate::paths;
 const ROTATE_AT: u64 = 1024 * 1024;
 
 const LAST_NAME: &str = "lastlog.log";
+const RUNNING_NAME: &str = "gpng.running";
+
+static FORCED_NOTED: AtomicBool = AtomicBool::new(false);
 
 struct LogFile {
     file: Option<File>,
@@ -89,6 +97,7 @@ pub fn init() {
     let dir = paths::data_dir().join("LOG");
     let path = dir.join("gpng.log");
     let _ = paths::ensure_dir(&dir);
+    let unclean = running_path(&dir).is_file();
     let file = open_log(&path).ok();
     let filter = filter();
     match file {
@@ -112,7 +121,71 @@ pub fn init() {
                 .init();
         }
     }
+    if unclean {
+        append_raw(
+            "previous run ended without a clean shutdown (forced kill, crash, or power loss)",
+        );
+        clear_running_marker();
+    }
+    touch_running_marker();
     install_panic_log();
+    install_os_termination_hooks();
+}
+
+/// Clear the running marker after a normal exit so the next start stays quiet.
+pub fn mark_clean_exit() {
+    clear_running_marker();
+}
+
+/// Best-effort line in `gpng.log` when the OS is ending us. Safe from session
+/// / console handlers: opens the file itself and flushes, no tracing lock.
+pub fn note_forced_close(reason: &str) {
+    if FORCED_NOTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    append_raw(&format!("FORCED CLOSE: {reason}"));
+    // We recorded the reason; do not also flag the next start as unclean.
+    clear_running_marker();
+}
+
+/// Watch Ctrl+C / SIGTERM (and friends) on the Tokio runtime and log them.
+pub fn watch_termination(handle: &tokio::runtime::Handle) {
+    handle.spawn(async {
+        wait_termination_signal().await;
+        note_forced_close(termination_reason());
+    });
+}
+
+fn running_path(dir: &Path) -> PathBuf {
+    dir.join(RUNNING_NAME)
+}
+
+fn touch_running_marker() {
+    let path = running_path(&paths::data_dir().join("LOG"));
+    if let Some(parent) = path.parent() {
+        let _ = paths::ensure_dir(parent);
+    }
+    let _ = File::create(path);
+}
+
+fn clear_running_marker() {
+    let path = running_path(&paths::data_dir().join("LOG"));
+    let _ = fs::remove_file(path);
+}
+
+fn append_raw(line: &str) {
+    let path = paths::data_dir().join("LOG").join("gpng.log");
+    if let Some(parent) = path.parent() {
+        let _ = paths::ensure_dir(parent);
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+        let _ = file.flush();
+        // Windows: push through to the volume before the process is killed.
+        let _ = file.sync_all();
+    }
+    let _ = writeln!(io::stderr(), "{line}");
+    let _ = io::stderr().flush();
 }
 
 fn open_log(path: &Path) -> io::Result<LogFile> {
@@ -201,12 +274,103 @@ fn install_panic_log() {
             .map(|text| (*text).to_string())
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "non-text panic".to_string());
-        let path = paths::data_dir().join("LOG").join("gpng.log");
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "panic at {loc}: {message}");
-            let _ = file.flush();
-        }
+        append_raw(&format!("panic at {loc}: {message}"));
         previous(info);
     }));
 }
 
+fn install_os_termination_hooks() {
+    #[cfg(windows)]
+    install_console_ctrl();
+}
+
+#[cfg(windows)]
+fn install_console_ctrl() {
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(console_ctrl), 1);
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn console_ctrl(ctrl: u32) -> i32 {
+    // https://learn.microsoft.com/en-us/windows/console/handlerroutine
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    const CTRL_LOGOFF_EVENT: u32 = 5;
+    const CTRL_SHUTDOWN_EVENT: u32 = 6;
+    let reason = match ctrl {
+        CTRL_C_EVENT => "Windows CTRL_C",
+        CTRL_BREAK_EVENT => "Windows CTRL_BREAK",
+        CTRL_CLOSE_EVENT => "Windows CTRL_CLOSE (console closed)",
+        CTRL_LOGOFF_EVENT => "Windows CTRL_LOGOFF",
+        CTRL_SHUTDOWN_EVENT => "Windows CTRL_SHUTDOWN",
+        _ => return 0,
+    };
+    let _ = std::panic::catch_unwind(|| note_forced_close(reason));
+    // CLOSE / LOGOFF / SHUTDOWN: OS ends us after the handler returns.
+    // Claim them so we still get our flush; C/BREAK fall through to default.
+    match ctrl {
+        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => 1,
+        _ => 0,
+    }
+}
+
+#[cfg(unix)]
+fn termination_reason() -> &'static str {
+    "Unix termination signal (SIGINT/SIGTERM/SIGHUP)"
+}
+
+#[cfg(windows)]
+fn termination_reason() -> &'static str {
+    "Windows Ctrl+C"
+}
+
+#[cfg(not(any(unix, windows)))]
+fn termination_reason() -> &'static str {
+    "termination signal"
+}
+
+async fn wait_termination_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sighup = signal(SignalKind::hangup()).ok();
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(s) = sigterm.as_mut() {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(s) = sighup.as_mut() {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(s) = sigint.as_mut() {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

@@ -681,6 +681,7 @@ fn child_serial(base: &SerialConfig, link: &TncLink) -> SerialConfig {
 
 fn child_tnc(base: &TncConfig, link: &TncLink, modem: usize) -> TncConfig {
     let mut cfg = base.clone();
+    cfg.runtime_alias = crate::config::normalize_link_alias(&link.alias);
     if link.is_wa8ded() {
         cfg.protocol = "wa8ded".into();
         cfg.kiss_port = 0;
@@ -708,22 +709,17 @@ fn link_status(tnc: &TncConfig, slot: usize, link: &TncLink) -> String {
         .map(|port| crate::tnc::radio_name(tnc, *port))
         .collect::<Vec<_>>()
         .join(", ");
+    let face = crate::tnc::modem_name_from_link(link);
     if link.is_wa8ded() {
-        format!(
-            "link {slot}: WA8DED {} at {} baud, {ports}",
-            link.serial_port, link.baud
-        )
+        format!("link {slot}: WA8DED {face} at {} baud, {ports}", link.baud)
     } else if link.uses_tcp() {
         format!(
-            "link {slot}: KISS TCP {}:{}, {ports}",
+            "link {slot}: KISS {face} {}:{}, {ports}",
             link.tcp_host.trim(),
             link.tcp_port
         )
     } else {
-        format!(
-            "link {slot}: KISS {} at {} baud, {ports}",
-            link.serial_port, link.baud
-        )
+        format!("link {slot}: KISS {face} at {} baud, {ports}", link.baud)
     }
 }
 
@@ -747,6 +743,8 @@ mod digipeat_route_tests {
             nr: 0,
             poll: true,
             command: false,
+            pid: ax25::PID_NO_L3,
+            control: 0,
             info: Vec::new(),
         };
         assert!(!digipeater_forward(&clear));

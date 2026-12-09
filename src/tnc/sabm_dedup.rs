@@ -19,7 +19,8 @@ pub(super) struct Accepted {
 
 pub(super) struct State {
     window: Duration,
-    accepted: BTreeMap<(String, String), Accepted>,
+    /// Keyed by `(port, source, dest)` so the same pair on another radio is not suppressed.
+    accepted: BTreeMap<(u8, String, String), Accepted>,
 }
 
 impl State {
@@ -27,18 +28,18 @@ impl State {
         self.window.is_zero() || self.accepted.len() < 1024
     }
 
-    pub fn find(&mut self, source: &str, dest: &str, now: Instant) -> Option<Accepted> {
+    pub fn find(&mut self, port: u8, source: &str, dest: &str, now: Instant) -> Option<Accepted> {
         self.accepted
             .retain(|_, entry| now.saturating_duration_since(entry.at) < self.window);
         self.accepted
-            .get(&(source.to_string(), dest.to_string()))
+            .get(&(port, source.to_string(), dest.to_string()))
             .copied()
     }
 
-    pub fn record(&mut self, source: &str, dest: &str, accepted: Accepted) {
+    pub fn record(&mut self, port: u8, source: &str, dest: &str, accepted: Accepted) {
         if !self.window.is_zero() {
             self.accepted
-                .insert((source.to_string(), dest.to_string()), accepted);
+                .insert((port, source.to_string(), dest.to_string()), accepted);
         }
     }
 

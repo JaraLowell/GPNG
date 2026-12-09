@@ -76,9 +76,11 @@ fn main() -> Result<()> {
         .context("tokio runtime")?;
 
     let radio = RadioLink::with_config(rt.handle().clone(), &cfg.tnc);
+    shelllog::watch_termination(rt.handle());
     let ui_result = if tui {
         let mut tnc = cfg.tnc.clone();
         tnc.runtime_log_dir = cfg.paths.log_dir.clone();
+        tnc.runtime_modem_max = cfg.session.channels.clamp(1, 10) as u8;
         let (events, cmd_tx) = radio.open(cfg.serial.clone(), tnc);
         ui::run_tui(cfg, events, cmd_tx)
     } else {
@@ -93,9 +95,11 @@ fn main() -> Result<()> {
     rt.shutdown_timeout(std::time::Duration::from_millis(500));
     if let Err(err) = ui_result {
         error!("UI error: {err}");
+        shelllog::mark_clean_exit();
         return Err(err);
     }
 
+    shelllog::mark_clean_exit();
     info!("Graphic Packet stopped");
     Ok(())
 }

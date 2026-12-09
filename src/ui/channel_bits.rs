@@ -5,10 +5,10 @@
 //! | Bit | Slot |
 //! |-----|------|
 //! | 0 | Monitor |
-//! | 1..=15 | QSO channels |
-//! | 16..=25 | Spy 1..=10 |
-//! | 26 | BBS-Menu |
-//! | 27 | Box-List |
+//! | 1..=16 | QSO channels |
+//! | 17..=26 | Spy 1..=10 |
+//! | 27 | BBS-Menu |
+//! | 28 | Box-List |
 //!
 //! Each setting has an apply mask: only those bits are meaningful. Monitor
 //! toggles write every bit in the mask; a channel/spy/BBS/List toggle flips
@@ -34,11 +34,11 @@ pub const SLOT_MONITOR: u8 = 0;
 /// First QSO channel bit.
 pub const SLOT_CHANNEL_FIRST: u8 = 1;
 /// Last QSO channel bit.
-pub const SLOT_CHANNEL_LAST: u8 = 15;
-/// Spy 1 lives at bit 16 (`15 + spy_number`).
-pub const SLOT_SPY_BASE: u8 = 15;
-pub const SLOT_BBS: u8 = 26;
-pub const SLOT_LIST: u8 = 27;
+pub const SLOT_CHANNEL_LAST: u8 = 16;
+/// Spy 1 lives at bit 17 (`16 + spy_number`).
+pub const SLOT_SPY_BASE: u8 = 16;
+pub const SLOT_BBS: u8 = 27;
+pub const SLOT_LIST: u8 = 28;
 
 const fn bit(slot: u8) -> u32 {
     1u32 << slot
@@ -64,9 +64,9 @@ const fn spy_bits() -> u32 {
     m
 }
 
-/// Bits 1..=15.
+/// Bits 1..=16.
 pub const MASK_CHANNELS: u32 = channel_bits();
-/// Bits 16..=25.
+/// Bits 17..=26.
 pub const MASK_SPY: u32 = spy_bits();
 pub const MASK_MONITOR: u32 = bit(SLOT_MONITOR);
 pub const MASK_BBS: u32 = bit(SLOT_BBS);

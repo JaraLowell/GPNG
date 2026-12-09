@@ -39,6 +39,7 @@ mod wa8ded_ini;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use thiserror::Error;
 use tokio::runtime::Handle;
@@ -64,8 +65,10 @@ pub use payload::{
     take_rx_lines_bytes,
 };
 pub use serial::{detect_serial_ports, DetectedPort};
-pub(crate) use session::air_call_for_pair;
-pub use session::{ChannelConfig, SessionCommand, SessionEvent};
+pub(crate) use session::{air_call_for_pair_reserved, occupied_ssid};
+pub use session::{
+    ChannelConfig, SessionCommand, SessionEvent, GUI_CHANNEL_MAX, GUI_CHANNEL_MIN, MODEM_CHANNEL_MAX,
+};
 pub use wa8ded_ini::{
     resolve_wa8ded_ini, section_lines as wa8ded_section_lines, timing_banner_fallback,
 };
@@ -82,6 +85,9 @@ pub fn is_logical_port(port: u8) -> bool {
 
 /// Name of a radio: the link alias, or `fm` plus the port number (`fm0`, `fm2`).
 /// The iNET broker is `iNET`.
+///
+/// For status-bar modem badges and COM/TCP messages, use
+/// [`modem_name`] / [`crate::config::display_modem_name`] instead.
 pub fn radio_name(tnc: &TncConfig, port: u8) -> String {
     if port == mqtt::MQTT_PORT {
         return mqtt::MQTT_NAME.to_string();
@@ -89,6 +95,19 @@ pub fn radio_name(tnc: &TncConfig, port: u8) -> String {
     tnc.monitor_alias(port)
         .map(str::to_string)
         .unwrap_or_else(|| format!("fm{port}"))
+}
+
+/// Status-bar and driver message name for one physical modem.
+///
+/// Custom alias (`CB24`) wins; empty/`fm` falls back to `TCP` or `COM6`.
+/// Prefer this over formatting the serial port locally.
+pub fn modem_name(serial: &crate::config::SerialConfig, tnc: &TncConfig) -> String {
+    crate::config::display_modem_name_for(serial, tnc)
+}
+
+/// Status-bar name for one configured TFPCX (or similar) link row.
+pub fn modem_name_from_link(link: &crate::config::TncLink) -> String {
+    link.display_name()
 }
 
 // ---------------------------------------------------------------------------
@@ -179,7 +198,7 @@ pub enum TncEvent {
         tx: bool,
         index: u8,
     },
-    /// Session-bar badge for one modem. `label` is `COM7` or `TCP`.
+    /// Session-bar badge for one modem. `label` is the alias, or `COM7` / `TCP`.
     Modem {
         index: u8,
         label: String,
@@ -304,6 +323,9 @@ pub struct TncChannels {
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
+/// Live radio for a Windows session-end hook. Cleared after emergency stop.
+static EMERGENCY_RADIO: Mutex<Option<RadioLink>> = Mutex::new(None);
+
 /// Signal drivers to abort long bring-up waits (KISS.INI pauses) so the
 /// queued [`TncCommand::Shutdown`] is handled promptly.
 pub fn request_shutdown() {
@@ -312,6 +334,33 @@ pub fn request_shutdown() {
 
 pub(crate) fn shutdown_requested() -> bool {
     SHUTDOWN.load(Ordering::SeqCst)
+}
+
+/// Remember the radio so a Windows `WM_ENDSESSION` hook can close COM ports
+/// even when the egui loop never reaches [`RadioLink::shutdown`].
+pub fn arm_emergency_shutdown(radio: RadioLink) {
+    if let Ok(mut slot) = EMERGENCY_RADIO.lock() {
+        *slot = Some(radio);
+    }
+}
+
+/// Drop the armed radio after a normal exit so a late OS message is a no-op.
+pub fn disarm_emergency_shutdown() {
+    if let Ok(mut slot) = EMERGENCY_RADIO.lock() {
+        *slot = None;
+    }
+}
+
+/// Best-effort COM/hostmode teardown for forced OS session end. Short wait:
+/// Windows may kill the process soon after the handler returns.
+pub fn run_emergency_shutdown() {
+    crate::shelllog::note_forced_close("Windows session ending (logoff/shutdown/Restart Manager)");
+    let radio = EMERGENCY_RADIO.lock().ok().and_then(|mut g| g.take());
+    let Some(radio) = radio else {
+        return;
+    };
+    info!("emergency radio shutdown (OS session ending)");
+    let _ = radio.shutdown_with_timeout(Duration::from_secs(3));
 }
 
 /// Spawn the blocking serial worker; constructs **only** the configured driver.
@@ -453,6 +502,11 @@ impl RadioLink {
     /// Deinit and drop the COM port or TCP socket, if one was opened.
     /// Returns whether a driver was actually running.
     pub fn shutdown(&self) -> bool {
+        self.shutdown_with_timeout(Duration::from_secs(20))
+    }
+
+    /// Like [`Self::shutdown`], with a join bound for forced OS teardown.
+    pub fn shutdown_with_timeout(&self, timeout: Duration) -> bool {
         let live = self.live.lock().ok().and_then(|mut g| g.take());
         let Some(live) = live else {
             return false;
@@ -461,12 +515,13 @@ impl RadioLink {
         let _ = self.rt.block_on(live.shutdown.send(TncCommand::Shutdown));
         if self
             .rt
-            .block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(20), live.join).await
-            })
+            .block_on(async { tokio::time::timeout(timeout, live.join).await })
             .is_err()
         {
-            error!("TNC driver did not stop within 20 s — COM may still be held");
+            error!(
+                "TNC driver did not stop within {} s — COM may still be held",
+                timeout.as_secs()
+            );
         }
         true
     }

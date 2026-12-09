@@ -32,6 +32,7 @@ multiport = "auto"     # MULTIPORT: "auto" | "on" | "off"
 port_detail = "USB-K5G Radio Cable"
 [session]
 # Legacy: CHANNELS, MAXSPY, buffers, bells, remote, spy, …
+# CHANNELS = per-modem max connections (1..=10). GUI slots are always 10 (expand to 16).
 channels = 10
 max_spy = 1
 connect_bell = 1
@@ -43,6 +44,7 @@ insert_mon_line = false
 # Repeat UI frames heard on one TFPCX radio onto the others. Off until set.
 digipeater = false
 questions = false
+# Save Monitor/channel/spy pads on exit, and about once an hour while running.
 backup = true
 # DOS Zoom. 1 = off (JetBrains Mono Regular), 2 = on (Bold). Setup menu and ALT-Z.
 zoom = 1

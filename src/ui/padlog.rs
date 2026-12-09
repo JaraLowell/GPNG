@@ -626,20 +626,38 @@ impl TextPad {
                 return;
             }
         }
-        let Ok(mut file) = File::create(path) else {
-            warn!(path = %path.display(), "pad log create failed");
-            return;
-        };
-        for line in &self.lines {
-            let tag = match line.kind {
-                PadKind::Own => "W",
-                PadKind::Incoming => "G",
-                PadKind::System => continue,
-            };
-            let text = line.text.replace(['\r', '\n'], " ");
-            if let Err(e) = writeln!(file, "{tag}|{text}") {
-                warn!(error = %e, "pad log write");
+        // Write to a sibling temp file, then replace. A kill mid-write must not
+        // leave a truncated pad that a restart would load as the whole log.
+        let tmp = path.with_extension("tmp");
+        {
+            let Ok(mut file) = File::create(&tmp) else {
+                warn!(path = %tmp.display(), "pad log create failed");
                 return;
+            };
+            for line in &self.lines {
+                let tag = match line.kind {
+                    PadKind::Own => "W",
+                    PadKind::Incoming => "G",
+                    PadKind::System => continue,
+                };
+                let text = line.text.replace(['\r', '\n'], " ");
+                if let Err(e) = writeln!(file, "{tag}|{text}") {
+                    warn!(error = %e, "pad log write");
+                    let _ = std::fs::remove_file(&tmp);
+                    return;
+                }
+            }
+            if let Err(e) = file.sync_all() {
+                warn!(error = %e, "pad log sync");
+                let _ = std::fs::remove_file(&tmp);
+                return;
+            }
+        }
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(path);
+            if let Err(e) = std::fs::rename(&tmp, path) {
+                warn!(error = %e, path = %path.display(), "pad log replace");
+                let _ = std::fs::remove_file(&tmp);
             }
         }
     }
