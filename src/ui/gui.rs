@@ -8335,11 +8335,15 @@ impl GpGuiApp {
                     if resp.clicked() && !resp.double_clicked() {
                         edit_address = true;
                     }
+                    ui.add_space(17.0);
                     if multi_radio {
                         egui::ScrollArea::vertical()
                             .max_height(300.0)
                             .show(ui, |ui| {
-                                for &port in &radio_ports {
+                                for (index, &port) in radio_ports.iter().enumerate() {
+                                    if index > 0 {
+                                        ui.add_space(17.0);
+                                    }
                                     if self.paint_beacon_radio(ui, port) {
                                         pick_file = Some(Some(port));
                                     }
@@ -9262,33 +9266,38 @@ impl GpGuiApp {
                 .into();
             }
             let mut pick_file = false;
-            if radio.source.eq_ignore_ascii_case("file") {
-                let name = beacon_file_label(&radio.file);
-                let resp = retro::entry(
-                    ui,
-                    &crate::i18n::t_or("setup.beacon_file", "Beacon file"),
-                    &name,
-                    retro::TAB_OPEN,
-                    false,
-                    retro::ROW_W,
-                    menu_font(17.0),
-                );
-                pick_file = resp.clicked() && !resp.double_clicked();
-            } else if !radio.source.eq_ignore_ascii_case("none") {
-                ui.label(
-                    RichText::new(crate::i18n::t_or("setup.beacon_text", "Beacon text"))
-                        .font(menu_font(16.0))
-                        .color(Color32::BLACK),
-                );
-                retro::field(
-                    ui,
-                    &mut radio.text,
-                    retro::ROW_W,
-                    "up to 78 characters",
-                    menu_font(17.0),
-                );
-                radio.text = clip_beacon(&radio.text, BEACON_TEXT_MAX);
-            }
+            let detail_height = ui.fonts(|fonts| fonts.row_height(&menu_font(16.0)))
+                + ui.spacing().item_spacing.y
+                + 28.0;
+            ui.allocate_ui(Vec2::new(retro::ROW_W, detail_height), |ui| {
+                if radio.source.eq_ignore_ascii_case("file") {
+                    let name = beacon_file_label(&radio.file);
+                    let resp = retro::entry(
+                        ui,
+                        &crate::i18n::t_or("setup.beacon_file", "Beacon file"),
+                        &name,
+                        retro::TAB_OPEN,
+                        false,
+                        retro::ROW_W,
+                        menu_font(17.0),
+                    );
+                    pick_file = resp.clicked() && !resp.double_clicked();
+                } else if !radio.source.eq_ignore_ascii_case("none") {
+                    ui.label(
+                        RichText::new(crate::i18n::t_or("setup.beacon_text", "Beacon text"))
+                            .font(menu_font(16.0))
+                            .color(Color32::BLACK),
+                    );
+                    retro::field(
+                        ui,
+                        &mut radio.text,
+                        retro::ROW_W,
+                        "up to 78 characters",
+                        menu_font(17.0),
+                    );
+                    radio.text = clip_beacon(&radio.text, BEACON_TEXT_MAX);
+                }
+            });
             if radio != old {
                 self.cfg.beacon.set_radio(radio);
             }
