@@ -869,9 +869,9 @@ impl Config {
         let country = normalize_mqtt_country(&m.country);
         let body = format!(
             "# Plain TCP to the broker. No TLS and no websocket.\n\
-             # The node is this PC, at GPng/{{country}}/{{node}}. It is not stored here.\n\
+             # The node is this PC, at GPng/{{HAM or CBR}}/{{country}}/{{node}}. It is not stored here.\n\
              # status is online or offline. callsign is its own retained value.\n\
-             host = {}\nport = {}\nusername = {}\npassword = {}\nmount = {}\ncountry = {}\nlocal_only = {}\nenabled = {}\n",
+             host = {}\nport = {}\nusername = {}\npassword = {}\nmount = {}\ncountry = {}\nlicensed_amateur = {}\nlocal_only = {}\nenabled = {}\n",
             toml_string(m.host.trim()),
             m.port,
             toml_string(m.username.trim()),
@@ -882,6 +882,7 @@ impl Config {
                 m.mount.trim()
             }),
             toml_string(&country),
+            m.licensed_amateur,
             if m.local_only { "true" } else { "false" },
             if m.enabled { "true" } else { "false" },
         );
@@ -2844,11 +2845,11 @@ pub struct WindowConfig {
 
 /// MQTT broker for logical radio port 99 (iNET). The socket is plain TCP: no TLS and no websocket.
 ///
-/// The station occupies topic `{mount}/{country}/{node}`, where `{node}` is this
+/// The station occupies topic `{mount}/{HAM or CBR}/{country}/{node}`, where `{node}` is this
 /// computer and is not stored in the file. `status` is online or offline.
 /// `callsign` is a separate retained value.
-/// With local only off, the station subscribes to `{mount}/#`. With it on, only
-/// `{mount}/{country}/#`.
+/// With local only off, the station subscribes to its selected network globally.
+/// With it on, it subscribes only to its country or group in that network.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MqttConfig {
@@ -2856,13 +2857,16 @@ pub struct MqttConfig {
     pub port: u16,
     pub username: String,
     pub password: String,
-    /// Topic root. The live mount is `{mount}/{country}/{node}`, default `GPng`.
+    /// Topic root, default `GPng`.
     pub mount: String,
     /// Country or local group, up to eight letters or digits, stored in capitals.
     /// Missing from the file means `XX`.
     #[serde(default = "default_mqtt_country")]
     pub country: String,
-    /// Hear only `{mount}/{country}/#`. Off hears `{mount}/#`.
+    /// Select HAM when on, CBR when off.
+    #[serde(default)]
+    pub licensed_amateur: bool,
+    /// Hear only the selected country or group instead of the whole network.
     #[serde(default)]
     pub local_only: bool,
     /// Bring the link up on the next launch. Set when iNET was on at exit.
@@ -2898,9 +2902,35 @@ impl Default for MqttConfig {
             password: "hobbyradio".into(),
             mount: "GPng".into(),
             country: default_mqtt_country(),
+            licensed_amateur: false,
             local_only: false,
             enabled: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod mqtt_config_tests {
+    use super::*;
+
+    #[test]
+    fn license_setting_defaults_to_cbr_and_survives_save() {
+        let path =
+            std::env::temp_dir().join(format!("gpng-mqtt-config-{}.toml", std::process::id()));
+        std::fs::write(&path, "[mqtt]\ncountry = \"NL\"\nlocal_only = true\n").unwrap();
+        let mut cfg = Config::from_toml_file(&path).unwrap();
+        assert!(!cfg.mqtt.licensed_amateur);
+        assert!(cfg.mqtt.local_only);
+        cfg.mqtt.licensed_amateur = true;
+        cfg.persist_mqtt(&path).unwrap();
+        let restored = Config::from_toml_file(&path).unwrap();
+        assert!(restored.mqtt.licensed_amateur);
+        assert!(restored.mqtt.local_only);
+        assert_eq!(restored.mqtt.country, "NL");
+        cfg.mqtt.licensed_amateur = false;
+        cfg.persist_mqtt(&path).unwrap();
+        assert!(!Config::from_toml_file(&path).unwrap().mqtt.licensed_amateur);
+        std::fs::remove_file(path).unwrap();
     }
 }
 

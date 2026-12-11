@@ -324,13 +324,14 @@ pub enum View {
         text: String,
         back: EditBack,
     },
-    /// Broker host, port, username, password, country, and local only.
+    /// Broker connection and network selection.
     Inet {
         host: String,
         port: String,
         username: String,
         password: String,
         country: String,
+        licensed_amateur: bool,
         local_only: bool,
     },
 }

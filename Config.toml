@@ -244,7 +244,7 @@ invers_print = [27, 52, 27, 69]
 
 [mqtt]
 # Plain TCP to the broker. No TLS and no websocket.
-# The node is this PC, at GPng/{country}/{node}. It is not stored here.
+# The node is this PC, at GPng/{HAM or CBR}/{country}/{node}. It is not stored here.
 # status is online or offline. callsign is its own retained value.
 host = "mivabe.org"
 port = 1883
@@ -252,6 +252,7 @@ username = "gpngdev"
 password = "hobbyradio"
 mount = "GPng"
 country = "XX"
+licensed_amateur = false
 local_only = true
 enabled = false
 

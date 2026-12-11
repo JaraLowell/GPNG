@@ -6734,10 +6734,12 @@ impl GpGuiApp {
             RowId::Digipeater => on_off(s.digipeater).into(),
             RowId::Inet => {
                 let cc = crate::config::normalize_mqtt_country(&self.cfg.mqtt.country);
+                let network =
+                    mqtt::network_root(&self.cfg.mqtt.mount, self.cfg.mqtt.licensed_amateur);
                 if self.cfg.mqtt.local_only {
-                    format!("GPng/{cc} only")
+                    format!("{network}/{cc} only")
                 } else {
-                    format!("GPng/{cc}")
+                    format!("{network}/{cc}")
                 }
             }
             RowId::Softscroll => on_off(self.session.softscroll_lit(pane)).into(),
@@ -7720,6 +7722,7 @@ impl GpGuiApp {
         username: String,
         password: String,
         country: String,
+        licensed_amateur: bool,
         local_only: bool,
     ) {
         let host = host.trim();
@@ -7733,11 +7736,17 @@ impl GpGuiApp {
         self.cfg.mqtt.username = username.trim().to_string();
         self.cfg.mqtt.password = password;
         self.cfg.mqtt.country = crate::config::normalize_mqtt_country(&country);
+        self.cfg.mqtt.licensed_amateur = licensed_amateur;
         self.cfg.mqtt.local_only = local_only;
         if self.cfg.mqtt.mount.trim().is_empty() {
             self.cfg.mqtt.mount = "GPng".into();
         }
-        let topic = format!("GPng/{}/{}", self.cfg.mqtt.country, mqtt::machine_node_id());
+        let topic = mqtt::station_topic(
+            &self.cfg.mqtt.mount,
+            &self.cfg.mqtt.country,
+            &mqtt::machine_node_id(),
+            licensed_amateur,
+        );
         if let Err(e) = self.cfg.persist_mqtt(&self.config_path) {
             self.status = format!("iNET setup: {e}");
         } else {
@@ -8425,6 +8434,7 @@ impl GpGuiApp {
                 mut username,
                 mut password,
                 mut country,
+                mut licensed_amateur,
                 mut local_only,
             } => {
                 let mut open = true;
@@ -8475,6 +8485,19 @@ impl GpGuiApp {
                     } else {
                         call
                     };
+                    let licensed = if licensed_amateur { "On" } else { "Off" };
+                    let resp = retro::entry(
+                        ui,
+                        &crate::i18n::t_or("setup.licensed_amateur", "Licensed amateur"),
+                        licensed,
+                        retro::TAB_VALUE,
+                        false,
+                        retro::ROW_W,
+                        font.clone(),
+                    );
+                    if resp.clicked() {
+                        licensed_amateur = !licensed_amateur;
+                    }
                     let local = if local_only { "On" } else { "Off" };
                     let resp = retro::entry(
                         ui,
@@ -8488,19 +8511,23 @@ impl GpGuiApp {
                     if resp.clicked() {
                         local_only = !local_only;
                     }
-                    let listen = if local_only {
-                        format!("GPng/{cc}/#")
-                    } else {
-                        "GPng/#".to_string()
-                    };
+                    let listen = mqtt::listen_filter(
+                        &self.cfg.mqtt.mount,
+                        &cc,
+                        local_only,
+                        licensed_amateur,
+                    );
+                    let station = mqtt::station_topic(
+                        &self.cfg.mqtt.mount,
+                        &cc,
+                        &mqtt::machine_node_id(),
+                        licensed_amateur,
+                    );
                     let topic = crate::i18n::t_or("setup.topic", "Topic");
                     let callsign = crate::i18n::t_or("setup.callsign", "Callsign");
                     let listen_label = crate::i18n::t_or("setup.listen", "Listen");
                     ui.label(
-                        RichText::new(format!(
-                            "{topic}  GPng/{cc}/{}",
-                            mqtt::machine_node_id()
-                        ))
+                        RichText::new(format!("{topic}  {station}"))
                         .font(menu_font(16.0))
                         .color(Color32::BLACK),
                     );
@@ -8519,7 +8546,9 @@ impl GpGuiApp {
                     }
                 });
                 if applied {
-                    self.commit_inet(host, port, username, password, country, local_only);
+                    self.commit_inet(
+                        host, port, username, password, country, licensed_amateur, local_only,
+                    );
                     self.finish_inet_panel();
                 } else if !open {
                     self.finish_inet_panel();
@@ -8529,6 +8558,7 @@ impl GpGuiApp {
                     username: slot_user,
                     password: slot_password,
                     country: slot_country,
+                    licensed_amateur: slot_licensed,
                     local_only: slot_local,
                 } = &mut self.setup_view
                 {
@@ -8537,6 +8567,7 @@ impl GpGuiApp {
                     *slot_user = username;
                     *slot_password = password;
                     *slot_country = country;
+                    *slot_licensed = licensed_amateur;
                     *slot_local = local_only;
                 }
             }
@@ -14952,6 +14983,7 @@ impl GpGuiApp {
             username: m.username.clone(),
             password: m.password.clone(),
             country: crate::config::normalize_mqtt_country(&m.country),
+            licensed_amateur: m.licensed_amateur,
             local_only: m.local_only,
         };
     }

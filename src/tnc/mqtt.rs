@@ -1,14 +1,15 @@
 //! MQTT radio, logical port 99 (outside KISS 0..=15).
 //!
 //! The broker socket is plain TCP. There is no TLS and no websocket.
-//! This station publishes on `{mount}/{country}/{node}/ax25`. The node is this
+//! This station publishes on `{mount}/{network}/{country}/{node}/ax25`. The node is this
 //! computer and is not written into the config, so it survives a restart and
 //! does not follow a copy of the program onto another machine. Windows uses
 //! MachineGuid, Linux `/etc/machine-id`, and macOS the platform UUID. Retained
 //! `status` is `online` or `offline`. Retained `callsign` is the station name
 //! on its own, so a callsign change keeps the same node. Local only subscribes
-//! to `{mount}/{country}/#`;
-//! otherwise the subscription is `{mount}/#`. The default mount is `GPng`,
+//! to `{mount}/{network}/{country}/#`;
+//! otherwise the subscription is `{mount}/{network}/#`. The network is `HAM`
+//! for licensed amateurs and `CBR` otherwise. The default mount is `GPng`,
 //! the country or local group defaults to `XX` when it is not in the config,
 //! and local only is off.
 //!
@@ -123,9 +124,20 @@ pub fn base_call(call: &str) -> String {
     topic_call(call).split('-').next().unwrap_or("").to_string()
 }
 
-/// `GPng/NL/#` when local only is on, otherwise `GPng/#`.
-pub fn listen_filter(mount: &str, country: &str, local_only: bool) -> String {
-    let mount = mount_root(mount);
+/// Root of the selected license network.
+pub fn network_root(mount: &str, licensed_amateur: bool) -> String {
+    let network = if licensed_amateur { "HAM" } else { "CBR" };
+    format!("{}/{network}", mount_root(mount))
+}
+
+/// Subscribe within the selected network, optionally limited to a country or group.
+pub fn listen_filter(
+    mount: &str,
+    country: &str,
+    local_only: bool,
+    licensed_amateur: bool,
+) -> String {
+    let mount = network_root(mount, licensed_amateur);
     if local_only {
         format!(
             "{mount}/{}/#",
@@ -312,18 +324,22 @@ fn parse_reg_sz(text: &str, value: &str) -> Option<String> {
     None
 }
 
-/// `GPng/NL/NL0MSK` for an old callsign topic, or `GPng/NL/{node}` for this PC.
-pub fn station_topic(mount: &str, country: &str, node: &str) -> String {
+/// Station topic within the selected license network.
+pub fn station_topic(mount: &str, country: &str, node: &str, licensed_amateur: bool) -> String {
     format!(
         "{}/{}/{}",
-        mount_root(mount),
+        network_root(mount, licensed_amateur),
         crate::config::normalize_mqtt_country(country),
         node_key(node).unwrap_or_default()
     )
 }
 
-fn split_topic(mount: &str, topic: &str) -> Option<(String, String, TopicLeaf)> {
-    let prefix = format!("{}/", mount_root(mount));
+fn split_topic(
+    mount: &str,
+    licensed_amateur: bool,
+    topic: &str,
+) -> Option<(String, String, TopicLeaf)> {
+    let prefix = format!("{}/", network_root(mount, licensed_amateur));
     let rest = topic.strip_prefix(&prefix)?;
     let mut parts = rest.split('/');
     let country = parts.next()?;
@@ -665,10 +681,9 @@ async fn run(
             .await;
         return;
     }
-    let mount = mount_root(&cfg.mount);
     let country = crate::config::normalize_mqtt_country(&cfg.country);
     let node = machine_node_id();
-    let root = format!("{mount}/{country}/{node}");
+    let root = station_topic(&cfg.mount, &country, &node, cfg.licensed_amateur);
     let ax25_topic = format!("{root}/ax25");
     let status_topic = format!("{root}/status");
     let callsign_topic = format!("{root}/callsign");
@@ -805,7 +820,12 @@ async fn run(
                         was_up = true;
                         let _ = client
                             .subscribe(
-                                listen_filter(&mount, &country, cfg.local_only),
+                                listen_filter(
+                                    &cfg.mount,
+                                    &country,
+                                    cfg.local_only,
+                                    cfg.licensed_amateur,
+                                ),
                                 QoS::AtLeastOnce,
                             )
                             .await;
@@ -824,6 +844,7 @@ async fn run(
                     Ok(Event::Incoming(Incoming::Publish(publish))) => {
                         on_publish(
                             &cfg.mount,
+                            cfg.licensed_amateur,
                             &node,
                             cfg.local_only.then_some(country.as_str()),
                             &our_calls,
@@ -921,6 +942,7 @@ async fn note_status_ack(
 
 fn on_publish(
     mount: &str,
+    licensed_amateur: bool,
     our_node: &str,
     country_only: Option<&str>,
     our_calls: &[String],
@@ -934,12 +956,12 @@ fn on_publish(
     events: &mpsc::Sender<MqttEvt>,
 ) {
     if let Some(country) = country_only {
-        let prefix = format!("{}/{}/", mount_root(mount), country);
+        let prefix = format!("{}/{}/", network_root(mount, licensed_amateur), country);
         if !topic.starts_with(&prefix) {
             return;
         }
     }
-    let Some((country, node, leaf)) = split_topic(mount, topic) else {
+    let Some((country, node, leaf)) = split_topic(mount, licensed_amateur, topic) else {
         return;
     };
     if node.eq_ignore_ascii_case(our_node) {
@@ -1023,5 +1045,83 @@ fn dispatch(
             }
             Action::HostCommand { .. } => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn license_network_topics_and_subscriptions_are_separate() {
+        for (licensed, network) in [(true, "HAM"), (false, "CBR")] {
+            assert_eq!(
+                station_topic("GPng", "nl", "TEST-1", licensed),
+                format!("GPng/{network}/NL/TEST-1")
+            );
+            assert_eq!(
+                listen_filter("GPng", "nl", false, licensed),
+                format!("GPng/{network}/#")
+            );
+            assert_eq!(
+                listen_filter("GPng", "nl", true, licensed),
+                format!("GPng/{network}/NL/#")
+            );
+            let topic = format!("GPng/{network}/NL/TEST-1/ax25");
+            assert!(split_topic("GPng", licensed, &topic).is_some());
+            assert!(split_topic("GPng", !licensed, &topic).is_none());
+            assert!(split_topic("GPng", licensed, "GPng/NL/TEST-1/ax25").is_none());
+        }
+    }
+
+    #[test]
+    fn custom_and_invalid_mounts_use_the_selected_network() {
+        assert_eq!(
+            station_topic("Custom", "group1", "TEST", true),
+            "Custom/HAM/GROUP1/TEST"
+        );
+        assert_eq!(listen_filter("bad/#", "nl", true, false), "GPng/CBR/NL/#");
+    }
+
+    #[test]
+    fn incoming_presence_obeys_network_and_local_scope() {
+        let (client, _eventloop) = AsyncClient::new(MqttOptions::new("test", "localhost", 1883), 10);
+        let (events, mut rx) = mpsc::channel(10);
+        let mut sessions = KissSessions::new(Settings::default());
+        let mut stations = BTreeMap::new();
+        let mut noted = BTreeMap::new();
+        for (licensed, country_only, topic) in [
+            (false, Some("NL"), "GPng/HAM/NL/OTHER/status"),
+            (false, Some("NL"), "GPng/CBR/BE/OTHER/status"),
+            (false, Some("NL"), "GPng/CBR/NL/OTHER/status"),
+            (true, None, "GPng/CBR/BE/FOREIGN/status"),
+            (true, None, "GPng/HAM/BE/FOREIGN/status"),
+        ] {
+            on_publish(
+                "GPng",
+                licensed,
+                "OURS",
+                country_only,
+                &[],
+                topic,
+                b"online",
+                &mut sessions,
+                &mut stations,
+                &mut noted,
+                &client,
+                "unused",
+                &events,
+            );
+        }
+        assert_eq!(stations.len(), 2);
+        assert_eq!(stations["OTHER"].country, "NL");
+        assert_eq!(stations["FOREIGN"].country, "BE");
+        let mut joins = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let MqttEvt::Joined { call, .. } = event {
+                joins.push(call);
+            }
+        }
+        assert_eq!(joins, ["OTHER", "FOREIGN"]);
     }
 }

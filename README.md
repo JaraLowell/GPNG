@@ -244,6 +244,15 @@ Ports without their own setting inherit the existing beacon; the manual beacon
 uses the same per-radio selections. Settings remain attached to port numbers
 when aliases change.
 
+The iNET setup has a **Licensed amateur** switch: on selects `GPng/HAM`,
+off selects `GPng/CBR`. It defaults to off, including for existing configs;
+licensed operators should enable it. Stations publish under
+`GPng/{HAM or CBR}/{country or group}/{node}` and listen throughout their
+selected network, or only to that country/group when **Local only** is on
+(for example, `GPng/CBR/NL/#`). The two networks do not exchange iNET traffic.
+Older clients using the previous `GPng/{country}/{node}` topics are not heard.
+Applying a changed setting reconnects iNET if it is connected.
+
 The Digipeater setup selects bidirectional UI-frame routes between KISS/BayCom
 logical ports and iNET. A single radio and iNET have one on/off switch; with
 more radios, a master switch and individual pairs are shown. Existing TFPCX
