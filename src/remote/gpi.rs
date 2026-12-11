@@ -42,10 +42,11 @@ fn resolve_named(file_name: &str) -> Option<PathBuf> {
 
 /// Load raw file text (CRLF normalized to `\n`).
 pub fn read_file(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
-    Some(crate::tnc::normalize_newlines(
-        raw.trim_start_matches('\u{feff}'),
-    ))
+    let raw = fs::read(path).ok()?;
+    let text = crate::ui::editor::decode_text_file(&raw)
+        .map_err(|e| tracing::warn!("invalid UTF-8 in {}: {e}", path.display()))
+        .ok()?;
+    Some(crate::tnc::normalize_newlines(&text))
 }
 
 /// Random non-empty line from `ORIGIN.GPI` for `%O`.

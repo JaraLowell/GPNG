@@ -766,7 +766,13 @@ async fn run(
                         }
                     }
                     MqttCmd::Bridge(raw) => {
-                        let _ = client.try_publish(ax25_topic.clone(), QoS::AtMostOnce, false, raw);
+                        if let Err(err) =
+                            client.try_publish(ax25_topic.clone(), QoS::AtMostOnce, false, raw)
+                        {
+                            let message = format!("iNET bridge publish: {err}");
+                            tracing::warn!("{message}");
+                            let _ = events.try_send(MqttEvt::Warning(message));
+                        }
                     }
                     MqttCmd::Session(command) => {
                         let actions = sessions.command(command, Instant::now());

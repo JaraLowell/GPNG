@@ -147,29 +147,38 @@ impl TextPad {
     }
 
     /// A monitor payload with complete SGR sequences retained by the byte decoder.
+    /// Newlines create rows without resetting the packet's ANSI style.
     pub fn push_monitor_sgr(&mut self, kind: PadKind, line: &str, allow_color: bool) {
         let mut decoder = crate::ui::ansi::AnsiDecoder::new();
-        let mut text = String::new();
-        let mut runs = Vec::new();
+        let indent = if line.starts_with("   ") { "   " } else { "" };
+        let mut rows = vec![(String::new(), Vec::new())];
         for (part, style) in decoder.push_text(line, allow_color) {
-            let part = crate::tnc::ax25::escape_monitor_text(&part);
-            text.push_str(&part);
-            for mut run in monitor_paint_runs(&part, MONITOR_PAYLOAD) {
-                if run.color != MONITOR_HEX && (style.fg.is_some() || style.bold) {
-                    run.ansi = Some(style);
+            for (i, segment) in part.split('\n').enumerate() {
+                if i > 0 {
+                    rows.push((indent.to_string(), monitor_paint_runs(indent, MONITOR_PAYLOAD)));
                 }
-                runs.push(run);
+                let part = crate::tnc::ax25::escape_monitor_text(segment);
+                let (text, runs) = rows.last_mut().expect("monitor row");
+                text.push_str(&part);
+                for mut run in monitor_paint_runs(&part, MONITOR_PAYLOAD) {
+                    if run.color != MONITOR_HEX && (style.fg.is_some() || style.bold) {
+                        run.ansi = Some(style);
+                    }
+                    runs.push(run);
+                }
             }
         }
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.lines.push_back(PadLine {
-            kind,
-            text,
-            runs,
-            seq,
-            nowrap: false,
-        });
+        for (text, runs) in rows {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.lines.push_back(PadLine {
+                kind,
+                text,
+                runs,
+                seq,
+                nowrap: false,
+            });
+        }
         while self.lines.len() > self.max_lines {
             self.lines.pop_front();
         }
@@ -1103,6 +1112,25 @@ mod tests {
             PAD_FONT_SIZE,
         );
         job.text.split('\n').map(|row| row.to_string()).collect()
+    }
+
+    #[test]
+    fn monitor_linebreaks_create_rows_and_preserve_ansi_style() {
+        let mut pad = TextPad::new(8);
+        pad.push_monitor_sgr(
+            PadKind::Incoming,
+            "   \x1b[31mfirst\n\nsecond\x1b[0m <0x07>",
+            true,
+        );
+        let rows: Vec<_> = pad.lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(rows, ["   first", "   ", "   second <0x07>"]);
+        let second = &pad.lines[2];
+        assert!(second.runs.iter().any(|run| {
+            run.text == "second" && run.ansi.is_some_and(|style| style.fg == Some(31))
+        }));
+        assert!(second.runs.iter().any(|run| {
+            run.text == "<0x07>" && run.color == MONITOR_HEX && run.ansi.is_none()
+        }));
     }
 
     #[test]

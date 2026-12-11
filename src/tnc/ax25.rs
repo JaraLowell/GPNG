@@ -372,9 +372,17 @@ pub fn monitor_info_line(text: &str) -> Option<String> {
     }
 }
 
-/// Same rows `monitor_info_line` produces. Kept for callers that expect a list.
+/// Indented monitor rows, with CRLF, CR, and LF treated as line breaks.
 pub fn monitor_payload_lines(text: &str) -> Vec<String> {
-    monitor_info_line(text).into_iter().collect()
+    let text = text.trim_end_matches(['\r', '\n']);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
+        .split('\n')
+        .map(|line| with_info_indent(&escape_monitor_text(line)))
+        .collect()
 }
 
 /// Replace characters that must not hit the text layout.
@@ -397,13 +405,14 @@ pub fn escape_monitor_text(text: &str) -> String {
 /// Monitor rows for one hostmode payload.
 ///
 /// An `fm …` header is its own row. The break after that header is the
-/// frame structure and is not drawn. Everything after it, including further
-/// CR/LF, is one indented info row with non-printables shown as hex.
+/// frame structure and is not drawn. CR/LF in the information field separate
+/// indented rows; other non-printables are shown as hex.
 pub fn monitor_display_lines_from_bytes(raw: &[u8], extended: bool) -> Vec<String> {
     monitor_display_lines(raw, extended, false)
 }
 
-/// As above, retaining complete SGR sequences for monitor rendering.
+/// As above, retaining complete SGR sequences and information-field line breaks
+/// in one string so the monitor renderer can retain colour across rows.
 pub fn monitor_display_lines_sgr(raw: &[u8], extended: bool) -> Vec<String> {
     monitor_display_lines(raw, extended, true)
 }
@@ -414,7 +423,7 @@ fn monitor_display_lines(raw: &[u8], extended: bool, sgr: bool) -> Vec<String> {
         return Vec::new();
     }
     if !starts_with_fm(raw) {
-        return info_row(raw, extended, sgr).into_iter().collect();
+        return info_rows(raw, extended, sgr);
     }
     let Some(header_end) = raw.iter().position(|&b| b == b'\r' || b == b'\n') else {
         return info_header(raw, extended).into_iter().collect();
@@ -427,9 +436,7 @@ fn monitor_display_lines(raw: &[u8], extended: bool, sgr: bool) -> Vec<String> {
     if raw[header_end] == b'\r' && raw.get(i) == Some(&b'\n') {
         i += 1;
     }
-    if let Some(info) = info_row(trim_trailing_crlf(&raw[i..]), extended, sgr) {
-        lines.push(info);
-    }
+    lines.extend(info_rows(trim_trailing_crlf(&raw[i..]), extended, sgr));
     lines
 }
 
@@ -438,7 +445,7 @@ fn monitor_display_lines(raw: &[u8], extended: bool, sgr: bool) -> Vec<String> {
 /// ASCII stays ASCII. A complete UTF-8 character is shown as itself, with
 /// the äöü button on or off. A lone high byte uses the CP437 picture, and
 /// umlaut-on remaps the seven Latin-1 äöü bytes like the channel pads.
-/// C0 controls and DEL become `<0xNN>`.
+/// CR and LF become line breaks; other C0 controls and DEL become `<0xNN>`.
 pub fn bytes_to_monitor_body(raw: &[u8], extended: bool) -> String {
     let mut out = String::new();
     append_monitor_bytes(&mut out, trim_trailing_crlf(raw), extended, false);
@@ -461,13 +468,15 @@ fn info_header(raw: &[u8], extended: bool) -> Option<String> {
     }
 }
 
-fn info_row(raw: &[u8], extended: bool, sgr: bool) -> Option<String> {
+fn info_rows(raw: &[u8], extended: bool, sgr: bool) -> Vec<String> {
     let mut out = String::new();
     append_monitor_bytes(&mut out, raw, extended, sgr);
     if out.is_empty() {
-        None
+        Vec::new()
+    } else if sgr {
+        vec![with_info_indent(&out)]
     } else {
-        Some(with_info_indent(&out))
+        monitor_payload_lines(&out)
     }
 }
 
@@ -522,7 +531,15 @@ fn append_monitor_bytes(out: &mut String, raw: &[u8], extended: bool, sgr: bool)
                 continue;
             }
         }
-        // C0 + DEL — never a console text glyph on the monitor.
+        if b == b'\r' || b == b'\n' {
+            out.push('\n');
+            i += 1;
+            if b == b'\r' && raw.get(i) == Some(&b'\n') {
+                i += 1;
+            }
+            continue;
+        }
+        // Other C0 + DEL — never a console text glyph on the monitor.
         if b < 0x20 || b == 0x7F {
             out.push_str(&monitor_nonprint_token(u32::from(b)));
             i += 1;
@@ -771,7 +788,8 @@ pub fn digipeater_via_max() -> usize {
 /// call is added as the last via with the H bit set. `None` when the payload
 /// is over 128 bytes, or adding our hop would pass the via count that still
 /// fits beside that payload.
-pub fn digipeat_beacon(frame: &Ax25Frame, mycall: &str) -> Option<Vec<u8>> {
+pub fn digipeat_beacon(payload: &[u8], mycall: &str) -> Option<Vec<u8>> {
+    let frame = parse_frame(payload)?;
     if frame.kind != Ax25FrameType::Ui {
         return None;
     }
@@ -802,8 +820,15 @@ pub fn digipeat_beacon(frame: &Ax25Frame, mycall: &str) -> Option<Vec<u8>> {
         })
         .collect();
     hops.push((mycall, true));
-    let raw = build_ui_hops(&frame.dest, &frame.src, &hops, &frame.info);
-    (!raw.is_empty()).then_some(raw)
+    let encoded = build_ui_hops(&frame.dest, &frame.src, &hops, &frame.info);
+    let end = (2 + frame.via.len()) * AX25_CALL_BYTES;
+    let hop = encoded.get(end..end + AX25_CALL_BYTES)?;
+    let mut raw = Vec::with_capacity(payload.len() + AX25_CALL_BYTES);
+    raw.extend_from_slice(payload.get(..end)?);
+    *raw.last_mut()? &= !1;
+    raw.extend_from_slice(hop);
+    raw.extend_from_slice(payload.get(end..)?);
+    Some(raw)
 }
 
 fn station_base(call: &str) -> String {
@@ -1280,6 +1305,38 @@ fn decode_frame(payload: &[u8]) -> Option<LibFrame> {
         return None;
     }
     Some(frame)
+}
+
+#[cfg(test)]
+mod monitor_linebreak_tests {
+    use super::*;
+
+    #[test]
+    fn monitor_linebreaks_keep_frame_bytes_and_escape_other_controls() {
+        let payload = "first\r\nsecond\n\nthird\rfourth ë\x07\r\n".as_bytes();
+        let raw = build_ui("APRS", "NL0MSK", &[], payload);
+        let frame = parse_frame(&raw).expect("UI frame");
+        assert_eq!(frame.info, payload);
+        let body = bytes_to_monitor_body(&frame.info, false);
+        assert_eq!(body, "first\nsecond\n\nthird\nfourth ë<0x07>");
+        assert_eq!(
+            monitor_payload_lines(&body),
+            ["   first", "   second", "   ", "   third", "   fourth ë<0x07>"]
+        );
+    }
+
+    #[test]
+    fn hostmode_monitor_linebreaks_keep_header_and_ansi() {
+        let raw = b"fm CALL to APRS\r\n\x1b[31mfirst\r\nsecond\x07\r\n";
+        assert_eq!(
+            monitor_display_lines_from_bytes(raw, false),
+            ["fm CALL to APRS", "   <0x1b>[31mfirst", "   second<0x07>"]
+        );
+        assert_eq!(
+            monitor_display_lines_sgr(raw, false),
+            ["fm CALL to APRS", "   \x1b[31mfirst\nsecond<0x07>"]
+        );
+    }
 }
 
 #[cfg(test)]

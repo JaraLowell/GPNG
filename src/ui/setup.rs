@@ -64,7 +64,7 @@ pub enum RowId {
     InsertMon,
     Softscroll,
     Beacon,
-    /// Monitor only. Repeat a heard beacon onto the other TFPCX radios.
+    /// Monitor only. Configure UI frame digipeater routes.
     Digipeater,
     /// Monitor only. Broker, login, and country for the iNET radio.
     Inet,
@@ -313,6 +313,7 @@ pub enum View {
         /// Minutes as typed. `0` is off, `1440` is once a day.
         period: String,
     },
+    Digipeater,
     /// One group from the main list. The same boxes from every window.
     Group {
         which: Group,
@@ -434,7 +435,7 @@ pub fn group_rows(which: Group) -> Vec<Row> {
         ]),
         Group::Station => rows(&[
             (RowId::Beacon, RowKind::Submenu),
-            (RowId::Digipeater, RowKind::Toggle),
+            (RowId::Digipeater, RowKind::Submenu),
             (RowId::Inet, RowKind::Submenu),
             (RowId::Locator, RowKind::Submenu),
         ]),

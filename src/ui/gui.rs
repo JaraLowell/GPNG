@@ -666,9 +666,8 @@ pub struct GpGuiApp {
     tnc_cmd_port: Option<u8>,
     /// Wall-clock beacon. Not the paint loop: a covered window stops painting.
     beacon_sched: BeaconSchedule,
-    /// UI beacons already repeated, so a second radio hearing the same one
-    /// does not key again. `(src|dest|via|info, when)`.
-    digipeat_seen: VecDeque<(String, Instant)>,
+    /// Recently queued copies, tracked independently for each destination.
+    digipeater: super::digipeat::Digipeater,
     /// Window place changed and still needs a write to Config.toml.
     window_dirty: bool,
     /// When the place last changed. The file is written after it settles.
@@ -833,6 +832,9 @@ impl GpGuiApp {
                 wa8ded: cfg.tnc.has_wa8ded(),
                 ports: cfg.tnc.kiss_beacon_ports(),
                 beacon: cfg.beacon.clone(),
+                multi_radio: cfg.tnc.protocol_kind() == HostProtocol::Tfpcx || cfg.mqtt.enabled,
+                wa8ded_port: cfg.tnc.wa8ded_logical_port().unwrap_or(0),
+                packet_payload: cfg.buffers.packet_payload,
                 my_call: cfg.primary_mycall().to_string(),
                 qrg: session.qrg_text(),
                 version: version::APP_VERSION.into(),
@@ -1066,7 +1068,7 @@ impl GpGuiApp {
             tnc_cmd: String::new(),
             tnc_cmd_port: None,
             beacon_sched,
-            digipeat_seen: VecDeque::new(),
+            digipeater: super::digipeat::Digipeater::default(),
             window_dirty: false,
             window_dirty_at: Instant::now(),
             pad_backup_at: Instant::now(),
@@ -1575,7 +1577,7 @@ impl GpGuiApp {
                             if kiss_payload {
                                 if let Some(frame) = ax25::parse_frame(&payload) {
                                     self.note_radio_station(&frame.src, channel);
-                                    self.kiss_show_transit(&frame, channel);
+                                    self.kiss_show_transit(&frame, &payload, channel);
                                     self.bridge_radio_frame(&frame, &payload, channel);
                                 } else {
                                     self.push_mon_line(
@@ -1624,8 +1626,7 @@ impl GpGuiApp {
                     } else {
                         0
                     };
-                    // Monitor shows the payload bytes. CR/LF after an `fm` header
-                    // stay a row break; every other non-printable is `<0xNN>`.
+                    // Monitor shows CR/LF as row breaks and other controls as `<0xNN>`.
                     let monitor_rows = if idx == 0 && monitor_bytes {
                         ax25::monitor_display_lines_from_bytes(
                             &payload,
@@ -4367,9 +4368,9 @@ impl GpGuiApp {
     }
 
     /// List every decoded receive independently of endpoint delivery.
-    fn kiss_show_transit(&mut self, frame: &Ax25Frame, port: u8) {
+    fn kiss_show_transit(&mut self, frame: &Ax25Frame, payload: &[u8], port: u8) {
         if frame.kind == Ax25FrameType::Ui {
-            self.maybe_digipeat(frame, port);
+            self.maybe_digipeat(frame, payload, port);
         }
         let info_mon =
             ax25::bytes_to_monitor_body(&frame.info, self.session.umlaut_for(SLOT_MONITOR));
@@ -4400,85 +4401,56 @@ impl GpGuiApp {
                 self.dress_monitor_line(&ax25::tag_kiss_port(&frame.monitor_line(), port), port);
             self.feed_spy_pads(&frame.src, PadKind::Incoming, &mon);
             if let Some(text) = info_for_mon {
-                if let Some(line) = ax25::monitor_info_line(text) {
+                for line in ax25::monitor_payload_lines(text) {
                     self.feed_spy_pads(&frame.src, PadKind::Incoming, &line);
                 }
             }
         }
     }
 
-    /// Repeat a heard UI beacon onto the other TFPCX radios.
-    ///
-    /// Connected frames are ignored. A payload over 128 bytes, or a via list
-    /// that already fills the hop budget for that payload, is dropped.
-    /// While iNET is up, the same copy also crosses between iNET and the
-    /// TFPCX radios.
-    fn maybe_digipeat(&mut self, frame: &Ax25Frame, port: u8) {
-        if !self.cfg.session.digipeater {
-            return;
-        }
-        let tfpcx = self.cfg.tnc.protocol_kind() == HostProtocol::Tfpcx;
-        let to_inet = tfpcx && self.mqtt_up() && port != MQTT_PORT;
-        let from_inet = tfpcx && self.mqtt_up() && port == MQTT_PORT;
-        if !self.cfg.tnc.multi_modem() && !to_inet && !from_inet {
-            return;
-        }
-        let my = self.cfg.primary_mycall().to_string();
-        let Some(raw) = ax25::digipeat_beacon(frame, &my) else {
-            return;
-        };
-        let ports = if from_inet {
-            self.cfg.tnc.kiss_logical_ports()
-        } else {
-            self.cfg.tnc.digipeat_kiss_ports(port)
-        };
-        let wa8ded = self.cfg.tnc.digipeat_to_wa8ded(port);
-        if ports.is_empty() && !wa8ded && !to_inet {
-            return;
-        }
-        let key = format!(
-            "{}|{}|{}|{}",
-            frame.src,
-            frame.dest,
-            frame.via.join(","),
-            String::from_utf8_lossy(&frame.info)
-        );
+    /// Repeat UI frames only on the configured transparent routes.
+    fn maybe_digipeat(&mut self, frame: &Ax25Frame, payload: &[u8], port: u8) {
+        let ours = self.own_air_calls();
         let now = Instant::now();
-        self.digipeat_seen
-            .retain(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(20));
-        if self.digipeat_seen.iter().any(|(seen, _)| seen == &key) {
+        let inet_up = self.mqtt_up();
+        let Some(plan) = self
+            .digipeater
+            .plan(&self.cfg, frame, payload, port, inet_up, &ours, now)
+        else {
             return;
-        }
-        self.digipeat_seen.push_back((key, now));
-        if self.digipeat_seen.len() > 32 {
-            self.digipeat_seen.pop_front();
-        }
+        };
+        let ports: Vec<u8> = plan
+            .targets
+            .iter()
+            .copied()
+            .filter(|&target| target != MQTT_PORT)
+            .collect();
+        let to_inet = plan.targets.contains(&MQTT_PORT);
         if !ports.is_empty() {
-            let _ = self.cmd_tx.try_send(TncCommand::KissBroadcast {
-                ports,
-                data: raw.clone(),
-            });
+            match self.cmd_tx.try_send(TncCommand::KissBroadcast {
+                ports: ports.clone(),
+                data: plan.frame.clone(),
+            }) {
+                Ok(()) => {
+                    for target in ports {
+                        self.digipeater.remember(target, &plan.frame, now);
+                    }
+                }
+                Err(err) => self.status = format!("Digipeater radio queue: {err}"),
+            }
         }
         if to_inet {
             if let Some(tx) = &self.mqtt_cmd {
-                let _ = tx.try_send(MqttCmd::Bridge(raw.clone()));
+                match tx.try_send(MqttCmd::Bridge(plan.frame.clone())) {
+                    Ok(()) => {
+                        self.digipeater.remember(MQTT_PORT, &plan.frame, now);
+                        self.note_kiss_tx(MQTT_PORT, &plan.frame);
+                    }
+                    Err(err) => self.status = format!("Digipeater iNET queue: {err}"),
+                }
+            } else {
+                self.status = "Digipeater iNET queue is unavailable".into();
             }
-            self.note_kiss_tx(MQTT_PORT, &raw);
-        }
-        if wa8ded {
-            let mut command = format!("C {}", frame.dest);
-            for hop in frame.via.iter().chain(std::iter::once(&my)) {
-                command.push(' ');
-                command.push_str(hop.trim_end_matches('*'));
-            }
-            let _ = self.cmd_tx.try_send(TncCommand::HostFrame {
-                channel: 0,
-                data: command.into_bytes(),
-            });
-            let _ = self.cmd_tx.try_send(TncCommand::HostData {
-                channel: 0,
-                data: frame.info.clone(),
-            });
         }
     }
 
@@ -7014,6 +6986,7 @@ impl GpGuiApp {
         match row.kind {
             RowKind::Submenu => match row.id {
                 RowId::Beacon => self.setup_view = self.beacon_view(),
+                RowId::Digipeater => self.setup_view = SetupView::Digipeater,
                 RowId::Inet => self.open_inet_setup(false),
                 RowId::Prompt => self.open_setup_edit(
                     EditKind::Prompt,
@@ -7787,7 +7760,10 @@ impl GpGuiApp {
         let none = egui::Modifiers::NONE;
         if !matches!(
             self.setup_view,
-            SetupView::Edit { .. } | SetupView::Beacon { .. } | SetupView::Inet { .. }
+            SetupView::Edit { .. }
+                | SetupView::Beacon { .. }
+                | SetupView::Digipeater
+                | SetupView::Inet { .. }
         ) {
             ctx.memory_mut(|m| m.stop_text_input());
         }
@@ -7818,6 +7794,9 @@ impl GpGuiApp {
                 SetupView::Beacon { .. } => {
                     self.return_to_group(Group::Station, RowId::Beacon);
                 }
+                SetupView::Digipeater => {
+                    self.return_to_group(Group::Station, RowId::Digipeater);
+                }
                 SetupView::Inet { .. } => self.finish_inet_panel(),
                 SetupView::Edit { .. } => {}
             }
@@ -7833,7 +7812,7 @@ impl GpGuiApp {
         // The beacon box types its period and its text, so the caret keeps the arrows.
         if !matches!(
             self.setup_view,
-            SetupView::Beacon { .. } | SetupView::Inet { .. }
+            SetupView::Beacon { .. } | SetupView::Digipeater | SetupView::Inet { .. }
         ) {
             if eat_key(ctx, none, egui::Key::ArrowLeft) {
                 self.nudge_open_value(-1);
@@ -7870,7 +7849,7 @@ impl GpGuiApp {
                 self.setup_cursor =
                     (self.setup_cursor as i32 + step).rem_euclid(len as i32) as usize;
             }
-            SetupView::Edit { .. } | SetupView::Inet { .. } => {}
+            SetupView::Edit { .. } | SetupView::Digipeater | SetupView::Inet { .. } => {}
         }
     }
 
@@ -7915,7 +7894,10 @@ impl GpGuiApp {
                     }
                 }
             }
-            SetupView::Beacon { .. } | SetupView::Edit { .. } | SetupView::Inet { .. } => {}
+            SetupView::Beacon { .. }
+            | SetupView::Digipeater
+            | SetupView::Edit { .. }
+            | SetupView::Inet { .. } => {}
         }
     }
 
@@ -7939,6 +7921,7 @@ impl GpGuiApp {
                 }
             }
             SetupView::Beacon { .. } => {}
+            SetupView::Digipeater => {}
             SetupView::Edit { .. } => {}
             SetupView::Inet { .. } => {}
         }
@@ -8197,11 +8180,131 @@ impl GpGuiApp {
                     self.setup_view = SetupView::Main;
                 }
             }
+            SetupView::Digipeater => {
+                let mut open = true;
+                let mut applied = false;
+                let mut ports = self.cfg.tnc.kiss_beacon_ports();
+                if self.cfg.mqtt.enabled {
+                    ports.push(MQTT_PORT);
+                }
+                ports.sort_unstable();
+                ports.dedup();
+                centered_popup(
+                    &RowId::Digipeater.label(),
+                    egui::Id::new("gp_setup_digipeater"),
+                    &mut open,
+                )
+                .show(ctx, |ui| {
+                    ui.set_min_width(retro::ROW_W);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    if ports.len() != 2 {
+                        let resp = retro::entry(
+                            ui,
+                            &RowId::Digipeater.label(),
+                            on_off(self.cfg.session.digipeater),
+                            retro::TAB_VALUE,
+                            false,
+                            retro::ROW_W,
+                            menu_font(17.0),
+                        );
+                        if resp.clicked() && !resp.double_clicked() {
+                            self.cfg.session.digipeater = !self.cfg.session.digipeater;
+                        }
+                    }
+                    if self.cfg.tnc.has_wa8ded() {
+                        let port = self.cfg.tnc.wa8ded_logical_port().unwrap_or(0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {}",
+                                self.radio_face(port),
+                                crate::i18n::t_or(
+                                    "setup.digipeater_wa8ded_unsupported",
+                                    "WA8DED transparent routes unsupported"
+                                )
+                            ))
+                            .font(menu_font(16.0))
+                            .color(Color32::BLACK),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(crate::i18n::t_or(
+                            "setup.digipeater_ui_only",
+                            "Routes apply to UI frames; explicit VIA forwarding is separate.",
+                        ))
+                        .font(menu_font(16.0))
+                        .color(Color32::BLACK),
+                    );
+                    if ports.len() < 2 {
+                        ui.label(
+                            RichText::new(crate::i18n::t_or(
+                                "setup.digipeater_need_ports",
+                                "Enable another KISS radio or iNET to configure routes",
+                            ))
+                            .font(menu_font(16.0))
+                            .color(Color32::BLACK),
+                        );
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            for (index, &left) in ports.iter().enumerate() {
+                                for &right in &ports[index + 1..] {
+                                    let name = |port| {
+                                        let name = self.radio_face(port);
+                                        if port != MQTT_PORT
+                                            && !name.eq_ignore_ascii_case(&format!("fm{port}"))
+                                        {
+                                            format!("{name} (fm{port})")
+                                        } else {
+                                            name
+                                        }
+                                    };
+                                    let label = format!("{} ↔ {}", name(left), name(right));
+                                    let enabled = self.cfg.digipeat_route_enabled(left, right);
+                                    let displayed = enabled
+                                        && (ports.len() != 2 || self.cfg.session.digipeater);
+                                    let resp = ui
+                                        .push_id((left, right), |ui| {
+                                            retro::entry(
+                                                ui,
+                                                &label,
+                                                on_off(displayed),
+                                                retro::TAB_VALUE,
+                                                false,
+                                                retro::ROW_W,
+                                                menu_font(17.0),
+                                            )
+                                        })
+                                        .inner;
+                                    if resp.clicked() && !resp.double_clicked() {
+                                        if ports.len() == 2 {
+                                            self.cfg.session.digipeater = !displayed;
+                                            if !displayed && !enabled {
+                                                self.cfg.set_digipeat_route(left, right, true);
+                                            }
+                                        } else {
+                                            self.cfg.set_digipeat_route(left, right, !enabled);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    if retro::apply(ui, false, menu_font(20.0)) {
+                        applied = true;
+                    }
+                });
+                if applied || !open {
+                    self.return_to_group(Group::Station, RowId::Digipeater);
+                }
+            }
             SetupView::Beacon { mut period, .. } => {
                 let mut open = true;
                 let mut applied = false;
                 let mut edit_address = false;
-                let mut pick_file = false;
+                let mut pick_file: Option<Option<u8>> = None;
+                let multi_radio =
+                    self.cfg.tnc.protocol_kind() == HostProtocol::Tfpcx || self.cfg.mqtt.enabled;
+                let radio_ports = self.beacon_radio_ports();
                 centered_popup(
                     &RowId::Beacon.label(),
                     egui::Id::new("gp_setup_beacon"),
@@ -8223,53 +8326,68 @@ impl GpGuiApp {
                     if resp.clicked() && !resp.double_clicked() {
                         edit_address = true;
                     }
-                    let file_mode = self.cfg.beacon.uses_file();
-                    let source = if file_mode {
-                        crate::i18n::t_or("setup.beacon_source_file", "File")
+                    if multi_radio {
+                        egui::ScrollArea::vertical()
+                            .max_height(300.0)
+                            .show(ui, |ui| {
+                                for &port in &radio_ports {
+                                    if self.paint_beacon_radio(ui, port) {
+                                        pick_file = Some(Some(port));
+                                    }
+                                }
+                            });
                     } else {
-                        crate::i18n::t_or("setup.beacon_source_text", "Text")
-                    };
-                    let resp = retro::entry(
-                        ui,
-                        &crate::i18n::t_or("setup.beacon_from", "Beacon from"),
-                        &source,
-                        retro::TAB_VALUE,
-                        false,
-                        retro::ROW_W,
-                        menu_font(17.0),
-                    );
-                    if resp.clicked() && !resp.double_clicked() {
-                        self.cfg.beacon.set_uses_file(!file_mode);
-                    }
-                    if self.cfg.beacon.uses_file() {
-                        let name = beacon_file_label(&self.cfg.beacon.file);
+                        let file_mode = self.cfg.beacon.uses_file();
+                        let source = if file_mode {
+                            crate::i18n::t_or("setup.beacon_source_file", "File")
+                        } else {
+                            crate::i18n::t_or("setup.beacon_source_text", "Text")
+                        };
                         let resp = retro::entry(
                             ui,
-                            &crate::i18n::t_or("setup.beacon_file", "Beacon file"),
-                            &name,
-                            retro::TAB_OPEN,
+                            &crate::i18n::t_or("setup.beacon_from", "Beacon from"),
+                            &source,
+                            retro::TAB_VALUE,
                             false,
                             retro::ROW_W,
                             menu_font(17.0),
                         );
                         if resp.clicked() && !resp.double_clicked() {
-                            pick_file = true;
+                            self.cfg.beacon.set_uses_file(!file_mode);
                         }
-                    } else {
-                        ui.label(
-                            RichText::new(crate::i18n::t_or("setup.beacon_text", "Beacon text"))
+                        if self.cfg.beacon.uses_file() {
+                            let name = beacon_file_label(&self.cfg.beacon.file);
+                            let resp = retro::entry(
+                                ui,
+                                &crate::i18n::t_or("setup.beacon_file", "Beacon file"),
+                                &name,
+                                retro::TAB_OPEN,
+                                false,
+                                retro::ROW_W,
+                                menu_font(17.0),
+                            );
+                            if resp.clicked() && !resp.double_clicked() {
+                                pick_file = Some(None);
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(crate::i18n::t_or(
+                                    "setup.beacon_text",
+                                    "Beacon text",
+                                ))
                                 .font(menu_font(16.0))
                                 .color(Color32::BLACK),
-                        );
-                        let mut text = self.cfg.beacon.text.clone();
-                        retro::field(
-                            ui,
-                            &mut text,
-                            retro::ROW_W,
-                            "up to 78 characters",
-                            menu_font(17.0),
-                        );
-                        self.cfg.beacon.text = clip_beacon(&text, BEACON_TEXT_MAX);
+                            );
+                            let mut text = self.cfg.beacon.text.clone();
+                            retro::field(
+                                ui,
+                                &mut text,
+                                retro::ROW_W,
+                                "up to 78 characters",
+                                menu_font(17.0),
+                            );
+                            self.cfg.beacon.text = clip_beacon(&text, BEACON_TEXT_MAX);
+                        }
                     }
                     ui.label(
                         RichText::new(crate::i18n::t_or(
@@ -8285,8 +8403,8 @@ impl GpGuiApp {
                     }
                 });
                 store_beacon_period(&mut self.cfg.beacon, &mut period);
-                if pick_file {
-                    self.pick_beacon_file();
+                if let Some(port) = pick_file {
+                    self.pick_beacon_file(port);
                 }
                 if edit_address {
                     let text = self.cfg.beacon.address.clone();
@@ -9052,6 +9170,10 @@ impl GpGuiApp {
             wa8ded: self.cfg.tnc.has_wa8ded(),
             ports: self.cfg.tnc.kiss_beacon_ports(),
             beacon: self.cfg.beacon.clone(),
+            multi_radio: self.cfg.tnc.protocol_kind() == HostProtocol::Tfpcx
+                || self.cfg.mqtt.enabled,
+            wa8ded_port: self.cfg.tnc.wa8ded_logical_port().unwrap_or(0),
+            packet_payload: self.cfg.buffers.packet_payload,
             my_call: self.cfg.primary_mycall().to_string(),
             qrg: self.session.qrg_text(),
             version: version::APP_VERSION.into(),
@@ -9067,15 +9189,118 @@ impl GpGuiApp {
         }
     }
 
-    fn pick_beacon_file(&mut self) {
-        let current = PathBuf::from(self.cfg.beacon.file.trim());
+    fn paint_beacon_radio(&mut self, ui: &mut egui::Ui, port: u8) -> bool {
+        ui.push_id(port, |ui| {
+            let mut radio = self.cfg.beacon.radio(port);
+            let old = radio.clone();
+            let source = if radio.source.eq_ignore_ascii_case("file") {
+                crate::i18n::t_or("setup.beacon_source_file", "File")
+            } else if radio.source.eq_ignore_ascii_case("none") {
+                crate::i18n::t_or("setup.beacon_source_none", "None")
+            } else {
+                crate::i18n::t_or("setup.beacon_source_text", "Text")
+            };
+            let name = self.radio_face(port);
+            let name = if port != MQTT_PORT && !name.eq_ignore_ascii_case(&format!("fm{port}")) {
+                format!("{name} (fm{port})")
+            } else {
+                name
+            };
+            let label = format!(
+                "{} {name} {}",
+                crate::i18n::t_or("setup.radio", "Radio"),
+                crate::i18n::t_or("setup.beacon_radio", "Beacon")
+            );
+            let resp = retro::entry(
+                ui,
+                &label,
+                &source,
+                retro::TAB_VALUE,
+                false,
+                retro::ROW_W,
+                menu_font(17.0),
+            );
+            if resp.clicked() && !resp.double_clicked() {
+                radio.source = if radio.source.eq_ignore_ascii_case("text") {
+                    "file"
+                } else if radio.source.eq_ignore_ascii_case("file") {
+                    "none"
+                } else {
+                    "text"
+                }
+                .into();
+            }
+            let mut pick_file = false;
+            if radio.source.eq_ignore_ascii_case("file") {
+                let name = beacon_file_label(&radio.file);
+                let resp = retro::entry(
+                    ui,
+                    &crate::i18n::t_or("setup.beacon_file", "Beacon file"),
+                    &name,
+                    retro::TAB_OPEN,
+                    false,
+                    retro::ROW_W,
+                    menu_font(17.0),
+                );
+                pick_file = resp.clicked() && !resp.double_clicked();
+            } else if !radio.source.eq_ignore_ascii_case("none") {
+                ui.label(
+                    RichText::new(crate::i18n::t_or("setup.beacon_text", "Beacon text"))
+                        .font(menu_font(16.0))
+                        .color(Color32::BLACK),
+                );
+                retro::field(
+                    ui,
+                    &mut radio.text,
+                    retro::ROW_W,
+                    "up to 78 characters",
+                    menu_font(17.0),
+                );
+                radio.text = clip_beacon(&radio.text, BEACON_TEXT_MAX);
+            }
+            if radio != old {
+                self.cfg.beacon.set_radio(radio);
+            }
+            pick_file
+        })
+        .inner
+    }
+
+    fn beacon_radio_ports(&self) -> Vec<u8> {
+        let mut ports = if self.cfg.tnc.protocol_kind() == HostProtocol::Tfpcx {
+            match self.cfg.tnc.validated_links() {
+                Ok(links) => links.into_iter().flat_map(|link| link.ports).collect(),
+                Err(err) => {
+                    tracing::warn!("beacon radios: {err}");
+                    Vec::new()
+                }
+            }
+        } else if self.cfg.tnc.has_wa8ded() {
+            vec![0]
+        } else {
+            self.cfg.tnc.kiss_beacon_ports()
+        };
+        ports.sort_unstable();
+        ports.dedup();
+        if self.cfg.mqtt.enabled {
+            ports.push(MQTT_PORT);
+        }
+        ports
+    }
+
+    fn pick_beacon_file(&mut self, port: Option<u8>) {
+        let current = match port {
+            Some(port) => self.cfg.beacon.radio(port).file,
+            None => self.cfg.beacon.file.clone(),
+        };
+        let current = PathBuf::from(current.trim());
         let start = current
             .parent()
             .filter(|p| p.is_dir())
             .map(std::path::Path::to_path_buf)
             .or_else(|| Some(crate::paths::data_dir()));
         let mut dialog = rfd::FileDialog::new()
-            .add_filter("Beacon file", &["gp", "GP", "txt", "TXT"])
+            .add_filter("Beacon file", &["gp", "GP", "gpi", "GPI", "txt", "TXT"])
             .add_filter("All files", &["*"])
             .set_title("Select beacon file");
         if let Some(dir) = start {
@@ -9086,8 +9311,15 @@ impl GpGuiApp {
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            self.cfg.beacon.file = path.display().to_string();
-            self.cfg.beacon.set_uses_file(true);
+            if let Some(port) = port {
+                let mut radio = self.cfg.beacon.radio(port);
+                radio.file = path.display().to_string();
+                radio.source = "file".into();
+                self.cfg.beacon.set_radio(radio);
+            } else {
+                self.cfg.beacon.file = path.display().to_string();
+                self.cfg.beacon.set_uses_file(true);
+            }
             self.status = format!("Beacon file {name}");
         }
     }
@@ -14912,7 +15144,7 @@ impl GpGuiApp {
                 }
                 Ok(MqttEvt::Downlink(raw)) => {
                     if let Some(frame) = ax25::parse_frame(&raw) {
-                        self.kiss_show_transit(&frame, MQTT_PORT);
+                        self.kiss_show_transit(&frame, &raw, MQTT_PORT);
                         self.bridge_mqtt_frame(&raw);
                     }
                 }
@@ -15017,7 +15249,11 @@ impl GpGuiApp {
     }
 
     fn bridge_radio_frame(&mut self, frame: &Ax25Frame, raw: &[u8], port: u8) {
-        if port == MQTT_PORT || !self.mqtt_up() || self.saw_frame(raw) {
+        if frame.kind == Ax25FrameType::Ui
+            || port == MQTT_PORT
+            || !self.mqtt_up()
+            || self.saw_frame(raw)
+        {
             return;
         }
         let Some(bytes) =
@@ -15032,7 +15268,10 @@ impl GpGuiApp {
     }
 
     fn bridge_mqtt_frame(&mut self, raw: &[u8]) {
-        if !self.mqtt_up() || self.saw_frame(raw) {
+        if !self.mqtt_up()
+            || self.saw_frame(raw)
+            || ax25::parse_frame(raw).is_some_and(|frame| frame.kind == Ax25FrameType::Ui)
+        {
             return;
         }
         let Some(bytes) = relay_toward_radio(raw, &self.own_air_calls()) else {

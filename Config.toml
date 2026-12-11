@@ -165,9 +165,9 @@ monitor_mode = "IUSC"
 
 # KISS wire: "serial" = Kenwood etc. via [serial] port/baud + KISS.INI;
 # "tcp" = Soundmodem / Direwolf raw KISS TCP (no KISS.INI).
-kiss_transport = "serial"
+kiss_transport = "tcp"
 kiss_tcp_host = "127.0.0.1"
-kiss_tcp_port = 8200 # UZ7HO Soundmodem KISS TCP; Direwolf often 8001
+kiss_tcp_port = 8001 # UZ7HO Soundmodem KISS TCP; Direwolf often 8001
 
 # KISSINIT-style open/close (serial KISS only). See data/KISS.INI sections.
 kiss_ini = "data/KISS.INI"
@@ -181,6 +181,15 @@ links = [{ protocol = "kiss", ports = [1], transport = "serial", serial_port = "
 channel_ports = []
 kiss_port = 0
 kiss_dtr_pulse = true
+kiss_ini_modem_0 = "\\k\\d\\d\\d\\d\\d\\\n\\013\\\nHB 1200\nKISS ON\nRESTART"
+kiss_close_modem_0 = "\\k\\d\\d\\"
+kiss_dtr_pulse_modem_0 = true
+kiss_ini_modem_1 = "\\k\\d\\d\\d\\d\\d\\\n\\013\\\nHB 1200\nKISS ON\nRESTART"
+kiss_close_modem_1 = "\\k\\d\\d\\"
+kiss_dtr_pulse_modem_1 = true
+kiss_ini_modem_2 = "\\k\\d\\d\\d\\d\\d\\\n\\013\\\nHB 1200\nKISS ON\nRESTART"
+kiss_close_modem_2 = "\\k\\d\\d\\"
+kiss_dtr_pulse_modem_2 = true
 [colors]
 # Legacy VGA attribute names preserved for theme migration / future TUI.
 clock_background = "DarkGreen"
@@ -246,3 +255,10 @@ country = "XX"
 local_only = true
 enabled = false
 
+
+[window]
+x = 118
+y = 454
+width = 1155
+height = 820
+maximized = false

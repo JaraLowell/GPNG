@@ -6,6 +6,7 @@
 pub mod ansi;
 pub mod app;
 mod beacon;
+mod digipeat;
 pub mod channel_bits;
 pub mod editor;
 pub mod gui;

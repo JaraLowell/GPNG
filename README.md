@@ -231,9 +231,27 @@ cargo run -- --tui
 5. Press **ALT-S** to use the current window's **SAVE** action, including
    accepting a pending AutoBin offer on a channel.
 
-The GPI editor saves CP437 where possible; text containing other characters,
-such as emoji, is saved as UTF-8 with a BOM. UTF-8 GPI files may not be
-compatible with classic DOS GP.
+The GPI editor saves UTF-8 without a BOM. GPI and beacon files are read as
+UTF-8 (with or without a BOM), or as DOS CP437 if they are not valid UTF-8.
+Some CP437 byte sequences are also valid UTF-8 and cannot be distinguished
+automatically. UTF-8 GPI files may not be compatible with classic DOS GP.
+File-mode beacons preserve line breaks and send one packet, truncated after
+macro expansion to the configured packet payload size in bytes. Monitor displays
+CR, LF, and CRLF as line breaks and shows other control bytes as hex tokens.
+With TFPCX or iNET enabled, the beacon menu offers Text, File, or None for
+each logical radio port and iNET. All share the beacon address and period.
+Ports without their own setting inherit the existing beacon; the manual beacon
+uses the same per-radio selections. Settings remain attached to port numbers
+when aliases change.
+
+The Digipeater setup selects bidirectional UI-frame routes between KISS/BayCom
+logical ports and iNET. A single radio and iNET have one on/off switch; with
+more radios, a master switch and individual pairs are shown. Existing TFPCX
+routes between KISS modems remain enabled until customized, while ports on the
+same modem can be selected explicitly. WA8DED host-mode radios do not support
+transparent routes and are shown as unsupported. Explicit AX.25 VIA forwarding
+is separate from these UI-frame routes. Routes are saved by logical port number,
+not alias. UI frames over 128 bytes are not repeated.
 
 The pinned local winit backend preserves Windows Alt+numpad character input;
 other platforms continue to use their native input methods.

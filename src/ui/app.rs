@@ -246,8 +246,8 @@ impl UiApp {
             &frame.info,
             ChannelBits::new(self.cfg.session.chrome.umlaut).get(SLOT_MONITOR),
         );
-        if !body.is_empty() {
-            self.pads[0].push(format!("   {body}"));
+        for line in ax25::monitor_payload_lines(&body) {
+            self.pads[0].push(line);
         }
     }
 
@@ -277,6 +277,11 @@ impl UiApp {
                         wa8ded: self.cfg.tnc.has_wa8ded(),
                         ports: self.cfg.tnc.kiss_beacon_ports(),
                         beacon: self.cfg.beacon.clone(),
+                        multi_radio: self.cfg.tnc.protocol_kind()
+                            == crate::config::HostProtocol::Tfpcx
+                            || self.cfg.mqtt.enabled,
+                        wa8ded_port: self.cfg.tnc.wa8ded_logical_port().unwrap_or(0),
+                        packet_payload: self.cfg.buffers.packet_payload,
                         my_call: self.cfg.primary_mycall().to_string(),
                         qrg,
                         version: crate::version::APP_VERSION.into(),

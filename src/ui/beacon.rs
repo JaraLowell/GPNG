@@ -19,7 +19,7 @@ use chrono::Local;
 use eframe::egui::Context;
 use tokio::sync::mpsc;
 
-use crate::config::{clip_beacon, BeaconConfig, BEACON_FILE_MAX, BEACON_TEXT_MAX};
+use crate::config::{clip_beacon, BeaconConfig, BEACON_TEXT_MAX};
 use crate::remote::gpi;
 use crate::remote::macros::{self, MacroContext};
 use crate::tnc::ax25;
@@ -39,6 +39,12 @@ pub struct BeaconSnap {
     /// modems are on.
     pub ports: Vec<u8>,
     pub beacon: BeaconConfig,
+    /// Per-port settings are used for TFPCX or while iNET is enabled.
+    pub multi_radio: bool,
+    /// Logical port belonging to the WA8DED modem.
+    pub wa8ded_port: u8,
+    /// Maximum information-field size in bytes.
+    pub packet_payload: u32,
     pub my_call: String,
     pub qrg: String,
     pub version: String,
@@ -111,7 +117,7 @@ fn run(ctx: Context, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>) {
         let snap = lock(&shared).snap.clone();
         let now = SystemTime::now();
         let period = period_of(&snap.beacon);
-        if !snap.beacon.armed() || period.is_zero() {
+        if !snap.armed() || period.is_zero() {
             clock.disarm();
             continue;
         }
@@ -120,7 +126,7 @@ fn run(ctx: Context, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>) {
         }
         // No radio that can send a UI frame. Count the period anyway so
         // turning a modem on later is not a burst of stored beacons.
-        if !snap.kiss && !snap.wa8ded {
+        if !snap.kiss && !snap.wa8ded && snap.mqtt.is_none() {
             clock.commit(now);
             continue;
         }
@@ -201,6 +207,91 @@ pub fn send_now(snap: &BeaconSnap) -> String {
 }
 
 fn transmit(snap: &BeaconSnap) -> Attempt {
+    if !snap.multi_radio {
+        return transmit_one(snap);
+    }
+    let mut notes = Vec::new();
+    let mut failures = Vec::new();
+    let mut retry = false;
+    for radio in snap.radio_snaps() {
+        if radio.beacon.source.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        let label = if radio.mqtt.is_some() {
+            MQTT_NAME.to_string()
+        } else if radio.wa8ded {
+            format!("fm{}", radio.wa8ded_port)
+        } else {
+            format!("fm{}", radio.ports[0])
+        };
+        match transmit_one(&radio) {
+            Attempt::Sent(note) => notes.push(format!("{label}: {note}")),
+            Attempt::Skip(note) => failures.push(format!("{label}: {note}")),
+            Attempt::Retry => {
+                retry = true;
+                failures.push(format!("{label}: radio queue is full or closed"));
+            }
+        }
+    }
+    if notes.is_empty() {
+        if retry {
+            Attempt::Retry
+        } else if failures.is_empty() {
+            Attempt::Skip("All beacons are disabled".into())
+        } else {
+            Attempt::Skip(failures.join("; "))
+        }
+    } else {
+        notes.extend(failures);
+        Attempt::Sent(notes.join("; "))
+    }
+}
+
+impl BeaconSnap {
+    fn radio_snaps(&self) -> Vec<Self> {
+        let mut radios = Vec::new();
+        if self.kiss {
+            for &port in &self.ports {
+                let mut radio = self.clone();
+                radio.beacon = self.beacon.for_radio(port);
+                radio.ports = vec![port];
+                radio.wa8ded = false;
+                radio.mqtt = None;
+                radios.push(radio);
+            }
+        }
+        if self.wa8ded {
+            let mut radio = self.clone();
+            radio.beacon = self.beacon.for_radio(self.wa8ded_port);
+            radio.kiss = false;
+            radio.ports.clear();
+            radio.mqtt = None;
+            radios.push(radio);
+        }
+        if self.mqtt.is_some() {
+            let mut radio = self.clone();
+            radio.beacon = self.beacon.for_radio(MQTT_PORT);
+            radio.kiss = false;
+            radio.wa8ded = false;
+            radio.ports.clear();
+            radios.push(radio);
+        }
+        radios
+    }
+
+    fn armed(&self) -> bool {
+        if self.multi_radio {
+            self.radio_snaps().iter().any(|radio| radio.beacon.armed())
+        } else {
+            self.beacon.armed()
+        }
+    }
+}
+
+fn transmit_one(snap: &BeaconSnap) -> Attempt {
+    if !(1..=256).contains(&snap.packet_payload) {
+        return Attempt::Skip("Beacon packet length must be between 1 and 256 bytes".into());
+    }
     let raw = match snap.beacon.body_for_transmit() {
         Ok(Some(text)) => text,
         Ok(None) => {
@@ -211,8 +302,13 @@ fn transmit(snap: &BeaconSnap) -> Attempt {
         }
         Err(err) => return Attempt::Skip(err),
     };
-    let text = beacon_on_air(&raw, snap.beacon.uses_file(), &macro_ctx(snap));
-    if text.is_empty() {
+    let text = beacon_on_air(
+        &raw,
+        snap.beacon.uses_file(),
+        &macro_ctx(snap),
+        snap.packet_payload as usize,
+    );
+    if text.trim().is_empty() {
         return Attempt::Skip("Beacon is empty".into());
     }
     let (dest, vias) = ax25::parse_unproto(&snap.beacon.address);
@@ -437,12 +533,207 @@ fn macro_ctx(snap: &BeaconSnap) -> MacroContext {
 }
 
 /// Expand `%` macros, then keep the beacon inside one UI frame.
-pub fn beacon_on_air(raw: &str, from_file: bool, ctx: &MacroContext) -> String {
-    let max = if from_file {
-        BEACON_FILE_MAX
+pub fn beacon_on_air(raw: &str, from_file: bool, ctx: &MacroContext, max: usize) -> String {
+    let expanded = macros::expand(raw, ctx);
+    let mut text = if from_file {
+        expanded
     } else {
-        BEACON_TEXT_MAX
+        clip_beacon(expanded.trim(), BEACON_TEXT_MAX)
     };
-    clip_beacon(macros::expand(raw, ctx).trim(), max)
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn file_beacon_queues_multiple_lines_with_configured_byte_limit() {
+        let path =
+            std::env::temp_dir().join(format!("gpng-beacon-lines-{}.gpi", std::process::id()));
+        let (cmd_tx, mut commands) = mpsc::channel(4);
+        let mut snap = BeaconSnap {
+            kiss: true,
+            wa8ded: false,
+            ports: vec![0],
+            beacon: BeaconConfig {
+                source: "file".into(),
+                file: path.to_string_lossy().into_owned(),
+                ..BeaconConfig::default()
+            },
+            multi_radio: false,
+            wa8ded_port: 0,
+            packet_payload: 128,
+            my_call: "N0CALL".into(),
+            qrg: String::new(),
+            version: String::new(),
+            cmd_tx,
+            mqtt: None,
+            mail_dir: path.with_extension("missing-mail-dir"),
+        };
+
+        fs::write(&path, "  %Y\r\nSecond line\n\nThird line\n").unwrap();
+        assert!(send_now(&snap).starts_with("beacon "));
+        let TncCommand::Session(SessionCommand::UnprotoBroadcast { data, .. }) =
+            commands.try_recv().unwrap()
+        else {
+            panic!("expected beacon broadcast");
+        };
+        assert_eq!(data, b"  N0CALL\r\nSecond line\n\nThird line\n");
+        assert!(commands.try_recv().is_err());
+
+        fs::write(&path, format!("first\n{}", "x".repeat(130))).unwrap();
+        assert!(send_now(&snap).starts_with("beacon "));
+        let TncCommand::Session(SessionCommand::UnprotoBroadcast { data, .. }) =
+            commands.try_recv().unwrap()
+        else {
+            panic!("expected beacon broadcast");
+        };
+        assert_eq!(data, format!("first\n{}", "x".repeat(122)).as_bytes());
+        assert_eq!(data.len(), 128);
+
+        fs::write(&path, format!("%Y\n{}ëtail", "x".repeat(120))).unwrap();
+        assert!(send_now(&snap).starts_with("beacon "));
+        let TncCommand::Session(SessionCommand::UnprotoBroadcast { data, .. }) =
+            commands.try_recv().unwrap()
+        else {
+            panic!("expected beacon broadcast");
+        };
+        assert_eq!(data.len(), 127);
+        assert_eq!(data, format!("N0CALL\n{}", "x".repeat(120)).as_bytes());
+
+        snap.packet_payload = 5;
+        assert!(send_now(&snap).starts_with("beacon "));
+        let TncCommand::Session(SessionCommand::UnprotoBroadcast { data, .. }) =
+            commands.try_recv().unwrap()
+        else {
+            panic!("expected beacon broadcast");
+        };
+        assert_eq!(data, b"N0CAL");
+
+        snap.packet_payload = 0;
+        assert!(send_now(&snap).contains("packet length"));
+        assert!(commands.try_recv().is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn beacon_limit_is_applied_after_expansion() {
+        let ctx = MacroContext {
+            my_call: "N0CALL".into(),
+            ..MacroContext::default()
+        };
+        assert_eq!(beacon_on_air("%Y\në!", true, &ctx, 8), "N0CALL\n");
+        assert_eq!(beacon_on_air("%Y\në!", true, &ctx, 9), "N0CALL\në");
+        assert_eq!(beacon_on_air(" %Y ", false, &ctx, 4), "N0CA");
+    }
+
+    #[test]
+    fn multi_radio_beacons_route_independent_settings() {
+        let path =
+            std::env::temp_dir().join(format!("gpng-beacon-radio-{}.gpi", std::process::id()));
+        fs::write(&path, "Second\nline").unwrap();
+        let (cmd_tx, mut commands) = mpsc::channel(16);
+        let (mqtt_tx, mut mqtt_commands) = mpsc::channel(4);
+        let mut beacon = BeaconConfig {
+            text: "Inherited".into(),
+            period_minutes: 5,
+            ..BeaconConfig::default()
+        };
+        let mut file = beacon.radio(1);
+        file.source = "file".into();
+        file.file = path.to_string_lossy().into_owned();
+        beacon.set_radio(file);
+        let mut disabled = beacon.radio(2);
+        disabled.source = "none".into();
+        beacon.set_radio(disabled);
+        let mut inet = beacon.radio(MQTT_PORT);
+        inet.text = "Internet".into();
+        beacon.set_radio(inet);
+        let mut snap = BeaconSnap {
+            kiss: true,
+            wa8ded: true,
+            ports: vec![0, 1],
+            beacon,
+            multi_radio: true,
+            wa8ded_port: 2,
+            packet_payload: 128,
+            my_call: "N0CALL".into(),
+            qrg: String::new(),
+            version: String::new(),
+            cmd_tx,
+            mqtt: Some(mqtt_tx),
+            mail_dir: path.with_extension("missing-mail-dir"),
+        };
+        assert!(snap.armed());
+        assert!(send_now(&snap).contains("iNET"));
+        let TncCommand::Session(SessionCommand::UnprotoBroadcast { ports, data, .. }) =
+            commands.try_recv().unwrap()
+        else {
+            panic!("expected first radio");
+        };
+        assert_eq!(ports, vec![0]);
+        assert_eq!(data, b"Inherited");
+        let TncCommand::Session(SessionCommand::UnprotoBroadcast { ports, data, .. }) =
+            commands.try_recv().unwrap()
+        else {
+            panic!("expected second radio");
+        };
+        assert_eq!(ports, vec![1]);
+        assert_eq!(data, b"Second\nline");
+        assert!(commands.try_recv().is_err());
+        let MqttCmd::Session(SessionCommand::Unproto { port, data, .. }) =
+            mqtt_commands.try_recv().unwrap()
+        else {
+            panic!("expected iNET");
+        };
+        assert_eq!(port, MQTT_PORT);
+        assert_eq!(data, b"Internet");
+
+        let mut radio = snap.beacon.radio(2);
+        radio.source = "text".into();
+        radio.text = "Host modem".into();
+        snap.beacon.set_radio(radio);
+        let mut file = snap.beacon.radio(1);
+        file.file = path
+            .with_extension("missing")
+            .to_string_lossy()
+            .into_owned();
+        snap.beacon.set_radio(file);
+        assert!(send_now(&snap).contains("cannot be read"));
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            TncCommand::Session(_)
+        ));
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            TncCommand::HostFrame { channel: 0, .. }
+        ));
+        let TncCommand::HostData { channel, data } = commands.try_recv().unwrap() else {
+            panic!("expected WA8DED data");
+        };
+        assert_eq!(channel, 0);
+        assert_eq!(data, b"Host modem");
+        assert!(commands.try_recv().is_err());
+        assert!(mqtt_commands.try_recv().is_ok());
+
+        for port in [0, 1, 2, MQTT_PORT] {
+            let mut radio = snap.beacon.radio(port);
+            radio.source = "none".into();
+            snap.beacon.set_radio(radio);
+        }
+        assert!(!snap.armed());
+        assert_eq!(send_now(&snap), "All beacons are disabled");
+        assert!(commands.try_recv().is_err());
+        assert!(mqtt_commands.try_recv().is_err());
+        fs::remove_file(path).unwrap();
+    }
+}

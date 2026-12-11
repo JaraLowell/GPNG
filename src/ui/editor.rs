@@ -1,4 +1,4 @@
-//! Simple GP text editor for `*.GPI` — CP437, or BOM-marked UTF-8 when needed.
+//! Simple GP text editor for `*.GPI` — UTF-8 with legacy CP437 input.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -78,6 +78,17 @@ fn channel_fits_dos(text: &str, umlaut_on: bool) -> bool {
 /// Decode CP437 file bytes to Unicode (egui TextEdit).
 pub fn decode_cp437(raw: &[u8]) -> String {
     raw.iter().map(|&b| byte_to_char(b)).collect()
+}
+
+/// Read UTF-8 text, falling back to CP437 for unmarked legacy DOS files.
+pub fn decode_text_file(raw: &[u8]) -> Result<String, std::str::Utf8Error> {
+    if let Some(utf8) = raw.strip_prefix(b"\xef\xbb\xbf") {
+        return std::str::from_utf8(utf8).map(str::to_owned);
+    }
+    Ok(match std::str::from_utf8(raw) {
+        Ok(text) => text.to_owned(),
+        Err(_) => decode_cp437(raw),
+    })
 }
 
 /// Latin-1 bytes Graphic Packet swaps with the CP437 screen set.
@@ -324,23 +335,14 @@ impl GpEditor {
 
     /// Buffer size in the encoding that would be used to save it.
     pub fn byte_count(&self) -> usize {
-        if channel_fits_dos(&self.text, false) {
-            self.text.chars().count()
-        } else {
-            self.text.len()
-        }
+        self.text.len()
     }
 
     pub fn load_path(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
         let path = path.as_ref();
         let raw = fs::read(path).map_err(|e| format!("load {}: {e}", path.display()))?;
-        let text = if let Some(utf8) = raw.strip_prefix(b"\xef\xbb\xbf") {
-            std::str::from_utf8(utf8)
-                .map_err(|e| format!("load {}: invalid UTF-8 ({e})", path.display()))?
-                .to_owned()
-        } else {
-            decode_cp437(&raw)
-        };
+        let text = decode_text_file(&raw)
+            .map_err(|e| format!("load {}: invalid UTF-8 ({e})", path.display()))?;
         self.text = crate::tnc::normalize_newlines(&text);
         self.path = path.to_path_buf();
         self.dirty = false;
@@ -364,14 +366,7 @@ impl GpEditor {
         // Classic GPI on DOS used CRLF.
         let normalized = self.text.replace('\r', "");
         let dos = normalized.replace('\n', "\r\n");
-        let bytes = if channel_fits_dos(&dos, false) {
-            encode_cp437(&dos)
-        } else {
-            let mut bytes = b"\xef\xbb\xbf".to_vec();
-            bytes.extend_from_slice(dos.as_bytes());
-            bytes
-        };
-        fs::write(path, bytes).map_err(|e| format!("save {}: {e}", path.display()))?;
+        fs::write(path, dos.as_bytes()).map_err(|e| format!("save {}: {e}", path.display()))?;
         self.path = path.to_path_buf();
         self.dirty = false;
         Ok(())
@@ -463,3 +458,53 @@ impl GpEditor {
     }
 }
 
+#[cfg(test)]
+mod text_file_tests {
+    use super::GpEditor;
+    use crate::config::BeaconConfig;
+    use crate::remote::gpi;
+    use std::fs;
+
+    #[test]
+    fn editor_beacon_and_gpi_share_text_encodings() {
+        let path =
+            std::env::temp_dir().join(format!("gpng-text-encoding-{}.gpi", std::process::id()));
+        let mut editor = GpEditor::default();
+        let beacon = BeaconConfig {
+            source: "file".into(),
+            file: path.to_string_lossy().into_owned(),
+            ..BeaconConfig::default()
+        };
+        let fixtures: &[&[u8]] = &[
+            "Zoë\r\ncafé".as_bytes(),
+            b"\xef\xbb\xbfZo\xc3\xab\r\ncaf\xc3\xa9",
+            b"Zo\x89\r\ncaf\x82",
+        ];
+        for bytes in fixtures {
+            fs::write(&path, bytes).unwrap();
+            editor.load_path(&path).unwrap();
+            assert_eq!(editor.text, "Zoë\ncafé");
+            assert_eq!(gpi::read_file(&path).as_deref(), Some("Zoë\ncafé"));
+            assert_eq!(
+                beacon.body_for_transmit().unwrap().as_deref(),
+                Some("Zoë\r\ncafé")
+            );
+        }
+
+        editor.save().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), "Zoë\r\ncafé".as_bytes());
+        assert_eq!(editor.byte_count(), "Zoë\ncafé".len());
+        editor.load_path(&path).unwrap();
+        assert_eq!(editor.text, "Zoë\ncafé");
+        assert_eq!(
+            beacon.body_for_transmit().unwrap().as_deref(),
+            Some("Zoë\r\ncafé")
+        );
+
+        fs::write(&path, b"\xef\xbb\xbf\xff").unwrap();
+        assert!(editor.load_path(&path).is_err());
+        assert!(beacon.body_for_transmit().is_err());
+        assert!(gpi::read_file(&path).is_none());
+        fs::remove_file(path).unwrap();
+    }
+}

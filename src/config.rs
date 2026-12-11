@@ -690,6 +690,23 @@ impl Config {
             "digipeater",
             if s.digipeater { "true" } else { "false" },
         )?;
+        put_key(
+            path,
+            "session",
+            "digipeat_routes_configured",
+            if s.digipeat_routes_configured {
+                "true"
+            } else {
+                "false"
+            },
+        )?;
+        let routes = s
+            .digipeat_routes
+            .iter()
+            .map(|pair| format!("[{}, {}]", pair[0], pair[1]))
+            .collect::<Vec<_>>()
+            .join(", ");
+        put_key(path, "session", "digipeat_routes", &format!("[{routes}]"))?;
         put_key(path, "session", "prompt", &toml_string(&s.prompt))?;
         put_key(path, "session", "language", &toml_string(&s.language))?;
         put_key(path, "session", "zoom", &s.zoom.to_string())?;
@@ -818,13 +835,28 @@ impl Config {
             &toml_string(&self.station.locator),
         )?;
         let b = &self.beacon;
+        let radios = b
+            .radios
+            .iter()
+            .map(|r| {
+                format!(
+                    "{{ port = {}, source = {}, text = {}, file = {} }}",
+                    r.port,
+                    toml_string(&r.source),
+                    toml_string(&r.text),
+                    toml_string(&r.file)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         let body = format!(
-            "address = {}\nsource = {}\ntext = {}\nfile = {}\nperiod_minutes = {}\n",
+            "address = {}\nsource = {}\ntext = {}\nfile = {}\nperiod_minutes = {}\nradios = [{}]\n",
             toml_string(&b.address),
             toml_string(&b.source),
             toml_string(&b.text),
             toml_string(&b.file),
             b.period_minutes,
+            radios,
         );
         upsert_toml_section(path, "beacon", &body)?;
         self.persist_mqtt(path)
@@ -1301,9 +1333,13 @@ pub struct SessionConfig {
     pub popup_time_seconds: u32,
     pub popup_enable_keyboard: bool,
     pub insert_mon_line: bool,
-    /// Repeat a beacon heard on one TFPCX radio onto the others. Off until set.
+    /// Repeat UI frames between the selected radio routes.
     #[serde(default)]
     pub digipeater: bool,
+    /// False until routes are customized; existing setups keep their default routes.
+    pub digipeat_routes_configured: bool,
+    /// Enabled bidirectional pairs of logical ports.
+    pub digipeat_routes: Vec<[u8; 2]>,
     pub questions: bool,
     pub backup: bool,
     /// DOS `Zoom`. `1` is off (JetBrains Mono Regular). `2` is on (Bold).
@@ -1398,6 +1434,8 @@ impl Default for SessionConfig {
             popup_enable_keyboard: false,
             insert_mon_line: false,
             digipeater: false,
+            digipeat_routes_configured: false,
+            digipeat_routes: Vec::new(),
             questions: false,
             backup: true,
             zoom: 1,
@@ -2315,6 +2353,76 @@ impl TncConfig {
     }
 }
 
+impl Config {
+    pub fn digipeat_targets(&self, source: u8, inet_up: bool) -> Vec<u8> {
+        if !self.session.digipeater {
+            return Vec::new();
+        }
+        let mut targets = self.tnc.kiss_beacon_ports();
+        if inet_up {
+            targets.push(crate::tnc::mqtt::MQTT_PORT);
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        targets.retain(|&target| self.digipeat_route_enabled(source, target));
+        targets
+    }
+
+    /// Transparent digipeater routes use logical KISS/BayCom ports and iNET.
+    pub fn digipeat_route_enabled(&self, a: u8, b: u8) -> bool {
+        let inet = crate::tnc::mqtt::MQTT_PORT;
+        let ports = self.tnc.kiss_beacon_ports();
+        if a == b || (a != inet && !ports.contains(&a)) || (b != inet && !ports.contains(&b)) {
+            return false;
+        }
+        let pair = [a.min(b), a.max(b)];
+        if self.session.digipeat_routes_configured {
+            return self
+                .session
+                .digipeat_routes
+                .iter()
+                .any(|route| [route[0].min(route[1]), route[0].max(route[1])] == pair);
+        }
+        if a == inet || b == inet {
+            return true;
+        }
+        if self.tnc.protocol_kind() != HostProtocol::Tfpcx {
+            return false;
+        }
+        let Ok(links) = self.tnc.validated_links() else {
+            return false;
+        };
+        let owner = |port| links.iter().position(|link| link.ports.contains(&port));
+        matches!((owner(a), owner(b)), (Some(left), Some(right)) if left != right)
+    }
+
+    pub fn set_digipeat_route(&mut self, a: u8, b: u8, enabled: bool) {
+        if !self.session.digipeat_routes_configured {
+            let mut ports = self.tnc.kiss_beacon_ports();
+            ports.push(crate::tnc::mqtt::MQTT_PORT);
+            ports.sort_unstable();
+            ports.dedup();
+            let mut routes = Vec::new();
+            for (index, &left) in ports.iter().enumerate() {
+                for &right in &ports[index + 1..] {
+                    if self.digipeat_route_enabled(left, right) {
+                        routes.push([left, right]);
+                    }
+                }
+            }
+            self.session.digipeat_routes = routes;
+            self.session.digipeat_routes_configured = true;
+        }
+        let pair = [a.min(b), a.max(b)];
+        self.session
+            .digipeat_routes
+            .retain(|route| [route[0].min(route[1]), route[0].max(route[1])] != pair);
+        if enabled && a != b {
+            self.session.digipeat_routes.push(pair);
+        }
+    }
+}
+
 fn default_white_name() -> String {
     "White".into()
 }
@@ -2327,9 +2435,6 @@ fn default_orange_name() -> String {
 pub const BEACON_TEXT_MAX: usize = 78;
 /// Once a day. Zero minutes means the beacon is off.
 pub const BEACON_MINUTES_MAX: u32 = 24 * 60;
-/// AX.25 information field. A beacon file is cut to this many characters.
-pub const BEACON_FILE_MAX: usize = 256;
-
 /// Monitor beacon (setup menu). `period_minutes = 0` is off.
 ///
 /// `source` is `text` or `file`. Text mode stays off while `text` is empty.
@@ -2345,6 +2450,16 @@ pub struct BeaconConfig {
     #[serde(default)]
     pub file: String,
     pub period_minutes: u32,
+    /// Overrides by logical radio port; missing entries inherit the shared beacon.
+    pub radios: Vec<BeaconRadioConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BeaconRadioConfig {
+    pub port: u8,
+    pub source: String,
+    pub text: String,
+    pub file: String,
 }
 
 fn default_beacon_source() -> String {
@@ -2359,11 +2474,42 @@ impl Default for BeaconConfig {
             text: String::new(),
             file: String::new(),
             period_minutes: 0,
+            radios: Vec::new(),
         }
     }
 }
 
 impl BeaconConfig {
+    pub fn radio(&self, port: u8) -> BeaconRadioConfig {
+        self.radios
+            .iter()
+            .find(|radio| radio.port == port)
+            .cloned()
+            .unwrap_or_else(|| BeaconRadioConfig {
+                port,
+                source: self.source.clone(),
+                text: self.text.clone(),
+                file: self.file.clone(),
+            })
+    }
+
+    pub fn set_radio(&mut self, radio: BeaconRadioConfig) {
+        if let Some(existing) = self.radios.iter_mut().find(|r| r.port == radio.port) {
+            *existing = radio;
+        } else {
+            self.radios.push(radio);
+        }
+    }
+
+    pub fn for_radio(&self, port: u8) -> Self {
+        let radio = self.radio(port);
+        let mut beacon = self.clone();
+        beacon.source = radio.source;
+        beacon.text = radio.text;
+        beacon.file = radio.file;
+        beacon
+    }
+
     pub fn uses_file(&self) -> bool {
         self.source.eq_ignore_ascii_case("file")
     }
@@ -2379,7 +2525,7 @@ impl BeaconConfig {
     /// A period is set and the chosen source has something to send.
     /// Does not open the file.
     pub fn armed(&self) -> bool {
-        if self.period_minutes == 0 {
+        if self.period_minutes == 0 || self.source.eq_ignore_ascii_case("none") {
             return false;
         }
         if self.uses_file() {
@@ -2401,6 +2547,9 @@ impl BeaconConfig {
     }
 
     pub(crate) fn body_for_transmit(&self) -> Result<Option<String>, String> {
+        if self.source.eq_ignore_ascii_case("none") {
+            return Ok(None);
+        }
         if self.uses_file() {
             let path = self.file.trim();
             if path.is_empty() {
@@ -2408,16 +2557,12 @@ impl BeaconConfig {
             }
             let bytes =
                 std::fs::read(path).map_err(|e| format!("Beacon file cannot be read ({e})"))?;
-            let text = String::from_utf8_lossy(&bytes);
-            let flat = text
-                .trim_start_matches('\u{feff}')
-                .replace("\r\n", " ")
-                .replace(['\n', '\r'], " ");
-            let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
-            if flat.is_empty() {
+            let text = crate::ui::editor::decode_text_file(&bytes)
+                .map_err(|e| format!("Beacon file contains invalid UTF-8 ({e})"))?;
+            if text.trim().is_empty() {
                 return Ok(None);
             }
-            return Ok(Some(clip_beacon(&flat, BEACON_FILE_MAX)));
+            return Ok(Some(text));
         }
         let text = clip_beacon(self.text.trim(), BEACON_TEXT_MAX);
         if text.is_empty() {
@@ -2438,6 +2583,124 @@ pub fn beacon_minutes(text: &str) -> u32 {
         .parse::<u32>()
         .unwrap_or(0)
         .min(BEACON_MINUTES_MAX)
+}
+
+#[cfg(test)]
+mod beacon_radio_tests {
+    use super::*;
+
+    #[test]
+    fn radio_overrides_inherit_and_survive_setup_save() {
+        let path =
+            std::env::temp_dir().join(format!("gpng-beacon-config-{}.toml", std::process::id()));
+        std::fs::write(&path, "[beacon]\nsource = \"text\"\ntext = \"Original\"\n").unwrap();
+        let mut cfg = Config::from_toml_file(&path).unwrap();
+        assert_eq!(cfg.beacon.radio(2).text, "Original");
+        let mut radio = cfg.beacon.radio(2);
+        radio.source = "file".into();
+        radio.file = "C:\\beacon \"two\".gpi".into();
+        cfg.beacon.set_radio(radio.clone());
+        let mut disabled = cfg.beacon.radio(crate::tnc::mqtt::MQTT_PORT);
+        disabled.source = "none".into();
+        cfg.beacon.set_radio(disabled.clone());
+        cfg.persist_setup(&path).unwrap();
+        let restored = Config::from_toml_file(&path).unwrap();
+        assert_eq!(restored.beacon.radio(2), radio);
+        assert_eq!(restored.beacon.radio(crate::tnc::mqtt::MQTT_PORT), disabled);
+        assert_eq!(restored.beacon.radio(3).text, "Original");
+        assert!(restored.beacon.for_radio(crate::tnc::mqtt::MQTT_PORT)
+            .body_for_transmit()
+            .unwrap()
+            .is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod digipeat_route_tests {
+    use super::*;
+    use crate::tnc::mqtt::MQTT_PORT;
+
+    fn multi_radio_config() -> Config {
+        let mut cfg = Config::default();
+        cfg.tnc.protocol = "tfpcx".into();
+        cfg.tnc.links = vec![
+            TncLink {
+                protocol: "kiss".into(),
+                ports: vec![0, 1],
+                transport: "tcp".into(),
+                ..TncLink::default()
+            },
+            TncLink {
+                protocol: "kiss".into(),
+                ports: vec![2],
+                transport: "tcp".into(),
+                ..TncLink::default()
+            },
+            TncLink {
+                protocol: "wa8ded".into(),
+                ports: vec![3],
+                serial_port: "COM3".into(),
+                ..TncLink::default()
+            },
+        ];
+        cfg
+    }
+
+    #[test]
+    fn legacy_defaults_and_custom_routes_are_bidirectional() {
+        let mut cfg = multi_radio_config();
+        let legacy = upgrade_document("[session]\ndigipeater = true\n").unwrap();
+        assert!(legacy.cfg.session.digipeater);
+        assert!(!legacy.cfg.session.digipeat_routes_configured);
+        assert!(cfg.tnc.validated_links().is_ok());
+        assert!(cfg.digipeat_targets(0, true).is_empty());
+        cfg.session.digipeater = true;
+        assert_eq!(cfg.digipeat_targets(0, true), vec![2, MQTT_PORT]);
+        assert_eq!(cfg.digipeat_targets(2, false), vec![0, 1]);
+        assert!(!cfg.digipeat_route_enabled(0, 1));
+        assert!(!cfg.digipeat_route_enabled(0, 3));
+
+        cfg.set_digipeat_route(0, 2, false);
+        cfg.set_digipeat_route(1, 0, true);
+        cfg.set_digipeat_route(1, MQTT_PORT, false);
+        assert_eq!(cfg.digipeat_targets(0, true), vec![1, MQTT_PORT]);
+        assert_eq!(cfg.digipeat_targets(1, false), vec![0, 2]);
+        assert_eq!(cfg.digipeat_targets(MQTT_PORT, true), vec![0, 2]);
+        assert!(cfg.digipeat_targets(3, true).is_empty());
+        assert!(!cfg.digipeat_route_enabled(0, 0));
+    }
+
+    #[test]
+    fn single_radio_inet_and_saved_routes() {
+        let mut cfg = Config::default();
+        cfg.tnc.protocol = "kiss".into();
+        cfg.session.digipeater = true;
+        assert_eq!(cfg.digipeat_targets(0, true), vec![MQTT_PORT]);
+        assert!(cfg.digipeat_targets(0, false).is_empty());
+        cfg.set_digipeat_route(0, MQTT_PORT, false);
+        assert!(cfg.digipeat_targets(0, true).is_empty());
+
+        let path =
+            std::env::temp_dir().join(format!("gpng-digipeat-routes-{}.toml", std::process::id()));
+        std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+        cfg.persist_setup(&path).unwrap();
+        let restored = Config::from_toml_file(&path).unwrap();
+        assert!(restored.session.digipeat_routes_configured);
+        assert!(restored.digipeat_targets(0, true).is_empty());
+
+        let mut cfg = multi_radio_config();
+        cfg.session.digipeater = true;
+        cfg.set_digipeat_route(0, 2, false);
+        cfg.set_digipeat_route(0, 1, true);
+        std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+        cfg.persist_setup(&path).unwrap();
+        let restored = Config::from_toml_file(&path).unwrap();
+        assert!(restored.session.digipeat_routes_configured);
+        assert_eq!(restored.digipeat_targets(0, true), vec![1, MQTT_PORT]);
+        assert_eq!(restored.digipeat_targets(2, true), vec![1, MQTT_PORT]);
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 /// Classic VGA colour attribute names (kept as strings for theme migration).
