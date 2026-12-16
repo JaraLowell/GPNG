@@ -11,7 +11,8 @@
 //!
 //! Each radio keeps its own last line (date, time, to, packets, payload, via).
 //! The station row shows the newest of those. Further radios sit on the lines
-//! under it with that radio's date, time, port, to, packets, and payload.
+//! under it with that radio's date, time, port, to, packets, payload, and via.
+//! The port is where the frame was received; `*` marks a used digipeater.
 //! From stays blank. The locator
 //! line stays under those. `//MHeard` prints the station once per radio, each
 //! time with that radio's date and time.

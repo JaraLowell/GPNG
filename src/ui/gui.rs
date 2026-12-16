@@ -13448,14 +13448,7 @@ impl GpGuiApp {
                 row.others = e
                     .other_radios()
                     .into_iter()
-                    .map(|radio| HeardRadioLine {
-                        date: radio.date.clone(),
-                        time: radio.time.clone(),
-                        port: sheet_port_label(&self.cfg.tnc, radio.port),
-                        to: radio.to.clone(),
-                        packets: mheard::format_packet_count(radio.packets),
-                        payload: radio.last_msg.clone(),
-                    })
+                    .map(|radio| HeardRadioLine::from_radio(radio, &self.cfg.tnc))
                     .collect();
                 (i, row)
             })
@@ -17026,6 +17019,34 @@ struct HeardRadioLine {
     to: String,
     packets: String,
     payload: String,
+    via: String,
+}
+
+impl HeardRadioLine {
+    fn from_radio(radio: &mheard::HeardRadio, tnc: &crate::config::TncConfig) -> Self {
+        Self {
+            date: radio.date.clone(),
+            time: radio.time.clone(),
+            port: sheet_port_label(tnc, radio.port),
+            to: radio.to.clone(),
+            packets: mheard::format_packet_count(radio.packets),
+            payload: radio.last_msg.clone(),
+            via: radio.via.clone(),
+        }
+    }
+
+    fn cell(&self, key: &str) -> &str {
+        match key {
+            "date" => &self.date,
+            "time" => &self.time,
+            "port" => &self.port,
+            "to" => &self.to,
+            "packets" => &self.packets,
+            "payload" => &self.payload,
+            "via" => &self.via,
+            _ => "",
+        }
+    }
 }
 
 impl HeardSheetRow {
@@ -17059,6 +17080,53 @@ impl HeardSheetRow {
             "via" => &self.via,
             _ => "",
         }
+    }
+}
+
+#[cfg(test)]
+mod mheard_sheet_tests {
+    use super::*;
+
+    #[test]
+    fn additional_radio_displays_its_own_relay_path() {
+        let frame = super::super::session::Ax25UiFrame {
+            src: "NL1WNB".into(),
+            dest: "QRV".into(),
+            via: Vec::new(),
+            info: String::new(),
+            info_raw: Vec::new(),
+        };
+        let direct = mheard::HeardStation::from_ax25(&frame, chrono::Local::now(), Some(1));
+        let relayed = mheard::HeardRadio {
+            port: Some(2),
+            date: direct.date.clone(),
+            time: direct.time.clone(),
+            heard_ms: direct.heard_ms,
+            to: "NL0MSK".into(),
+            via: "NL1AS*".into(),
+            heard_direct: Some(false),
+            packets: 23,
+            last_msg: String::new(),
+        };
+        let mut tnc = crate::config::TncConfig::default();
+        tnc.protocol = "tfpcx".into();
+        tnc.links.push(crate::config::TncLink {
+            protocol: "kiss".into(),
+            ports: vec![2],
+            alias: "MR14".into(),
+            ..Default::default()
+        });
+
+        let primary = HeardSheetRow::from_station(&direct, None);
+        let secondary = HeardRadioLine::from_radio(&relayed, &tnc);
+        assert_eq!(primary.cell("via"), "");
+        assert_eq!(secondary.cell("port"), "MR14");
+        assert_eq!(secondary.cell("via"), "NL1AS*");
+        assert_eq!(secondary.cell("from"), "");
+
+        let cols = mheard_sheet_cols(500.0, true, 8.0);
+        let via = cols.iter().find(|col| col.key == "via").unwrap();
+        assert!(via.width - 8.0 >= 10.0 * 8.0);
     }
 }
 
@@ -17104,9 +17172,9 @@ fn mheard_sheet_cols(total: f32, show_port: bool, cell_w: f32) -> Vec<HeardSheet
         })
         .collect();
     let used: f32 = fixed.iter().map(|c| c.2).sum();
-    let rest = (total - used).max(cell_w * 16.0);
-    let payload_w = (rest * 0.68).max(cell_w * 10.0);
-    let via_w = (rest - payload_w).max(cell_w * 6.0);
+    let rest = (total - used).max(cell_w * 16.0 + pad);
+    let via_w = (rest * 0.32).max(cell_w * 10.0 + pad);
+    let payload_w = (rest - via_w).max(cell_w * 6.0);
     fixed.push(("payload", "Last Payload", payload_w));
     fixed.push(("via", "Via", via_w));
     fixed
@@ -17152,7 +17220,7 @@ fn paint_mheard_sheet_row(
     paint_mheard_sheet_cells(painter, rect, cols, |key| row.cell(key), font, fg);
 }
 
-/// Extra radio under a station. From and Via stay empty.
+/// Extra radio under a station. From stays empty.
 fn paint_mheard_radio_line(
     painter: &egui::Painter,
     rect: Rect,
@@ -17165,15 +17233,7 @@ fn paint_mheard_radio_line(
         painter,
         rect,
         cols,
-        |key| match key {
-            "date" => line.date.as_str(),
-            "time" => line.time.as_str(),
-            "port" => line.port.as_str(),
-            "to" => line.to.as_str(),
-            "packets" => line.packets.as_str(),
-            "payload" => line.payload.as_str(),
-            _ => "",
-        },
+        |key| line.cell(key),
         font,
         fg,
     );
