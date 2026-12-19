@@ -56,7 +56,7 @@ use crate::remote::mail::{self, MailAsk};
 use crate::remote::userdir;
 use crate::tnc::ax25::{self, Ax25Frame, Ax25FrameType};
 use crate::tnc::mqtt::{
-    self, relay_toward_mqtt, relay_toward_radio, topic_call, InetFail, MqttCmd, MqttEvt, MqttPhase,
+    self, relay_toward_radio, topic_call, InetFail, MqttCmd, MqttEvt, MqttPhase,
     MQTT_NAME, MQTT_PORT,
 };
 use crate::tnc::{
@@ -456,14 +456,16 @@ pub struct GpGuiApp {
     /// Node ids already announced, with the unix time they were last seen.
     /// Loaded from `data/LOG/inet.json`. The same uuid does not join the
     /// monitor again. An id not seen for five days is dropped.
-    mqtt_known: BTreeMap<String, i64>,
+    mqtt_known: BTreeMap<String, InetEntry>,
+    /// Do not overwrite an existing history file that could not be read.
+    mqtt_known_readable: bool,
     /// Next time to drop ids that have not been seen for five days.
     /// The first pass waits so stations still arriving after start are kept.
     mqtt_known_sweep: Instant,
     /// Last local radio port a callsign was heard on. iNET (port 99) is not stored here.
     radio_heard: HashMap<String, u8>,
     /// Frames just handed between MQTT and a radio, so the echo is not looped.
-    mqtt_recent: VecDeque<(u64, Instant)>,
+    mqtt_recent: VecDeque<(u64, u8, Instant)>,
     /// Outgoing copies still being gathered. One line marked `CON*` once every radio has it.
     own_tx: Vec<OwnTx>,
     /// `update` gathers radio and iNET copies before listing them.
@@ -685,10 +687,104 @@ const INET_SWEEP: Duration = Duration::from_secs(2 * 60 * 60);
 /// An id last seen longer ago than this is removed.
 const INET_KEEP_SECS: i64 = 5 * 24 * 60 * 60;
 
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct InetEntry {
+    seen: i64,
+    #[serde(default)]
+    call: String,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct InetKnown {
     node: String,
+    #[serde(flatten)]
+    entry: InetEntry,
+}
+
+fn parse_inet_known(raw: &str, now: i64) -> Result<BTreeMap<String, InetEntry>, serde_json::Error> {
+    if let Ok(rows) = serde_json::from_str::<Vec<InetKnown>>(raw) {
+        return Ok(rows
+            .into_iter()
+            .filter(|row| !row.node.is_empty())
+            .map(|row| (row.node, row.entry))
+            .collect());
+    }
+    Ok(serde_json::from_str::<Vec<String>>(raw)?
+        .into_iter()
+        .filter(|node| !node.is_empty())
+        .map(|node| {
+            (
+                node,
+                InetEntry {
+                    seen: now,
+                    call: String::new(),
+                },
+            )
+        })
+        .collect())
+}
+
+fn note_inet_known(
+    entries: &mut BTreeMap<String, InetEntry>,
+    node: String,
+    call: &str,
     seen: i64,
+) -> (bool, bool) {
+    let fresh = !entries.contains_key(&node);
+    let entry = entries.entry(node).or_default();
+    let changed = entry.call != call;
+    entry.seen = seen;
+    entry.call = call.to_string();
+    (fresh, changed)
+}
+
+fn inet_report(
+    connected: bool,
+    readable: bool,
+    country: &str,
+    local_only: bool,
+    entries: &BTreeMap<String, InetEntry>,
+    args: &str,
+) -> Result<(String, String), String> {
+    if !connected {
+        return Err("iNET is not connected.".into());
+    }
+    if !readable {
+        return Err("iNET history could not be loaded; check the application log.".into());
+    }
+    let count = if args.trim().is_empty() {
+        10
+    } else {
+        args.trim()
+            .parse::<usize>()
+            .map_err(|_| "Usage: //IN [number]".to_string())?
+    };
+    let mut rows: Vec<_> = entries
+        .values()
+        .filter(|entry| !entry.call.is_empty())
+        .collect();
+    rows.sort_by(|a, b| b.seen.cmp(&a.seen).then_with(|| a.call.cmp(&b.call)));
+    let body = rows
+        .iter()
+        .take(count)
+        .map(|entry| {
+            let date = chrono::DateTime::from_timestamp(entry.seen, 0)
+                .map(|time| {
+                    time.with_timezone(&Local)
+                        .format("%Y/%m/%d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "unknown time".into());
+            format!("  {}  {date}", entry.call)
+        })
+        .collect::<Vec<_>>()
+        .join("\r");
+    let title = format!(
+        "This station is connected to iNET {}. Local only is {}. Last heard:",
+        crate::config::normalize_mqtt_country(country),
+        on_off(local_only)
+    );
+    Ok((title, body))
 }
 
 fn inet_unix() -> i64 {
@@ -696,6 +792,91 @@ fn inet_unix() -> i64 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|dur| dur.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod inet_report_tests {
+    use super::*;
+
+    #[test]
+    fn old_history_is_preserved_and_named_on_next_observation() {
+        let mut entries = parse_inet_known(r#"[{"node":"uuid","seen":123}]"#, 999).unwrap();
+        assert_eq!(entries["uuid"].seen, 123);
+        assert!(entries["uuid"].call.is_empty());
+        assert_eq!(
+            note_inet_known(&mut entries, "uuid".into(), "NL1AS", 456),
+            (false, true)
+        );
+        assert_eq!(
+            note_inet_known(&mut entries, "uuid".into(), "BEER", 789),
+            (false, true)
+        );
+        let rows: Vec<_> = entries
+            .iter()
+            .map(|(node, entry)| InetKnown {
+                node: node.clone(),
+                entry: entry.clone(),
+            })
+            .collect();
+        let saved = serde_json::to_string(&rows).unwrap();
+        let loaded = parse_inet_known(&saved, 999).unwrap();
+        assert_eq!(loaded["uuid"].call, "BEER");
+        assert_eq!(loaded["uuid"].seen, 789);
+        let legacy = parse_inet_known(r#"["old-id"]"#, 999).unwrap();
+        assert!(legacy["old-id"].call.is_empty());
+        assert_eq!(legacy["old-id"].seen, 999);
+        assert!(parse_inet_known("not json", 999).is_err());
+    }
+
+    #[test]
+    fn report_orders_named_entries_and_honors_count_and_connection() {
+        let mut entries = BTreeMap::new();
+        for n in 0..12 {
+            note_inet_known(
+                &mut entries,
+                n.to_string(),
+                &format!("CALL{n}"),
+                1_700_000_000 + n,
+            );
+        }
+        entries.insert(
+            "unknown".into(),
+            InetEntry {
+                seen: i64::MAX,
+                call: String::new(),
+            },
+        );
+        let (title, body) = inet_report(true, true, "nl", true, &entries, "").unwrap();
+        assert_eq!(
+            title,
+            "This station is connected to iNET NL. Local only is ON. Last heard:"
+        );
+        let lines: Vec<_> = body.split('\r').collect();
+        assert_eq!(lines.len(), 10);
+        let date = chrono::DateTime::from_timestamp(1_700_000_011, 0)
+            .unwrap()
+            .with_timezone(&Local)
+            .format("%Y/%m/%d %H:%M")
+            .to_string();
+        assert_eq!(lines[0], format!("  CALL11  {date}"));
+        assert!(lines[9].starts_with("  CALL2  "));
+        let (title, body) = inet_report(true, true, "NL", false, &entries, "2").unwrap();
+        assert!(title.contains("Local only is OFF"));
+        assert_eq!(body.split('\r').count(), 2);
+        assert!(inet_report(true, true, "NL", false, &entries, "0")
+            .unwrap()
+            .1
+            .is_empty());
+        assert_eq!(
+            inet_report(true, true, "NL", false, &entries, "abc").unwrap_err(),
+            "Usage: //IN [number]"
+        );
+        assert_eq!(
+            inet_report(false, true, "NL", false, &entries, "").unwrap_err(),
+            "iNET is not connected."
+        );
+        assert!(inet_report(true, false, "NL", false, &entries, "").is_err());
+    }
 }
 
 impl GpGuiApp {
@@ -709,6 +890,7 @@ impl GpGuiApp {
         let box_max = cfg.buffers.list_buffer.max(1) as usize;
         let mh_limit = cfg.buffers.mh_buffer.max(1) as usize;
         let log_dir = cfg.paths.log_dir.clone();
+        let (mqtt_known, mqtt_known_readable) = Self::load_inet_known(&log_dir);
 
         let slot_cap = crate::tnc::GUI_CHANNEL_MAX;
         let mut pads = Vec::with_capacity(slot_cap as usize + 1);
@@ -965,7 +1147,8 @@ impl GpGuiApp {
             mqtt_events,
             mqtt_phase: MqttPhase::Off,
             mqtt_stations: HashSet::new(),
-            mqtt_known: Self::load_inet_known(&log_dir),
+            mqtt_known,
+            mqtt_known_readable,
             mqtt_known_sweep: Instant::now() + INET_SWEEP,
             radio_heard: HashMap::new(),
             mqtt_recent: VecDeque::new(),
@@ -1511,6 +1694,9 @@ impl GpGuiApp {
                 TncEvent::KissTx { port, frame } => {
                     self.note_kiss_tx(port, &frame);
                 }
+                TncEvent::Digipeat { port, frame } => {
+                    self.route_digipeated_frame(port, frame);
+                }
                 TncEvent::HostFrame {
                     channel,
                     code,
@@ -1578,7 +1764,6 @@ impl GpGuiApp {
                                 if let Some(frame) = ax25::parse_frame(&payload) {
                                     self.note_radio_station(&frame.src, channel);
                                     self.kiss_show_transit(&frame, &payload, channel);
-                                    self.bridge_radio_frame(&frame, &payload, channel);
                                 } else {
                                     self.push_mon_line(
                                         PadKind::System,
@@ -4444,7 +4629,6 @@ impl GpGuiApp {
                 match tx.try_send(MqttCmd::Bridge(plan.frame.clone())) {
                     Ok(()) => {
                         self.digipeater.remember(MQTT_PORT, &plan.frame, now);
-                        self.note_kiss_tx(MQTT_PORT, &plan.frame);
                     }
                     Err(err) => self.status = format!("Digipeater iNET queue: {err}"),
                 }
@@ -5545,6 +5729,19 @@ impl GpGuiApp {
                     .mheard
                     .remote_table(args, port, |port| self.mheard_port_label(port));
                 self.send_report_block("Monitor Heard - Last heard stations:", &body);
+            }
+            RemoteAction::InetHeard => {
+                match inet_report(
+                    self.mqtt_up(),
+                    self.mqtt_known_readable,
+                    &self.cfg.mqtt.country,
+                    self.cfg.mqtt.local_only,
+                    &self.mqtt_known,
+                    args,
+                ) {
+                    Ok((title, body)) => self.send_report_block(&title, &body),
+                    Err(message) => self.send_report(&message),
+                }
             }
             RemoteAction::Name => {
                 self.store_remote_name(channel, args);
@@ -14871,50 +15068,56 @@ impl GpGuiApp {
     }
 
     /// Nodes already announced. `data/LOG/inet.json`, next to the other logs.
-    /// Each row is the station id and the unix time it was last seen.
+    /// Each row is the station id, last known callsign and unix last-seen time.
     fn inet_known_path(log_dir: &std::path::Path) -> std::path::PathBuf {
         log_dir.join("inet.json")
     }
 
-    fn load_inet_known(log_dir: &std::path::Path) -> BTreeMap<String, i64> {
-        let Ok(raw) = std::fs::read_to_string(Self::inet_known_path(log_dir)) else {
-            return BTreeMap::new();
-        };
-        if let Ok(rows) = serde_json::from_str::<Vec<InetKnown>>(&raw) {
-            return rows
-                .into_iter()
-                .filter(|row| !row.node.is_empty())
-                .map(|row| (row.node, row.seen))
-                .collect();
+    fn load_inet_known(log_dir: &std::path::Path) -> (BTreeMap<String, InetEntry>, bool) {
+        let path = Self::inet_known_path(log_dir);
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => match parse_inet_known(&raw, inet_unix()) {
+                Ok(known) => (known, true),
+                Err(err) => {
+                    tracing::error!("Cannot parse iNET history {}: {err}", path.display());
+                    (BTreeMap::new(), false)
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (BTreeMap::new(), true),
+            Err(err) => {
+                tracing::error!("Cannot read iNET history {}: {err}", path.display());
+                (BTreeMap::new(), false)
+            }
         }
-        // The first file was only the ids. Treat them as seen now, so this
-        // start does not delete the list before the radios have checked in.
-        let now = inet_unix();
-        serde_json::from_str::<Vec<String>>(&raw)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|node| !node.is_empty())
-            .map(|node| (node, now))
-            .collect()
     }
 
-    fn store_inet_known(&self) {
-        let path = Self::inet_known_path(&self.cfg.paths.log_dir);
-        if let Some(parent) = path.parent() {
-            let _ = crate::paths::ensure_dir(parent);
+    fn store_inet_known(&mut self) {
+        if !self.mqtt_known_readable {
+            return;
         }
+        let path = Self::inet_known_path(&self.cfg.paths.log_dir);
         let rows: Vec<InetKnown> = self
             .mqtt_known
             .iter()
-            .map(|(node, seen)| InetKnown {
+            .map(|(node, entry)| InetKnown {
                 node: node.clone(),
-                seen: *seen,
+                entry: entry.clone(),
             })
             .collect();
-        let Ok(raw) = serde_json::to_string_pretty(&rows) else {
-            return;
-        };
-        let _ = std::fs::write(path, raw);
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            if let Some(parent) = path.parent() {
+                crate::paths::ensure_dir(parent)?;
+            }
+            let raw = serde_json::to_string_pretty(&rows)?;
+            std::fs::write(&path, raw)?;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            let message = format!("Cannot save iNET history {}: {err}", path.display());
+            tracing::error!("{message}");
+            self.status = message.clone();
+            self.log_event(message);
+        }
     }
 
     /// Drop ids last seen more than five days ago. The first pass is two
@@ -14927,7 +15130,7 @@ impl GpGuiApp {
         self.mqtt_known_sweep = Instant::now() + INET_SWEEP;
         let cutoff = inet_unix().saturating_sub(INET_KEEP_SECS);
         let before = self.mqtt_known.len();
-        self.mqtt_known.retain(|_, seen| *seen >= cutoff);
+        self.mqtt_known.retain(|_, entry| entry.seen >= cutoff);
         if self.mqtt_known.len() != before {
             self.store_inet_known();
         } else if !self.mqtt_known.is_empty() {
@@ -15144,9 +15347,32 @@ impl GpGuiApp {
         self.mqtt_phase = MqttPhase::Off;
         self.mqtt_stations.clear();
         while let Ok(event) = self.mqtt_events.try_recv() {
-            if let MqttEvt::Session(event) = event {
-                self.handle_session_event(event);
+            match event {
+                MqttEvt::Session(event) => self.handle_session_event(event),
+                MqttEvt::Joined { node, call, country } => {
+                    self.note_inet_join(node, call, country);
+                }
+                _ => {}
             }
+        }
+        if !self.mqtt_known.is_empty() {
+            self.store_inet_known();
+        }
+    }
+
+    fn note_inet_join(&mut self, node: String, call: String, country: String) {
+        let (fresh, changed) =
+            note_inet_known(&mut self.mqtt_known, node, &call, inet_unix());
+        if fresh || changed {
+            self.store_inet_known();
+        }
+        if fresh {
+            let line = if self.cfg.mqtt.local_only {
+                format!("iNET {call} joined the server.")
+            } else {
+                format!("iNET {call} from {country} joined the server.")
+            };
+            self.log_event(line);
         }
     }
 
@@ -15163,19 +15389,7 @@ impl GpGuiApp {
                     node,
                     call,
                     country,
-                }) => {
-                    let fresh = !self.mqtt_known.contains_key(&node);
-                    self.mqtt_known.insert(node, inet_unix());
-                    if fresh {
-                        self.store_inet_known();
-                        let line = if self.cfg.mqtt.local_only {
-                            format!("iNET {call} joined the server.")
-                        } else {
-                            format!("iNET {call} from {country} joined the server.")
-                        };
-                        self.log_event(line);
-                    }
-                }
+                }) => self.note_inet_join(node, call, country),
                 Ok(MqttEvt::Downlink(raw)) => {
                     if let Some(frame) = ax25::parse_frame(&raw) {
                         self.kiss_show_transit(&frame, &raw, MQTT_PORT);
@@ -15267,43 +15481,41 @@ impl GpGuiApp {
         accepts.then_some(port)
     }
 
-    fn remember_frame(&mut self, raw: &[u8]) {
+    fn remember_frame(&mut self, raw: &[u8], output: u8) {
         let now = Instant::now();
         self.mqtt_recent
-            .retain(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(8));
-        self.mqtt_recent.push_back((frame_mark(raw), now));
+            .retain(|(_, _, at)| now.saturating_duration_since(*at) < Duration::from_secs(8));
+        self.mqtt_recent.push_back((frame_mark(raw), output, now));
         while self.mqtt_recent.len() > 64 {
             self.mqtt_recent.pop_front();
         }
     }
 
-    fn saw_frame(&self, raw: &[u8]) -> bool {
-        let mark = frame_mark(raw);
-        self.mqtt_recent.iter().any(|(have, _)| *have == mark)
+    fn saw_frame(&self, raw: &[u8], input: u8) -> bool {
+        bridge_echo(&self.mqtt_recent, raw, input, Instant::now())
     }
 
-    fn bridge_radio_frame(&mut self, frame: &Ax25Frame, raw: &[u8], port: u8) {
-        if frame.kind == Ax25FrameType::Ui
-            || port == MQTT_PORT
-            || !self.mqtt_up()
-            || self.saw_frame(raw)
-        {
-            return;
-        }
-        let Some(bytes) =
-            relay_toward_mqtt(raw, &self.own_air_calls(), self.dest_on_mqtt(&frame.dest))
-        else {
-            return;
-        };
-        self.remember_frame(&bytes);
-        if let Some(tx) = &self.mqtt_cmd {
-            let _ = tx.try_send(MqttCmd::Bridge(bytes));
+    fn route_digipeated_frame(&mut self, port: u8, frame: Vec<u8>) {
+        if digipeat_on_inet(&frame, self.mqtt_up(), |next| self.dest_on_mqtt(next)) {
+            if let Some(tx) = &self.mqtt_cmd {
+                match tx.try_send(MqttCmd::Bridge(frame.clone())) {
+                    Ok(()) => self.remember_frame(&frame, MQTT_PORT),
+                    Err(err) => self.status = format!("iNET digipeater queue: {err}"),
+                }
+            } else {
+                self.status = "iNET digipeater queue is unavailable".into();
+            }
+        } else if let Err(err) = self.cmd_tx.try_send(TncCommand::HostFrame {
+            channel: port,
+            data: frame,
+        }) {
+            self.status = format!("Radio digipeater queue: {err}");
         }
     }
 
     fn bridge_mqtt_frame(&mut self, raw: &[u8]) {
         if !self.mqtt_up()
-            || self.saw_frame(raw)
+            || self.saw_frame(raw, MQTT_PORT)
             || ax25::parse_frame(raw).is_some_and(|frame| frame.kind == Ax25FrameType::Ui)
         {
             return;
@@ -15314,14 +15526,16 @@ impl GpGuiApp {
         let Some(frame) = ax25::parse_frame(&bytes) else {
             return;
         };
-        let Some(port) = self.radio_port_of(&frame.dest) else {
+        let Some(port) = self.radio_port_of(frame.next_hop()) else {
             return;
         };
-        self.remember_frame(&bytes);
-        let _ = self.cmd_tx.try_send(TncCommand::HostFrame {
+        match self.cmd_tx.try_send(TncCommand::HostFrame {
             channel: port,
-            data: bytes,
-        });
+            data: bytes.clone(),
+        }) {
+            Ok(()) => self.remember_frame(&bytes, port),
+            Err(err) => self.status = format!("Radio bridge queue: {err}"),
+        }
     }
 
     /// This via list is a frame we transmitted. Our call is one of the hops,
@@ -17503,6 +17717,42 @@ fn frame_mark(raw: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     raw.hash(&mut hasher);
     hasher.finish()
+}
+
+fn bridge_echo(recent: &VecDeque<(u64, u8, Instant)>, raw: &[u8], input: u8, now: Instant) -> bool {
+    let mark = frame_mark(raw);
+    recent.iter().any(|(have, port, at)| {
+        *have == mark && *port == input && now.saturating_duration_since(*at) < Duration::from_secs(8)
+    })
+}
+
+fn digipeat_on_inet(frame: &[u8], inet_up: bool, on_inet: impl FnOnce(&str) -> bool) -> bool {
+    inet_up && ax25::parse_frame(frame).is_some_and(|parsed| on_inet(parsed.next_hop()))
+}
+
+#[cfg(test)]
+mod bridge_echo_tests {
+    use super::*;
+
+    #[test]
+    fn suppresses_echo_only_on_output_port_and_only_during_window() {
+        let now = Instant::now();
+        let raw = b"frame";
+        let recent = VecDeque::from([(frame_mark(raw), MQTT_PORT, now)]);
+        assert!(bridge_echo(&recent, raw, MQTT_PORT, now));
+        assert!(!bridge_echo(&recent, raw, 3, now));
+        assert!(!bridge_echo(&recent, b"other", MQTT_PORT, now));
+        assert!(!bridge_echo(&recent, raw, MQTT_PORT, now + Duration::from_secs(8)));
+    }
+
+    #[test]
+    fn digipeater_uses_inet_for_known_next_hop_otherwise_radio() {
+        let frame = ax25::build_sabm_via("BEER", "NL6MSK", &["NL0MSK", "NL1AS"]);
+        let repeated = ax25::repeat_if_ours(&frame, &["NL0MSK".into()]).unwrap();
+        assert!(digipeat_on_inet(&repeated, true, |call| call == "NL1AS"));
+        assert!(!digipeat_on_inet(&repeated, false, |call| call == "NL1AS"));
+        assert!(!digipeat_on_inet(&repeated, true, |call| call == "BEER"));
+    }
 }
 
 fn paint_modem_badge(

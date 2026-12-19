@@ -97,7 +97,7 @@ pub(super) async fn run(
                     TncEvent::KissTx { port, ref frame } if modem.runs_kiss() => {
                         let sessions = kiss(&mut sessions);
                         if modem.is_switch() {
-                            sessions.credit_transmit(frame, Instant::now());
+                            sessions.credit_transmit(port, frame, Instant::now());
                         } else {
                             sessions.transmitted(port, frame, Instant::now());
                         }
@@ -216,6 +216,7 @@ pub(super) async fn run(
                     }
                     continue;
                 }
+                Action::Digipeat { port, frame } => TncEvent::Digipeat { port, frame },
                 Action::Broadcast { ports, frame } => {
                     if driver_commands
                         .send(TncCommand::KissBroadcast { ports, data: frame })
@@ -1351,6 +1352,62 @@ mod channel_map {
     const BAYCOM: u8 = 2;
     const WA8DED: u8 = 3;
     const INET: u8 = crate::tnc::mqtt::MQTT_PORT;
+
+    #[tokio::test]
+    async fn via_frame_waits_for_transport_routing_instead_of_immediate_radio_tx() {
+        let mut cfg = TncConfig::default();
+        cfg.protocol = "kiss".into();
+        let (commands, command_rx) = tokio::sync::mpsc::channel(16);
+        let (events, mut event_rx) = tokio::sync::mpsc::channel(16);
+        let (driver_commands, mut driver_rx) = tokio::sync::mpsc::channel(16);
+        let (driver_events, driver_event_rx) = tokio::sync::mpsc::channel(16);
+        let task = tokio::spawn(super::run(
+            cfg,
+            command_rx,
+            events,
+            driver_commands,
+            driver_event_rx,
+            super::SabmDedup::default(),
+        ));
+        commands
+            .send(super::TncCommand::Session(SessionCommand::Configure(vec![ChannelConfig {
+                channel: 1,
+                port: 0,
+                local: "NL0MSK".into(),
+                elsewhere: false,
+                peer: None,
+            }])))
+            .await
+            .unwrap();
+        commands.send(super::TncCommand::QueryTiming).await.unwrap();
+        assert!(matches!(driver_rx.recv().await, Some(super::TncCommand::QueryTiming)));
+
+        let raw = ax25::build_sabm_via("BEER", "NL6MSK", &["NL0MSK", "NL1AS"]);
+        driver_events
+            .send(TncEvent::HostFrame {
+                channel: 0,
+                code: HostCode::Data,
+                payload: raw,
+            })
+            .await
+            .unwrap();
+        let routed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match event_rx.recv().await {
+                    Some(TncEvent::Digipeat { port, frame }) => break (port, frame),
+                    Some(_) => {}
+                    None => panic!("session service stopped before routing"),
+                }
+            }
+        }).await.unwrap();
+        assert_eq!(routed.0, 0);
+        assert_eq!(ax25::parse_frame(&routed.1).unwrap().next_hop(), "NL1AS");
+        assert!(driver_rx.try_recv().is_err(), "must not send a radio copy before routing");
+        commands.send(super::TncCommand::Shutdown).await.unwrap();
+        assert!(matches!(driver_rx.recv().await, Some(super::TncCommand::Shutdown)));
+        drop(driver_events);
+        task.await.unwrap();
+    }
 
     #[test]
     fn hostmode_and_kiss_each_accept_same_pair_on_own_radio() {

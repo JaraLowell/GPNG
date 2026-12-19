@@ -280,6 +280,11 @@ pub(super) enum Action {
         port: u8,
         frame: Vec<u8>,
     },
+    /// A VIA frame requiring a choice between the radio and iNET.
+    Digipeat {
+        port: u8,
+        frame: Vec<u8>,
+    },
     /// One UI frame, delivered on each port. The switch does not reroute it.
     Broadcast {
         ports: Vec<u8>,
@@ -1070,10 +1075,17 @@ impl KissSessions {
                 out.extend(self.receive(deliver, &repeated, now));
                 return out;
             }
-            out.push(Action::Transmit {
-                port,
-                frame: repeated,
-            });
+            if frame.kind == Ax25FrameType::Ui {
+                out.push(Action::Transmit {
+                    port,
+                    frame: repeated,
+                });
+            } else {
+                out.push(Action::Digipeat {
+                    port,
+                    frame: repeated,
+                });
+            }
             return out;
         }
         if !frame.path_complete() {
@@ -1477,19 +1489,25 @@ impl KissSessions {
         false
     }
 
-    /// Credit a write to the circuit with these calls, whichever port carried it.
-    /// TFPCX may probe more than one port before the answer locks the circuit.
-    pub fn credit_transmit(&mut self, payload: &[u8], now: Instant) {
+    /// Prefer the circuit on the transmitting radio. An unambiguous circuit
+    /// may also send a TFPCX probe on another radio.
+    pub fn credit_transmit(&mut self, port: u8, payload: &[u8], now: Instant) {
         let Some(frame) = ax25::parse_frame(payload) else {
             return;
         };
-        let Some(port) = self.links.iter().find_map(|(_, link)| {
-            (link.config.local == frame.src && link.remote == frame.dest)
-                .then_some(link.config.port)
-        }) else {
+        if self.find(port, &frame.src, &frame.dest).is_some() {
+            self.transmitted(port, payload, now);
             return;
-        };
-        self.transmitted(port, payload, now);
+        }
+        let mut matches = self.links.values().filter(|link| {
+            link.config.local == frame.src && link.remote == frame.dest
+        });
+        if let Some(link) = matches.next() {
+            let link_port = link.config.port;
+            if matches.next().is_none() {
+                self.transmitted(link_port, payload, now);
+            }
+        }
     }
 
     pub fn transmitted(&mut self, port: u8, payload: &[u8], now: Instant) {
@@ -1923,6 +1941,62 @@ mod port_tests {
         let copy = ax25::build_i("NL0MSK", "NL1AS", 0, 0, false, b"heard on 2");
         assert!(only.receive(2, &copy, now).is_empty());
         assert_eq!(only.links.get(&1).map(|l| l.config.port), Some(1));
+    }
+
+    #[test]
+    fn tfpcx_credits_the_correct_radio_when_callsigns_match() {
+        let mut sessions = KissSessions::new(Settings::default());
+        sessions.listen_on_every_kiss_port();
+        let now = Instant::now();
+        let cb = 1;
+        let lora = 3;
+        assert!(sessions.command(SessionCommand::Configure(vec![
+            ChannelConfig {
+                channel: 1,
+                port: cb,
+                local: "NL6MSK".into(),
+                elsewhere: false,
+                peer: None,
+            },
+            ChannelConfig {
+                channel: 2,
+                port: lora,
+                local: "NL6MSK".into(),
+                elsewhere: false,
+                peer: None,
+            },
+        ]), now).is_empty());
+        assert_eq!(
+            connected_port(&sessions.receive(cb, &ax25::build_sabm("NL6MSK", "NL1WNB"), now)),
+            Some(cb)
+        );
+        let actions = sessions.command(SessionCommand::Connect {
+            channel: 2,
+            port: lora,
+            local: "NL6MSK".into(),
+            remote: "NL1WNB".into(),
+            via: Vec::new(),
+        }, now);
+        let sabm = actions.iter().find_map(|action| match action {
+            Action::Transmit { frame, .. } => Some(frame.clone()),
+            _ => None,
+        }).expect("LoRa SABM");
+        sessions.credit_transmit(2, &sabm, now);
+        assert!(sessions.links[&2].awaiting_write, "ambiguous probe must not credit either link");
+        sessions.credit_transmit(lora, &sabm, now);
+        assert!(!sessions.links[&2].awaiting_write);
+        assert!(sessions.tick(now + Duration::from_secs(5)).iter().any(|action| {
+            matches!(action, Action::Transmit { port, frame }
+                if *port == lora && ax25::parse_frame(frame).is_some_and(|f| f.kind == Ax25FrameType::Sabm))
+        }));
+    }
+
+    #[test]
+    fn tfpcx_credits_an_unambiguous_probe_on_another_radio() {
+        let (mut sessions, now) = connecting();
+        let sabm = ax25::build_sabm("NL1AS", "NL0MSK");
+        sessions.credit_transmit(2, &sabm, now);
+        assert!(!sessions.links[&1].awaiting_write);
     }
 
     #[test]
@@ -2420,7 +2494,7 @@ mod port_tests {
         assert_eq!(sessions.held_channels(), [1].into_iter().collect());
     }
 
-    /// Pure digipeater forward (dest is not us) still TX-only.
+    /// A transit frame needs routing, not endpoint handling.
     #[test]
     fn digipeat_forward_does_not_run_endpoint() {
         let mut sessions = KissSessions::new(Settings::default());
@@ -2443,7 +2517,7 @@ mod port_tests {
         assert_eq!(actions.len(), 1, "{actions:?}");
         assert!(matches!(
             &actions[0],
-            Action::Transmit { port: 0, frame } if ax25::parse_frame(frame).is_some_and(|f| {
+            Action::Digipeat { port: 0, frame } if ax25::parse_frame(frame).is_some_and(|f| {
                 f.repeated == vec![true] && f.dest == "NL1AS" && f.src == "NL6MSK"
             })
         ));

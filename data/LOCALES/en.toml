@@ -114,6 +114,7 @@ overview = '''
   //END
   //Help [command]
   //Info
+  //IN [number]
   //Language <language>
   //MAil
   //MHeard [number]
@@ -240,6 +241,11 @@ INFO = '''
 
   //Info
       Shows an information text about this station.
+'''
+IN = '''
+  //IN [number]
+      When iNET is connected, show its country/group, local-only setting and
+      last observed stations. The default is 10; a number changes the count.
 '''
 LANGUAGE = '''
   //Language <language>
@@ -419,6 +425,7 @@ ECHO = 1
 END = 3
 HELP = 1
 INFO = 1
+IN = 2
 LANGUAGE = 1
 MAIL = 2
 MHEARD = 2

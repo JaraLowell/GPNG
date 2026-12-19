@@ -17,6 +17,7 @@ overview = '''
   //END                  : Stopt tekst save die gestart is met //Write
   //Help [commando]      : Deze Helpfile meer details met "//H H commando"
   //Info                 : Stationsbeschrijving van NL0MSK
+  //IN [nummer]          : Laatst waargenomen iNET-stations (standaard 10)
   //Language <taal>      : Verandert de te gebruiken taal in GP
   //MHeard [nummer]      : Geeft de lijst van gehoorde stations door NL0MSK
   //MHeard <call>        : Geeft aan waneer een station het laatst gehoord is <call>
@@ -133,6 +134,11 @@ INFO = '''
 
   //Info
       Laat U de  stations-informatie van NL0MSK zien
+'''
+IN = '''
+  //IN [nummer]
+      Toont bij een iNET-verbinding de groep, lokaal-instelling en laatst
+      waargenomen stations. Standaard 10; een nummer wijzigt het aantal.
 '''
 LANGUAGE = '''
   //Language <language>

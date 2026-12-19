@@ -253,6 +253,13 @@ selected network, or only to that country/group when **Local only** is on
 Older clients using the previous `GPng/{country}/{node}` topics are not heard.
 Applying a changed setting reconnects iNET if it is connected.
 
+When iNET is connected, `//IN [number]` reports its country/group, local-only
+setting, and the most recently observed station callsigns. It defaults to 10
+rows; a number selects the row count. Times are local, reflect received iNET
+presence or traffic (normally updated at most once per minute), and may include retained
+online announcements. History is kept in `data/LOG/inet.json` for five days;
+older entries without a known callsign appear after the station is seen again.
+
 The Digipeater setup selects bidirectional UI-frame routes between KISS/BayCom
 logical ports and iNET. A single radio and iNET have one on/off switch; with
 more radios, a master switch and individual pairs are shown. Existing TFPCX
@@ -521,6 +528,15 @@ GPNG can assign a distinct internal channel identity but does not change the cal
 The radio and iNet session services exchange known channel identities through
 the UI; simultaneous connections from different pairs can still race for a channel
 before that update.
+
+For connected frames, GPNG digipeats only when its callsign is the next
+unrepeated VIA. Direct frames and frames without this station as their next
+VIA are not bridged between radio and iNET. A digipeated frame is forwarded
+toward the next VIA call, or the destination once the path is complete. An
+iNET next hop must be online or heard on iNET; a radio next hop must have been
+heard on a local KISS/BayCom radio. Both bridges need iNET connected. For an
+explicit VIA turn, an available iNET next hop is selected instead of also
+repeating the frame on a radio.
 
 Configure radio ports in `[tnc]` and restart the radio connection:
 

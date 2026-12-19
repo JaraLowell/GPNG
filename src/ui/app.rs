@@ -155,7 +155,7 @@ impl UiApp {
         self.status = format!("active: {}", pane.label());
     }
 
-    pub fn handle_tnc_event(&mut self, ev: TncEvent) {
+    pub fn handle_tnc_event(&mut self, ev: TncEvent, cmd_tx: &mpsc::Sender<TncCommand>) {
         match ev {
             TncEvent::Session(SessionEvent::Data { channel, data, .. }) => {
                 if let Some(pad) = self.pads.get_mut(usize::from(channel)) {
@@ -186,6 +186,14 @@ impl UiApp {
             TncEvent::Buffers(_) => {}
             TncEvent::KissTx { port, frame } => {
                 self.monitor_kiss_packet("TX", port, &frame);
+            }
+            TncEvent::Digipeat { port, frame } => {
+                if let Err(err) = cmd_tx.try_send(TncCommand::HostFrame {
+                    channel: port,
+                    data: frame,
+                }) {
+                    self.status = format!("Radio digipeater queue: {err}");
+                }
             }
             TncEvent::HostFrame {
                 channel,
@@ -720,7 +728,7 @@ pub fn run(
         terminal.draw(|f| app.draw(f))?;
 
         while let Ok(ev) = events.try_recv() {
-            app.handle_tnc_event(ev);
+            app.handle_tnc_event(ev, &cmd_tx);
         }
 
         if event::poll(Duration::from_millis(50))? {

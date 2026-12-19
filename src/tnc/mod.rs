@@ -218,6 +218,11 @@ pub enum TncEvent {
         /// Unescaped AX.25 frame bytes (not KISS-wrapped).
         frame: Vec<u8>,
     },
+    /// A received VIA frame, with our H bit set, awaiting transport routing.
+    Digipeat {
+        port: u8,
+        frame: Vec<u8>,
+    },
     /// Free RAM and the channel counters (not displayed / not sent / tries / unack).
     Buffers(BufferReport),
     /// Human-readable status for the terminal pane.

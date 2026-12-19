@@ -285,6 +285,10 @@ fn find_help_section(st: &State, lang: &str, topic: &str) -> Option<String> {
         if !tag_matches(&topic, tag, min_prefix) {
             continue;
         }
+        if tag == &topic {
+            best_tag = Some(tag.clone());
+            break;
+        }
         if tag.len() >= best_len {
             best_len = tag.len();
             best_tag = Some(tag.clone());
@@ -458,5 +462,38 @@ fn find_ci(dir: &std::path::Path, file: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod inet_help_tests {
+    use super::*;
+
+    #[test]
+    fn exact_in_topic_wins_over_info() {
+        let mut catalog = Catalog::default();
+        catalog
+            .strings
+            .insert("help.commands.IN".into(), "inet".into());
+        catalog
+            .strings
+            .insert("help.commands.INFO".into(), "info".into());
+        catalog.prefixes.insert("IN".into(), 2);
+        let state = State {
+            lang: "en".into(),
+            catalogs: HashMap::from([("en".into(), catalog)]),
+        };
+        assert_eq!(
+            find_help_section(&state, "en", "IN").as_deref(),
+            Some("inet")
+        );
+        assert_eq!(
+            find_help_section(&state, "en", "I").as_deref(),
+            Some("info")
+        );
+        assert_eq!(
+            find_help_section(&state, "en", "INFO").as_deref(),
+            Some("info")
+        );
+    }
 }
 

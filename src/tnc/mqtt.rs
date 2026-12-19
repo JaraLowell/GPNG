@@ -14,9 +14,8 @@
 //! and local only is off.
 //!
 //! A connect on this port is an ordinary AX.25 link: the callsign is enough.
-//! A station heard on a local radio is reached when an MQTT frame is addressed
-//! to it, and a station heard on MQTT is reached when a local radio frame is
-//! addressed to it. Beacons are UI frames on the same topic.
+//! Connected traffic crosses between radio and MQTT only through an explicit
+//! VIA hop naming this station. Beacons are UI frames on the same topic.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -366,54 +365,31 @@ fn station_is(ours: &[String], call: &str) -> bool {
     !base.is_empty() && ours.iter().any(|c| base_call(c) == base)
 }
 
-/// AX.25 from a local radio that should be published, when `dest_on_mqtt`.
-///
-/// A direct frame is copied as-is. A frame that still has to pass through our
-/// callsign is repeated first, then published once the path is complete.
-pub fn relay_toward_mqtt(raw: &[u8], ours: &[String], dest_on_mqtt: bool) -> Option<Vec<u8>> {
-    if !dest_on_mqtt {
-        return None;
-    }
+/// Repeat our explicit VIA hop toward a next hop reachable on MQTT.
+pub fn relay_toward_mqtt(
+    raw: &[u8],
+    ours: &[String],
+    on_mqtt: impl FnOnce(&str) -> bool,
+) -> Option<Vec<u8>> {
     let frame = ax25::parse_frame(raw)?;
     if station_is(ours, &frame.src) || station_is(ours, &frame.dest) {
         return None;
     }
-    if frame.path_complete() {
-        return Some(raw.to_vec());
-    }
-    let repeated = ax25::repeat_if_ours(raw, ours)?;
-    let again = ax25::parse_frame(&repeated)?;
-    if again.path_complete() && !station_is(ours, &again.dest) {
-        Some(repeated)
-    } else {
-        None
-    }
+    let bytes = ax25::repeat_if_ours(raw, ours)?;
+    let next = ax25::parse_frame(&bytes)?;
+    on_mqtt(next.next_hop()).then_some(bytes)
 }
 
-/// AX.25 from MQTT that a local radio should transmit.
+/// Repeat our explicit VIA hop from MQTT toward a local radio.
 ///
 /// `None` when the frame is for this station. The caller still needs a radio
 /// port it has actually heard the destination on.
 pub fn relay_toward_radio(raw: &[u8], ours: &[String]) -> Option<Vec<u8>> {
     let frame = ax25::parse_frame(raw)?;
-    if station_is(ours, &frame.src) {
+    if station_is(ours, &frame.src) || station_is(ours, &frame.dest) {
         return None;
     }
-    if frame.path_complete() {
-        if station_is(ours, &frame.dest) {
-            None
-        } else {
-            Some(raw.to_vec())
-        }
-    } else {
-        let repeated = ax25::repeat_if_ours(raw, ours)?;
-        let again = ax25::parse_frame(&repeated)?;
-        if again.path_complete() && !station_is(ours, &again.dest) {
-            Some(repeated)
-        } else {
-            None
-        }
-    }
+    ax25::repeat_if_ours(raw, ours)
 }
 
 fn for_us(raw: &[u8], calls: &[String]) -> bool {
@@ -559,12 +535,12 @@ fn named_online(stations: &BTreeMap<String, Heard>, node: &str) -> bool {
         .is_some_and(|node| node.online && !node.call.is_empty() && !node.country.is_empty())
 }
 
-/// `true` when the UI has not been told about this id in the last half hour.
+/// `true` when the UI has not been told about this id in the last minute.
 fn note_due(noted: &mut BTreeMap<String, Instant>, node: &str) -> bool {
     let now = Instant::now();
     if noted
         .get(node)
-        .is_some_and(|at| now.saturating_duration_since(*at) < Duration::from_secs(30 * 60))
+        .is_some_and(|at| now.saturating_duration_since(*at) < Duration::from_secs(60))
     {
         return false;
     }
@@ -781,12 +757,19 @@ async fn run(
                         }
                     }
                     MqttCmd::Bridge(raw) => {
-                        if let Err(err) =
-                            client.try_publish(ax25_topic.clone(), QoS::AtMostOnce, false, raw)
-                        {
-                            let message = format!("iNET bridge publish: {err}");
-                            tracing::warn!("{message}");
-                            let _ = events.try_send(MqttEvt::Warning(message));
+                        match client.try_publish(
+                            ax25_topic.clone(), QoS::AtMostOnce, false, raw.clone()
+                        ) {
+                            Ok(()) => {
+                                if events.send(MqttEvt::Uplink(raw)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                let message = format!("iNET bridge publish: {err}");
+                                tracing::warn!("{message}");
+                                let _ = events.try_send(MqttEvt::Warning(message));
+                            }
                         }
                     }
                     MqttCmd::Session(command) => {
@@ -971,6 +954,9 @@ fn on_publish(
     if !is_node_uuid(&node) && station_is(our_calls, &node) {
         return;
     }
+    let previous = stations
+        .get(&node)
+        .map(|station| (station.call.clone(), station.online));
     match leaf {
         TopicLeaf::Callsign => {
             if note_name(stations, &node, &country, &String::from_utf8_lossy(payload)) {
@@ -999,15 +985,25 @@ fn on_publish(
             let _ = events.try_send(MqttEvt::Downlink(payload.to_vec()));
         }
     }
+    let current = stations.get(&node);
+    if current.map(|station| &station.call) != previous.as_ref().map(|(call, _)| call)
+        || (current.is_some_and(|station| station.online)
+            && !previous.is_some_and(|(_, online)| online))
+    {
+        noted.remove(&node);
+    }
     if named_online(stations, &node) && note_due(noted, &node) {
         let Some(entry) = stations.get(&node) else {
             return;
         };
-        let _ = events.try_send(MqttEvt::Joined {
-            node,
+        if let Err(err) = events.try_send(MqttEvt::Joined {
+            node: node.clone(),
             call: entry.call.clone(),
             country: entry.country.clone(),
-        });
+        }) {
+            noted.remove(&node);
+            tracing::warn!("Could not report iNET station {node}: {err}");
+        }
     }
 }
 
@@ -1043,6 +1039,11 @@ fn dispatch(
             Action::Warning(message) => {
                 let _ = events.try_send(MqttEvt::Warning(message));
             }
+            Action::Digipeat { .. } => {
+                let _ = events.try_send(MqttEvt::Warning(
+                    "iNET received an unexpected transit routing request".into(),
+                ));
+            }
             Action::HostCommand { .. } => {}
         }
     }
@@ -1051,6 +1052,93 @@ fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn via_crosses_inet_between_two_radio_bridges_in_both_directions() {
+        let first = vec!["NL0MSK".to_string()];
+        let second = vec!["NL1AS".to_string()];
+        let sabm = ax25::build_sabm_via("BEER", "NL6MSK", &["NL0MSK", "NL1AS"]);
+        let over_inet = relay_toward_mqtt(&sabm, &first, |hop| hop == "NL1AS").unwrap();
+        let frame = ax25::parse_frame(&over_inet).unwrap();
+        assert_eq!(frame.repeated, [true, false]);
+        assert_eq!(frame.next_hop(), "NL1AS");
+        let on_radio = relay_toward_radio(&over_inet, &second).unwrap();
+        let frame = ax25::parse_frame(&on_radio).unwrap();
+        assert_eq!(frame.repeated, [true, true]);
+        assert_eq!(frame.next_hop(), "BEER");
+
+        let ua = ax25::build_ua_via("NL6MSK", "BEER", true, &["NL1AS", "NL0MSK"]);
+        let over_inet = relay_toward_mqtt(&ua, &second, |hop| hop == "NL0MSK").unwrap();
+        let frame = ax25::parse_frame(&over_inet).unwrap();
+        assert_eq!(frame.repeated, [true, false]);
+        assert_eq!(frame.next_hop(), "NL0MSK");
+        let on_radio = relay_toward_radio(&over_inet, &first).unwrap();
+        let frame = ax25::parse_frame(&on_radio).unwrap();
+        assert_eq!(frame.repeated, [true, true]);
+        assert_eq!(frame.next_hop(), "NL6MSK");
+        assert_eq!(frame.kind, ax25::Ax25FrameType::Ua);
+    }
+
+    #[test]
+    fn relay_respects_next_hop_and_does_not_skip_other_digipeaters() {
+        let ours = vec!["NL0MSK".to_string()];
+        let sabm = ax25::build_sabm_via("BEER", "NL6MSK", &["NL0MSK", "NL1AS", "NL2DIG"]);
+        assert!(relay_toward_mqtt(&sabm, &ours, |hop| hop == "BEER").is_none());
+        let mqtt = relay_toward_mqtt(&sabm, &ours, |hop| hop == "NL1AS").unwrap();
+        assert!(relay_toward_radio(&mqtt, &["NL2DIG".into()]).is_none());
+        let radio = relay_toward_radio(&mqtt, &["NL1AS".into()]).unwrap();
+        let parsed = ax25::parse_frame(&radio).unwrap();
+        assert_eq!(parsed.repeated, [true, true, false]);
+        assert_eq!(parsed.next_hop(), "NL2DIG");
+
+    }
+
+    #[test]
+    fn direct_frames_and_other_stations_via_are_not_bridged() {
+        let ours = vec!["NL0MSK".to_string()];
+        let frames = [
+            ax25::build_sabm("NL1WNB", "NL6MSK"),
+            ax25::build_ua("NL6MSK", "NL1WNB", true),
+            ax25::build_i("NL6MSK", "NL1WNB", 0, 0, false, b"hello"),
+            ax25::build_rr("NL6MSK", "NL1WNB", 0, true, true),
+            ax25::build_disc("NL1WNB", "NL6MSK"),
+            ax25::build_sabm_via("NL1WNB", "NL6MSK", &["NL1AS"]),
+            ax25::build_sabm_via_complete("NL1WNB", "NL6MSK", &["NL0MSK"]),
+        ];
+        for frame in frames {
+            assert!(relay_toward_mqtt(&frame, &ours, |_| true).is_none());
+            assert!(relay_toward_radio(&frame, &ours).is_none());
+        }
+    }
+
+    #[test]
+    fn direct_inet_frames_addressed_to_us_still_reach_sessions() {
+        let ours = vec!["NL0MSK".to_string()];
+        let addressed = ax25::build_sabm("NL0MSK", "NL1WNB");
+        let other = ax25::build_sabm("NL6MSK", "NL1WNB");
+        assert!(for_us(&addressed, &ours));
+        assert!(!for_us(&other, &ours));
+        assert!(relay_toward_radio(&addressed, &ours).is_none());
+        assert!(relay_toward_radio(&other, &ours).is_none());
+
+        let mut sessions = KissSessions::new(Settings::default());
+        let now = Instant::now();
+        let configured = sessions.command(
+            SessionCommand::Configure(vec![super::super::session::ChannelConfig {
+                channel: 1,
+                port: MQTT_PORT,
+                local: "NL0MSK".into(),
+                elsewhere: false,
+                peer: None,
+            }]),
+            now,
+        );
+        assert!(configured.is_empty());
+        assert!(sessions.receive(MQTT_PORT, &other, now).is_empty());
+        assert!(sessions.receive(MQTT_PORT, &addressed, now).iter().any(|action| {
+            matches!(action, Action::Event(SessionEvent::Connected { channel: 1, .. }))
+        }));
+    }
 
     #[test]
     fn license_network_topics_and_subscriptions_are_separate() {
@@ -1123,5 +1211,46 @@ mod tests {
             }
         }
         assert_eq!(joins, ["OTHER", "FOREIGN"]);
+    }
+
+    #[test]
+    fn changed_callsign_and_reconnect_are_reported_without_waiting_for_throttle() {
+        let (client, _eventloop) = AsyncClient::new(MqttOptions::new("test", "localhost", 1883), 10);
+        let (events, mut rx) = mpsc::channel(20);
+        let mut sessions = KissSessions::new(Settings::default());
+        let mut stations = BTreeMap::new();
+        let mut noted = BTreeMap::new();
+        let base = "GPng/CBR/NL/12345678-1234-1234-1234-123456789abc";
+        for (leaf, payload) in [
+            ("callsign", "NL1AS"),
+            ("status", "online"),
+            ("callsign", "BEER"),
+            ("callsign", "BEER"),
+            ("status", "offline"),
+            ("status", "online"),
+        ] {
+            on_publish(
+                "GPng",
+                false,
+                "OURS",
+                None,
+                &[],
+                &format!("{base}/{leaf}"),
+                payload.as_bytes(),
+                &mut sessions,
+                &mut stations,
+                &mut noted,
+                &client,
+                "unused",
+                &events,
+            );
+        }
+        let mut joins = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let MqttEvt::Joined { call, .. } = event {
+                joins.push(call);
+            }
+        }
+        assert_eq!(joins, ["NL1AS", "BEER", "BEER"]);
     }
 }

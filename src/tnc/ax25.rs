@@ -323,6 +323,15 @@ impl Ax25Frame {
         self.repeated.iter().all(|done| *done)
     }
 
+    /// The first digipeater still to repeat, or the final destination.
+    pub fn next_hop(&self) -> &str {
+        self.via
+            .iter()
+            .enumerate()
+            .find(|(index, _)| !self.repeated.get(*index).copied().unwrap_or(false))
+            .map_or(self.dest.as_str(), |(_, call)| call.as_str())
+    }
+
     /// Via calls for the monitor. A repeated hop is marked `CALL*`.
     pub fn via_labels(&self) -> Vec<String> {
         self.via

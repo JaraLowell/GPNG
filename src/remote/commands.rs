@@ -23,6 +23,7 @@ pub enum RemoteAction {
     EndWrite,
     Help,
     Info,
+    InetHeard,
     Language,
     MHeard,
     Name,
@@ -176,6 +177,13 @@ pub fn catalogue() -> Vec<RemoteCommand> {
             1,
             RemoteAction::Info,
             "Station info GPI",
+        ),
+        cmd(
+            "//IN",
+            &["IN"],
+            2,
+            RemoteAction::InetHeard,
+            "iNET last-heard stations",
         ),
         cmd(
             "//Language",
@@ -622,4 +630,20 @@ fn split_verb(rest: &str) -> (&str, &str) {
     let verb = split.next().unwrap_or("");
     let args = split.next().unwrap_or("").trim_end();
     (verb, args)
+}
+
+#[cfg(test)]
+mod inet_command_tests {
+    use super::*;
+
+    #[test]
+    fn inet_command_does_not_replace_info() {
+        assert_eq!(
+            parse_line("//in 20"),
+            Some((RemoteAction::InetHeard, "20".into()))
+        );
+        for verb in ["//I", "//INF", "//INFO"] {
+            assert_eq!(parse_line(verb), Some((RemoteAction::Info, String::new())));
+        }
+    }
 }
