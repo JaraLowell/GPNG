@@ -322,7 +322,9 @@ fn send_kiss(
         }
         Route::Kiss(ports) => ports,
     };
-    if ports.len() > 1 {
+    // A reply to a forwarded probe identifies the destination's radio, not
+    // the radios of the digipeaters already traversed.
+    if ports.len() > 1 && !digipeater_forward(&frame) {
         hosts.note_probe(&frame.dest, &frame.via);
     }
     let groups = ports_by_modem(plugins, &ports);
@@ -725,9 +727,65 @@ fn link_status(tnc: &TncConfig, slot: usize, link: &TncLink) -> String {
 
 #[cfg(test)]
 mod digipeat_route_tests {
-    use super::{digipeater_forward, stays_on_circuit};
+    use super::{digipeater_forward, send_kiss, stays_on_circuit, Plugin, Stagger};
+    use crate::config::TncConfig;
     use crate::tnc::ax25::{self, Ax25FrameType};
     use crate::tnc::known_hosts::{KnownHosts, Route};
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn forwarded_probe_does_not_move_previous_hop_to_destination_radio() {
+        let path = std::env::temp_dir().join(format!(
+            "gpng-forward-probe-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut hosts = KnownHosts::load(path, &["NL1AS".into()]);
+        hosts.remember("NL0MSK", 2);
+        let (cb_tx, _cb_rx) = mpsc::channel(8);
+        let (lora_tx, _lora_rx) = mpsc::channel(8);
+        let (events, _event_rx) = mpsc::channel(8);
+        let plugins = [
+            Plugin {
+                wa8ded: false,
+                ports: vec![2],
+                commands: cb_tx,
+            },
+            Plugin {
+                wa8ded: false,
+                ports: vec![3],
+                commands: lora_tx,
+            },
+        ];
+        let frame = ax25::build_sabm_via_complete("BEER", "NL6MSK", &["NL0MSK", "NL1AS"]);
+        send_kiss(
+            &TncConfig::default(),
+            &plugins,
+            &[2, 3],
+            &mut hosts,
+            &events,
+            &mut Stagger::new(),
+            2,
+            &frame,
+        )
+        .unwrap();
+
+        hosts.answer("BEER", 3);
+        assert_eq!(hosts.port_of("BEER"), Some(3));
+        assert_eq!(hosts.port_of("NL0MSK"), Some(2));
+        assert_eq!(
+            hosts.route(
+                "NL6MSK",
+                &["NL1AS".into(), "NL0MSK".into()],
+                &[true, false],
+                &[2, 3],
+            ),
+            Route::Kiss(vec![2])
+        );
+    }
 
     #[test]
     fn digipeated_ua_is_not_locked_to_the_inbound_radio() {

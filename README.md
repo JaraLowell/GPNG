@@ -563,8 +563,9 @@ TFPCX picks the radio for a connect or an unproto frame:
   when the destination itself has not been heard.
 - Otherwise a known destination is sent only on its radio.
 - If neither the destination nor a digipeater is known, the frame goes out
-  once on every KISS port. The port that answers is kept for that call and
-  for the digipeaters in the path. The next connect uses only that radio.
+  once on every KISS port. For a locally originated probe, the port that
+  answers is kept for that call and the digipeaters in the path. Forwarded
+  probes do not move earlier digipeaters to the answering station's radio.
 - The list is `data/LOG/TFPCX.HOSTS`. A copy still in `data/` is moved
   there the first time the switch opens. TFPCX keeps it in memory while the radios
   are open, loads it at start, and writes it when the switch closes. Each
