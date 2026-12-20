@@ -364,9 +364,18 @@ fn run_loop(
                     return Ok(())
                 }
                 Err(mpsc::error::TryRecvError::Empty) => break,
-                Ok(TncCommand::HostFrame { channel: 0, data })
-                | Ok(TncCommand::KissBroadcast { data, .. }) => {
+                Ok(TncCommand::HostFrame { channel: 0, data }) => {
                     modem.enqueue(&data).map_err(|e| error("enqueue", e))?;
+                }
+                Ok(TncCommand::KissBroadcast { ports, data }) => {
+                    if ports.is_empty() || ports.contains(&0) {
+                        modem.enqueue(&data).map_err(|e| error("enqueue", e))?;
+                    }
+                    for port in ports.into_iter().filter(|port| *port != 0) {
+                        emit(events, TncEvent::Warning(format!(
+                            "BayCom only has radio port 0, not {port}"
+                        )))?;
+                    }
                 }
                 Ok(TncCommand::HostFrame { channel, .. }) => {
                     return Err(error(

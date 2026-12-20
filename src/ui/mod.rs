@@ -7,6 +7,7 @@ pub mod ansi;
 pub mod app;
 mod beacon;
 mod digipeat;
+mod via_routes;
 pub mod channel_bits;
 pub mod editor;
 pub mod gui;

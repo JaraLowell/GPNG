@@ -260,8 +260,7 @@ pub enum TncCommand {
         /// Command / data byte stream (e.g. `b"I NL0MSK"`).
         data: Vec<u8>,
     },
-    /// Beacon AX.25 on each listed KISS port. A switch must not reroute it
-    /// onto the one radio that last heard the destination.
+    /// Send AX.25 on exactly the listed KISS ports without switch rerouting.
     KissBroadcast {
         ports: Vec<u8>,
         data: Vec<u8>,

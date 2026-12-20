@@ -926,7 +926,7 @@ fn unescape_kiss(raw: &[u8]) -> Result<Option<(u8, Vec<u8>)>, &'static str> {
 
 #[cfg(test)]
 mod wire_tests {
-    use super::{drain_kiss_frames, Sense, WireFail, FEND, MAX_KISS_RAW};
+    use super::{drain_kiss_frames, encode_kiss, Sense, WireFail, FEND, MAX_KISS_RAW};
 
     fn sink() -> tokio::sync::mpsc::Sender<crate::tnc::TncEvent> {
         tokio::sync::mpsc::channel(4).0
@@ -970,6 +970,29 @@ mod wire_tests {
         let mut sense = Sense::default();
         assert!(drain_kiss_frames(&mut stream, &sink(), &mut sense).is_none());
         assert!(sense.proved);
+    }
+
+    #[test]
+    fn fragmented_serial_frames_are_delivered_with_wire_port_and_escaped_data() {
+        let payload = crate::tnc::ax25::build_i("NL0MSK", "NL1AS", 0, 0, false, &[0xc0, 0xdb]);
+        let encoded = encode_kiss(1, 0, &payload).unwrap();
+        let (events, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut stream = Vec::new();
+        let mut sense = Sense::default();
+        for chunk in encoded.chunks(3) {
+            stream.extend_from_slice(chunk);
+            assert!(drain_kiss_frames(&mut stream, &events, &mut sense).is_none());
+        }
+        assert!(sense.proved);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::tnc::TncEvent::HostFrame {
+                channel: 1,
+                code: crate::tnc::HostCode::Data,
+                payload: data,
+            }) if data == payload
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

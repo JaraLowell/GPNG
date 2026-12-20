@@ -296,49 +296,117 @@ $env:RUST_LOG = "debug"
 cargo run
 ```
 
-## Running the sample Python programs
+## Running external programs
 
 GPNG can run text-only programs from `data/EXTERNAL` on behalf of a connected
-station. The included `FREE`, `QSLINFO`, `SWPC`, and `WEATHER` samples are
-Python 3 scripts. You do **not** need Python to run GPNG itself.
+station. Supported runtimes are Python, PHP, Perl, Ruby, Node.js, Lua, and
+Java. Install the runtime needed by each program on the **GPNG computer** and
+make it available on `PATH`; installing GPNG alone does not install these
+runtimes or the program's dependencies. A script may also need packages,
+configuration, and internet access. Check its instructions. Java runs
+headless; shell scripts, batch files, and native executables are not supported.
 
-Install Python 3 from [python.org/downloads](https://www.python.org/downloads/)
-on Windows or macOS. On Windows, enable **Add python.exe to PATH** in the
-installer. On Linux, use your distribution's package manager to install
-`python3`. GPNG looks for Python on `PATH` (the Windows `py` launcher is also
-recognized).
+The included `FREE`, `DOS`, `QSLINFO`, `SWPC`, and `WEATHER` programs use
+Python 3. Python is not needed for GPNG itself.
 
-`FREE` and `QSLINFO` use Python's standard library. `SWPC` and `WEATHER` also
-need the `requests` package. Install it with:
+| Sample | Additional requirements |
+|--------|-------------------------|
+| `FREE`, `DOS` | Python standard library |
+| `QSLINFO` | Python standard library and internet access to HamDB |
+| `SWPC` | `requests` and internet access; edit the script's station settings if needed |
+| `WEATHER` | `requests`, internet access, and configured Weather Underground and weerlive.nl settings |
+
+### Windows example: setting up WEATHER
+
+1. Install Python 3 from [python.org/downloads](https://www.python.org/downloads/).
+   Enable **Add python.exe to PATH** and install the `py` launcher. Open a new
+   PowerShell window and change to the extracted GPNG folder, for example
+   `cd "C:\GPNG"` (use your actual folder).
+2. Create a dedicated Python environment and install `requests` into it:
+
+   ```powershell
+   py -3 --version
+   py -3 -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install requests
+   .\.venv\Scripts\python.exe -I -c "import sys, requests; print(sys.executable); print(requests.__version__)"
+   ```
+
+   The last command must print the environment's Python path and the
+   `requests` version, not an error. If `py` or pip is missing, repair the
+   Python installation and include the launcher and pip. Package installation
+   needs internet access.
+3. Open `data\EXTERNAL\WEATHER` in a text editor. Replace the `API_KEY` and
+   `STATION_ID` placeholders with your Weather Underground personal weather
+   station API key and station ID. Set `WEERLIVE_URL` to your own valid
+   weerlive.nl key and location as required by that service. Save the file
+   without adding `.txt`. Keep API keys private.
+4. Test with the same isolated Python mode and working directory used by GPNG:
+
+   ```powershell
+   Push-Location .\data\EXTERNAL
+   & ..\..\.venv\Scripts\python.exe -I -u .\WEATHER
+   Pop-Location
+   ```
+
+   A report requires both services to respond successfully. `WEATHER` catches
+   service errors and prints a short message rather than a traceback; check the
+   keys, station ID, location, service access, and network if it reports an
+   error.
+5. In that same PowerShell window, put this environment first on `PATH` and
+   start GPNG:
+
+   ```powershell
+   $env:Path = "$PWD\.venv\Scripts;$env:Path"
+   .\GPNG.exe
+   ```
+
+   This PATH change applies only to this PowerShell window and programs
+   started from it. Start GPNG this way after opening a new window, or add the
+   environment's `Scripts` folder to Windows PATH ahead of other Python
+   installations and restart GPNG. From a connected channel with **Remote**
+   enabled, use `//RUN ?` to check detection, then `//RUN WEATHER`.
+
+GPNG uses the first matching Python found while searching PATH directories:
+`python`, `python3`, then the Windows `py` launcher within each directory.
+It skips Windows Store `WindowsApps` aliases. Multiple Python installations
+can therefore use different packages from `py -3`. GPNG starts Python with
+`-I` (isolated mode), which excludes user site-packages and Python environment
+variables. A successful ordinary `import requests` or a `pip install --user`
+does not prove that GPNG can import it. Test with `-I` using the exact Python
+GPNG will start, as above.
+
+If `//RUN` reports `program failed`, run the script locally with the same
+interpreter, `-I -u`, and working directory to see any Python traceback.
+GPNG may show only a short error or no traceback. `No module named requests`
+means the selected isolated interpreter cannot see that package; install it
+into that interpreter's environment and repeat the import check. If Python is
+not detected, check PATH and restart GPNG. `//RUN ?` lists detected languages,
+not whether their packages or service settings are correct.
+
+For a simpler local test on Windows, from the GPNG folder:
 
 ```powershell
-py -3 -m pip install requests
+.\.venv\Scripts\python.exe -I data\EXTERNAL\FREE
+.\.venv\Scripts\python.exe -I data\EXTERNAL\QSLINFO N1UIR
 ```
 
-On Linux or macOS, use `python3 -m pip install requests`. On Debian or Ubuntu,
-if pip will not install into the system Python, install the packaged
-alternative with `sudo apt-get install python3-requests`. `QSLINFO`, `SWPC`,
-and `WEATHER` contact internet services, so they also need an internet
-connection.
+### Linux and macOS
 
-You can try a sample at a terminal before using it over packet:
+Install Python 3 and `requests` for the Python interpreter GPNG will use.
+For example, Debian or Ubuntu users can install `python3` and
+`python3-requests` with the distribution package manager. Alternatively, use
+a virtual environment, install `requests` with that environment's
+`python -m pip install requests`, and start GPNG with its `bin` directory
+first on PATH. Check the import with that Python's
+`-I -c "import requests"`; user-site-only installations are excluded.
+Configure `WEATHER` as described above, then test it from `data/EXTERNAL`
+with that same interpreter and `-I -u WEATHER`.
 
-```powershell
-py -3 data\EXTERNAL\FREE
-py -3 data\EXTERNAL\QSLINFO N1UIR
-```
-
-On Linux or macOS, use `python3 data/EXTERNAL/FREE` and
-`python3 data/EXTERNAL/QSLINFO N1UIR`.
-
-To run one from a connected channel, the sysop must enable **Remote** for that
-channel. Enter `//RUN ?` to see the available programs and detected languages,
-then try `//RUN FREE` or `//RUN QSLINFO N1UIR`. The report is returned as
-channel text. For your own script, save a `.py` file in `data/EXTERNAL` and
-start it with `//RUN name.py`. A running script can receive a line from the
-station; it is stopped when the link drops or after five minutes with no new
-input or output. Only put scripts there that you are prepared to let remote
-stations run.
+The report is returned as channel text. For your own script, save a `.py`
+file in `data/EXTERNAL` and start it with `//RUN name.py`. A running script
+can receive a line from the station; it is stopped when the link drops or
+after five minutes with no new input or output. Only put scripts there that
+you are prepared to let remote stations run.
 
 ## Protocol notes
 
@@ -536,7 +604,14 @@ toward the next VIA call, or the destination once the path is complete. An
 iNET next hop must be online or heard on iNET; a radio next hop must have been
 heard on a local KISS/BayCom radio. Both bridges need iNET connected. For an
 explicit VIA turn, an available iNET next hop is selected instead of also
-repeating the frame on a radio.
+repeating the frame on a radio during initial route discovery. For a connected
+VIA path, the digipeater remembers the port on which it saw the connect
+request and then learns the other side's port from its reply. Subsequent
+traffic returns on those ports, even if a station is also known on iNET or
+another radio. An unavailable established path is not automatically moved.
+Routes are kept in memory until disconnect or 24 hours without traffic; if the
+1,024-route limit is reached, the least recently used route is discarded.
+They are not retained across a GPNG restart.
 
 Configure radio ports in `[tnc]` and restart the radio connection:
 
@@ -571,17 +646,22 @@ The monitor marks the radio on the `fm` tag. Port 0 is `fm`, port 1 is `fm1`,
 port 2 is `fm2`, and so on. Traffic from each radio is local, and the tag
 shows which radio carried it.
 
-TFPCX picks the radio for a connect or an unproto frame:
+TFPCX sends a locally initiated connection, including a VIA connection, on
+the radio selected for its channel. Replies and data must arrive on that same
+radio; hearing the station or its digipeated traffic elsewhere does not move
+the connection. A connected VIA transit path likewise keeps its original
+input and output radios once learned.
+
+TFPCX routes unproto and initial VIA transit frames as follows:
 
 - A frame addressed to your own call, with no digipeater, stays on the port
   that channel is already using. Your own calls are never stored.
 - If a digipeater in the via line is already known, that radio is used, even
   when the destination itself has not been heard.
 - Otherwise a known destination is sent only on its radio.
-- If neither the destination nor a digipeater is known, the frame goes out
-  once on every KISS port. For a locally originated probe, the port that
-  answers is kept for that call and the digipeaters in the path. Forwarded
-  probes do not move earlier digipeaters to the answering station's radio.
+- If neither the destination nor a digipeater is known, an initial routed
+  frame goes out once on every KISS port. Forwarded probes do not move earlier
+  digipeaters to the answering station's radio.
 - The list is `data/LOG/TFPCX.HOSTS`. A copy still in `data/` is moved
   there the first time the switch opens. TFPCX keeps it in memory while the radios
   are open, loads it at start, and writes it when the switch closes. Each

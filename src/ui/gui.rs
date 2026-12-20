@@ -464,6 +464,7 @@ pub struct GpGuiApp {
     mqtt_known_sweep: Instant,
     /// Last local radio port a callsign was heard on. iNET (port 99) is not stored here.
     radio_heard: HashMap<String, u8>,
+    via_routes: super::via_routes::ViaRoutes,
     /// Frames just handed between MQTT and a radio, so the echo is not looped.
     mqtt_recent: VecDeque<(u64, u8, Instant)>,
     /// Outgoing copies still being gathered. One line marked `CON*` once every radio has it.
@@ -1151,6 +1152,7 @@ impl GpGuiApp {
             mqtt_known_readable,
             mqtt_known_sweep: Instant::now() + INET_SWEEP,
             radio_heard: HashMap::new(),
+            via_routes: super::via_routes::ViaRoutes::default(),
             mqtt_recent: VecDeque::new(),
             own_tx: Vec::new(),
             own_tx_hold: false,
@@ -15496,7 +15498,23 @@ impl GpGuiApp {
     }
 
     fn route_digipeated_frame(&mut self, port: u8, frame: Vec<u8>) {
-        if digipeat_on_inet(&frame, self.mqtt_up(), |next| self.dest_on_mqtt(next)) {
+        let Some(parsed) = ax25::parse_frame(&frame) else {
+            self.status = "Invalid digipeated frame".into();
+            return;
+        };
+        let decision = self.via_routes.observe(&parsed, port, Instant::now());
+        let target = digipeat_target(decision, &frame, self.mqtt_up(), |next| {
+            self.dest_on_mqtt(next)
+        });
+        if target == DigiTarget::Drop {
+            tracing::debug!("Ignoring VIA frame received on a different circuit port");
+            return;
+        }
+        if target == DigiTarget::Inet {
+            if !self.mqtt_up() {
+                self.status = "iNET return path is unavailable".into();
+                return;
+            }
             if let Some(tx) = &self.mqtt_cmd {
                 match tx.try_send(MqttCmd::Bridge(frame.clone())) {
                     Ok(()) => self.remember_frame(&frame, MQTT_PORT),
@@ -15505,9 +15523,16 @@ impl GpGuiApp {
             } else {
                 self.status = "iNET digipeater queue is unavailable".into();
             }
-        } else if let Err(err) = self.cmd_tx.try_send(TncCommand::HostFrame {
-            channel: port,
-            data: frame,
+        } else if let Err(err) = self.cmd_tx.try_send(match target {
+            DigiTarget::Radio(target) => TncCommand::KissBroadcast {
+                ports: vec![target],
+                data: frame,
+            },
+            DigiTarget::DiscoverRadio => TncCommand::HostFrame {
+                channel: port,
+                data: frame,
+            },
+            DigiTarget::Inet | DigiTarget::Drop => unreachable!(),
         }) {
             self.status = format!("Radio digipeater queue: {err}");
         }
@@ -15526,13 +15551,31 @@ impl GpGuiApp {
         let Some(frame) = ax25::parse_frame(&bytes) else {
             return;
         };
-        let Some(port) = self.radio_port_of(frame.next_hop()) else {
-            return;
+        let route = self.via_routes.observe(&frame, MQTT_PORT, Instant::now());
+        let (port, fixed) = match route {
+            super::via_routes::Decision::Forward(port) if port != MQTT_PORT => (port, true),
+            super::via_routes::Decision::Forward(_) | super::via_routes::Decision::WrongPort => {
+                return;
+            }
+            super::via_routes::Decision::Discover => {
+                let Some(port) = self.radio_port_of(frame.next_hop()) else {
+                    return;
+                };
+                (port, false)
+            }
         };
-        match self.cmd_tx.try_send(TncCommand::HostFrame {
-            channel: port,
-            data: bytes.clone(),
-        }) {
+        let command = if fixed {
+            TncCommand::KissBroadcast {
+                ports: vec![port],
+                data: bytes.clone(),
+            }
+        } else {
+            TncCommand::HostFrame {
+                channel: port,
+                data: bytes.clone(),
+            }
+        };
+        match self.cmd_tx.try_send(command) {
             Ok(()) => self.remember_frame(&bytes, port),
             Err(err) => self.status = format!("Radio bridge queue: {err}"),
         }
@@ -17730,6 +17773,31 @@ fn digipeat_on_inet(frame: &[u8], inet_up: bool, on_inet: impl FnOnce(&str) -> b
     inet_up && ax25::parse_frame(frame).is_some_and(|parsed| on_inet(parsed.next_hop()))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DigiTarget {
+    Inet,
+    Radio(u8),
+    DiscoverRadio,
+    Drop,
+}
+
+fn digipeat_target(
+    decision: super::via_routes::Decision,
+    frame: &[u8],
+    inet_up: bool,
+    on_inet: impl FnOnce(&str) -> bool,
+) -> DigiTarget {
+    match decision {
+        super::via_routes::Decision::Forward(MQTT_PORT) => DigiTarget::Inet,
+        super::via_routes::Decision::Forward(port) => DigiTarget::Radio(port),
+        super::via_routes::Decision::WrongPort => DigiTarget::Drop,
+        super::via_routes::Decision::Discover if digipeat_on_inet(frame, inet_up, on_inet) => {
+            DigiTarget::Inet
+        }
+        super::via_routes::Decision::Discover => DigiTarget::DiscoverRadio,
+    }
+}
+
 #[cfg(test)]
 mod bridge_echo_tests {
     use super::*;
@@ -17752,6 +17820,27 @@ mod bridge_echo_tests {
         assert!(digipeat_on_inet(&repeated, true, |call| call == "NL1AS"));
         assert!(!digipeat_on_inet(&repeated, false, |call| call == "NL1AS"));
         assert!(!digipeat_on_inet(&repeated, true, |call| call == "BEER"));
+    }
+
+    #[test]
+    fn established_return_radio_wins_over_online_inet_station() {
+        use super::super::via_routes::{Decision, ViaRoutes};
+
+        let now = Instant::now();
+        let mut routes = ViaRoutes::default();
+        let sabm = ax25::build_sabm_via("DEST", "ORIGIN", &["DIGI"]);
+        let ua = ax25::build_ua_via("ORIGIN", "DEST", true, &["DIGI"]);
+        let start = ax25::parse_frame(&sabm).unwrap();
+        let reply = ax25::parse_frame(&ua).unwrap();
+        assert_eq!(routes.observe(&start, 1, now), Decision::Discover);
+        let decision = routes.observe(&reply, 2, now);
+        assert_eq!(digipeat_target(decision, &ua, true, |_| true), DigiTarget::Radio(1));
+        let decision = routes.observe(&start, 1, now);
+        assert_eq!(digipeat_target(decision, &sabm, true, |_| true), DigiTarget::Radio(2));
+        assert_eq!(
+            digipeat_target(Decision::Forward(MQTT_PORT), &ua, false, |_| false),
+            DigiTarget::Inet
+        );
     }
 }
 

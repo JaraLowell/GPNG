@@ -91,3 +91,16 @@ memory on Linux, macOS, and Windows and then exits. QSLINFO looks
 up one callsign and exits. SWPC prints one NOAA bulletin and exits.
 WEATHER prints one Het Weer report and exits. DOS stays open until
 EXIT, the link drops, or the 300-second quiet limit closes it.
+
+All five samples need Python 3 on the GPNG computer. FREE, DOS, and
+QSLINFO use the standard library. SWPC and WEATHER also need the
+requests package; QSLINFO, SWPC, and WEATHER need internet access.
+WEATHER additionally needs your Weather Underground API key and
+station ID and valid weerlive.nl settings in the script.
+
+GPNG runs Python with -I, so user site-packages and Python environment
+variables are ignored. Install requests in the Python environment GPNG
+actually finds, and check its import using that interpreter with -I.
+Other programs may need their own runtime, packages, and configuration.
+See the main README's "Running external programs" section for a
+complete Windows setup, local tests, and troubleshooting.

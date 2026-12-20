@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::io::{stdout, Stdout};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{
@@ -83,6 +83,7 @@ pub struct UiApp {
     channels: u8,
     should_quit: bool,
     hits: Vec<HitRegion>,
+    via_routes: super::via_routes::ViaRoutes,
     #[allow(dead_code)]
     icons: Option<IconLibrary>,
 }
@@ -130,6 +131,7 @@ impl UiApp {
             channels,
             should_quit: false,
             hits: Vec::new(),
+            via_routes: super::via_routes::ViaRoutes::default(),
             icons,
         }
     }
@@ -188,10 +190,25 @@ impl UiApp {
                 self.monitor_kiss_packet("TX", port, &frame);
             }
             TncEvent::Digipeat { port, frame } => {
-                if let Err(err) = cmd_tx.try_send(TncCommand::HostFrame {
-                    channel: port,
-                    data: frame,
-                }) {
+                let Some(parsed) = ax25::parse_frame(&frame) else {
+                    self.status = "Invalid digipeated frame".into();
+                    return;
+                };
+                let command = match self.via_routes.observe(&parsed, port, Instant::now()) {
+                    super::via_routes::Decision::Discover => TncCommand::HostFrame {
+                        channel: port,
+                        data: frame,
+                    },
+                    super::via_routes::Decision::Forward(target) => TncCommand::KissBroadcast {
+                        ports: vec![target],
+                        data: frame,
+                    },
+                    super::via_routes::Decision::WrongPort => {
+                        tracing::debug!("Ignoring VIA frame received on a different circuit port");
+                        return;
+                    }
+                };
+                if let Err(err) = cmd_tx.try_send(command) {
                     self.status = format!("Radio digipeater queue: {err}");
                 }
             }

@@ -1064,15 +1064,18 @@ impl KissSessions {
             let Some(again) = ax25::parse_frame(&repeated) else {
                 return out;
             };
-            // Digipeat turn is done. If we are the destination, consume the
-            // frame on the circuit's radio — do not TX a copy and do not run
-            // endpoint logic on the digipeater RX port (that spawned CALL-1
-            // answers and dropped cross-port UAs via live_elsewhere).
+            // A frame addressed to us must be consumed on the actual RX radio.
+            // A copy received elsewhere must not enter an existing circuit.
             if again.path_complete() && self.owns(port, &again.dest) {
-                let deliver = self
-                    .circuit_port(&again.dest, &again.src)
-                    .unwrap_or(port);
-                out.extend(self.receive(deliver, &repeated, now));
+                let pair_on_port = self.links.values().any(|link| {
+                    link.config.port == port
+                        && same_station(&link.config.local, &again.dest)
+                        && link.remote == again.src
+                });
+                if !pair_on_port && self.circuit_port(&again.dest, &again.src).is_some() {
+                    return out;
+                }
+                out.extend(self.receive(port, &repeated, now));
                 return out;
             }
             if frame.kind == Ax25FrameType::Ui {
@@ -1483,7 +1486,7 @@ impl KissSessions {
     }
 
     /// Answers heard on another radio must not move a live or connecting circuit.
-    /// Digipeated UA/DM still complete via [`Self::receive`] on the circuit's radio.
+    /// Digipeated UA/DM also have to arrive on the circuit's radio.
     /// Standalone KISS never needs this; TFPCX calls it so copies stay monitor-only.
     pub fn adopt_port(&mut self, _port: u8, _payload: &[u8]) -> bool {
         false
@@ -2355,11 +2358,9 @@ mod port_tests {
         assert_eq!(connected_port(&sessions.receive(1, &ua, now)), Some(1));
     }
 
-    /// NL6MSK on Lora connects via digi NL0MSK; UA comes back on 70cm.
-    /// Must complete the Lora circuit — not TX a digi copy into receive on 70cm
-    /// (that hit live_elsewhere and left the link Connecting forever).
+    /// A VIA reply on another radio must not complete the original circuit.
     #[test]
-    fn digipeated_ua_completes_outbound_on_other_radio() {
+    fn digipeated_ua_only_completes_on_its_original_radio() {
         let mut sessions = KissSessions::new(Settings::default());
         sessions.listen_on_every_kiss_port();
         let now = Instant::now();
@@ -2403,6 +2404,11 @@ mod port_tests {
         let ua = ax25::build_ua_via("NL6MSK", "NL1AS", true, &["NL0MSK"]);
         let actions = sessions.receive(cm70, &ua, now);
         assert!(
+            actions.is_empty(),
+            "other-radio copy must not complete the link: {actions:?}"
+        );
+        let actions = sessions.receive(lora, &ua, now);
+        assert!(
             actions
                 .iter()
                 .all(|a| !matches!(a, Action::Transmit { .. })),
@@ -2417,10 +2423,15 @@ mod port_tests {
                 ..
             }) if local == "NL6MSK" && remote == "NL1AS"
         )));
+        let info = ax25::build_i_via("NL6MSK", "NL1AS", 0, 0, false, b"hello", &["NL0MSK"]);
+        assert!(sessions.receive(cm70, &info, now).is_empty());
+        assert!(sessions.receive(lora, &info, now).iter().any(|action| matches!(
+            action,
+            Action::Event(SessionEvent::Data { channel: 1, data, .. }) if data == b"hello"
+        )));
     }
 
-    /// Peer SABM back through the digi while our NL6MSK link is Connecting
-    /// must UA on that channel — never open NL6MSK-1.
+    /// A peer SABM via our call on another radio must not reach the live circuit.
     #[test]
     fn digipeated_sabm_does_not_step_ssid_on_live_pair() {
         let mut sessions = KissSessions::new(Settings::default());
@@ -2472,6 +2483,11 @@ mod port_tests {
 
         let sabm = ax25::build_sabm_via("NL6MSK", "NL1AS", &["NL0MSK"]);
         let actions = sessions.receive(cm70, &sabm, now);
+        assert!(
+            actions.is_empty(),
+            "other-radio copy must not reach the circuit: {actions:?}"
+        );
+        let actions = sessions.receive(lora, &sabm, now);
         assert!(
             actions.iter().any(|a| match a {
                 Action::Transmit { frame, .. } => ax25::parse_frame(frame).is_some_and(|f| {
@@ -2762,9 +2778,11 @@ mod via_connect_map_tests {
         assert_eq!(sessions.links[&1].config.port, lora);
         assert_eq!(sessions.links[&1].via, vec!["NL0MSK".to_string()]);
 
-        // Digipeated UA arrives on the other radio; circuit stays on Lora.
+        // A digipeated UA heard on another radio does not complete this circuit.
         let ua = ax25::build_ua_via("NL6MSK", "NL1AS", true, &["NL0MSK"]);
         let actions = sessions.receive(cm70, &ua, now);
+        assert!(actions.is_empty());
+        let actions = sessions.receive(lora, &ua, now);
         match connected(&actions) {
             Some(SessionEvent::Connected {
                 channel: 1,

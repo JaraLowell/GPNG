@@ -1354,6 +1354,119 @@ mod channel_map {
     const INET: u8 = crate::tnc::mqtt::MQTT_PORT;
 
     #[tokio::test]
+    async fn single_kiss_and_tfpcx_accept_direct_connect_and_data() {
+        for switch in [false, true] {
+            for outgoing in [false, true] {
+                let port = if switch { 7 } else { 0 };
+                let mut cfg = TncConfig::default();
+                cfg.protocol = if switch { "tfpcx" } else { "kiss" }.into();
+                if switch {
+                    cfg.links = vec![crate::config::TncLink {
+                        protocol: "kiss".into(),
+                        ports: vec![3, 7],
+                        serial_port: "COM1".into(),
+                        ..Default::default()
+                    }];
+                    cfg.validated_links().unwrap();
+                }
+                let (commands, command_rx) = tokio::sync::mpsc::channel(32);
+                let (events, mut event_rx) = tokio::sync::mpsc::channel(32);
+                let (driver_commands, mut driver_rx) = tokio::sync::mpsc::channel(32);
+                let (driver_events, driver_event_rx) = tokio::sync::mpsc::channel(32);
+                let task = tokio::spawn(super::run(
+                    cfg,
+                    command_rx,
+                    events,
+                    driver_commands,
+                    driver_event_rx,
+                    super::SabmDedup::default(),
+                ));
+                commands
+                    .send(super::TncCommand::Session(SessionCommand::Configure(vec![
+                        ChannelConfig {
+                            channel: 1,
+                            port,
+                            local: "NL0MSK".into(),
+                            elsewhere: false,
+                            peer: None,
+                        },
+                    ])))
+                    .await
+                    .unwrap();
+                commands.send(super::TncCommand::QueryTiming).await.unwrap();
+                assert!(matches!(driver_rx.recv().await, Some(super::TncCommand::QueryTiming)));
+
+                if outgoing {
+                    commands
+                        .send(super::TncCommand::Session(SessionCommand::Connect {
+                            channel: 1,
+                            port,
+                            local: "NL0MSK".into(),
+                            remote: "NL1AS".into(),
+                            via: Vec::new(),
+                        }))
+                        .await
+                        .unwrap();
+                    let sent = driver_rx.recv().await.unwrap();
+                    assert!(matches!(sent, super::TncCommand::HostFrame { channel, ref data }
+                        if channel == port && ax25::parse_frame(data).unwrap().kind == ax25::Ax25FrameType::Sabm));
+                }
+                let handshake = if outgoing {
+                    ax25::build_ua("NL0MSK", "NL1AS", true)
+                } else {
+                    ax25::build_sabm("NL0MSK", "NL1AS")
+                };
+                driver_events
+                    .send(TncEvent::HostFrame {
+                        channel: port,
+                        code: HostCode::Data,
+                        payload: handshake,
+                    })
+                    .await
+                    .unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        if matches!(event_rx.recv().await, Some(TncEvent::Session(SessionEvent::Connected {
+                            channel: 1, port: received, ..
+                        })) if received == port) {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("direct handshake failed: switch={switch}, outgoing={outgoing}"));
+                if !outgoing {
+                    let sent = driver_rx.recv().await.unwrap();
+                    assert!(matches!(sent, super::TncCommand::HostFrame { channel, ref data }
+                        if channel == port && ax25::parse_frame(data).unwrap().kind == ax25::Ax25FrameType::Ua));
+                }
+                driver_events
+                    .send(TncEvent::HostFrame {
+                        channel: port,
+                        code: HostCode::Data,
+                        payload: ax25::build_i("NL0MSK", "NL1AS", 0, 0, false, b"hello"),
+                    })
+                    .await
+                    .unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        if matches!(event_rx.recv().await, Some(TncEvent::Session(SessionEvent::Data {
+                            channel: 1, ref data, ..
+                        })) if data == b"hello") {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("incoming data failed: switch={switch}, outgoing={outgoing}"));
+                drop(commands);
+                drop(driver_events);
+                task.await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn via_frame_waits_for_transport_routing_instead_of_immediate_radio_tx() {
         let mut cfg = TncConfig::default();
         cfg.protocol = "kiss".into();

@@ -279,14 +279,11 @@ fn send_kiss(
     let Some(frame) = ax25::parse_frame(data) else {
         return send_on_logical(tnc, plugins, events, channel, data.to_vec());
     };
-    // Our own circuit's I/UA/DISC stay on the radio the session named. Digipeated
+    // Our own circuit's frames stay on the radio the session named. Digipeated
     // forwards (any H bit already set) must not: the inbound port is the wrong
     // outbound radio when the next hop lives on another TFPCX modem
     // (Lora → via us → 70cm, then UA/I back the other way).
-    if stays_on_circuit(frame.kind)
-        && kiss_ports.contains(&channel)
-        && !digipeater_forward(&frame)
-    {
+    if stays_on_circuit(frame.kind) && !digipeater_forward(&frame) {
         return send_on_logical(tnc, plugins, events, channel, data.to_vec());
     }
     // The connect window named this radio. It wins over the port we last
@@ -331,12 +328,12 @@ fn send_kiss(
     fan_out_groups(tnc, plugins, events, stagger, groups, data)
 }
 
-/// Frames of a circuit that is already on one radio. Not SABM (the probe
-/// may still try every radio) and not UI.
+/// Connected-mode frames, including the initial SABM; UI remains routable.
 fn stays_on_circuit(kind: ax25::Ax25FrameType) -> bool {
     matches!(
         kind,
-        ax25::Ax25FrameType::Info
+        ax25::Ax25FrameType::Sabm
+            | ax25::Ax25FrameType::Info
             | ax25::Ax25FrameType::Rr
             | ax25::Ax25FrameType::Rnr
             | ax25::Ax25FrameType::Rej
@@ -368,6 +365,17 @@ fn send_broadcast(
     if ports.is_empty() {
         let _ = events.blocking_send(TncEvent::Warning("beacon has no KISS port".into()));
         return Ok(());
+    }
+    for port in ports {
+        if !plugins
+            .iter()
+            .any(|plugin| !plugin.wa8ded && plugin.ports.contains(port))
+        {
+            let name = crate::tnc::radio_name(tnc, *port);
+            let _ = events.blocking_send(TncEvent::Warning(format!(
+                "{name} is not on a KISS link"
+            )));
+        }
     }
     let groups = ports_by_modem(plugins, ports);
     fan_out_groups(tnc, plugins, events, stagger, groups, data)
@@ -727,11 +735,130 @@ fn link_status(tnc: &TncConfig, slot: usize, link: &TncLink) -> String {
 
 #[cfg(test)]
 mod digipeat_route_tests {
-    use super::{digipeater_forward, send_kiss, stays_on_circuit, Plugin, Stagger};
+    use super::{digipeater_forward, dispatch, lift, send_kiss, stays_on_circuit, Plugin, Stagger};
     use crate::config::TncConfig;
     use crate::tnc::ax25::{self, Ax25FrameType};
     use crate::tnc::known_hosts::{KnownHosts, Route};
+    use crate::tnc::TncCommand;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn incoming_kiss_port_is_lifted_to_its_logical_radio() {
+        let (commands, _command_rx) = mpsc::channel(8);
+        let plugin = Plugin {
+            wa8ded: false,
+            ports: vec![3, 7],
+            commands,
+        };
+        let (events, mut rx) = mpsc::channel(8);
+        let mut hosts = KnownHosts::load(
+            std::env::temp_dir().join(format!(
+                "gpng-rx-port-{}-{}.txt",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )),
+            &[],
+        );
+        let frame = ax25::build_sabm("NL0MSK", "NL1AS");
+        lift(
+            0,
+            &plugin,
+            &mut hosts,
+            &events,
+            crate::tnc::TncEvent::HostFrame {
+                channel: 1,
+                code: crate::tnc::HostCode::Data,
+                payload: frame.clone(),
+            },
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::tnc::TncEvent::HostFrame {
+                channel: 7,
+                code: crate::tnc::HostCode::Data,
+                payload,
+            }) if payload == frame
+        ));
+    }
+
+    #[test]
+    fn local_connect_uses_selected_radio_even_when_other_radio_heard_peer_or_via() {
+        let mut hosts = KnownHosts::load(
+            std::env::temp_dir().join(format!(
+                "gpng-selected-connect-{}-{}.txt",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )),
+            &["LOCAL".into()],
+        );
+        let (first_tx, mut first_rx) = mpsc::channel(8);
+        let (second_tx, mut second_rx) = mpsc::channel(8);
+        let (events, mut event_rx) = mpsc::channel(8);
+        let plugins = [
+            Plugin {
+                wa8ded: false,
+                ports: vec![1],
+                commands: first_tx,
+            },
+            Plugin {
+                wa8ded: false,
+                ports: vec![2],
+                commands: second_tx,
+            },
+        ];
+        let mut stagger = Stagger::new();
+        let frames = [
+            ax25::build_sabm("DEST", "LOCAL"),
+            ax25::build_sabm_via("DEST", "LOCAL", &["DIGI"]),
+        ];
+        for known in [false, true] {
+            if known {
+                hosts.remember("DEST", 2);
+                hosts.remember("DIGI", 2);
+                hosts.pin("LOCAL", "DEST", Some(2));
+            }
+            for frame in &frames {
+                send_kiss(
+                    &TncConfig::default(),
+                    &plugins,
+                    &[1, 2],
+                    &mut hosts,
+                    &events,
+                    &mut stagger,
+                    1,
+                    frame,
+                )
+                .unwrap();
+                assert!(matches!(
+                    first_rx.try_recv(),
+                    Ok(TncCommand::HostFrame { channel: 0, ref data }) if data == frame
+                ));
+                assert!(second_rx.try_recv().is_err());
+                assert!(stagger.held.is_empty());
+            }
+            let frame = ax25::build_sabm("DEST", "LOCAL");
+            send_kiss(
+                &TncConfig::default(),
+                &plugins,
+                &[1, 2],
+                &mut hosts,
+                &events,
+                &mut stagger,
+                3,
+                &frame,
+            )
+            .unwrap();
+            assert!(first_rx.try_recv().is_err());
+            assert!(second_rx.try_recv().is_err());
+            assert!(matches!(event_rx.try_recv(), Ok(crate::tnc::TncEvent::Warning(_))));
+        }
+    }
 
     #[test]
     fn forwarded_probe_does_not_move_previous_hop_to_destination_radio() {
@@ -811,6 +938,78 @@ mod digipeat_route_tests {
             ..clear
         };
         assert!(digipeater_forward(&forwarded));
+    }
+
+    #[test]
+    fn explicitly_selected_return_port_bypasses_heard_station_routing() {
+        let mut hosts = KnownHosts::load(
+            std::env::temp_dir().join(format!(
+                "gpng-via-fixed-port-{}-{}.txt",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )),
+            &["DIGI".into()],
+        );
+        hosts.remember("ORIGIN", 2);
+        let (first_tx, mut first_rx) = mpsc::channel(8);
+        let (second_tx, mut second_rx) = mpsc::channel(8);
+        let (events, _event_rx) = mpsc::channel(8);
+        let plugins = [
+            Plugin {
+                wa8ded: false,
+                ports: vec![1],
+                commands: first_tx,
+            },
+            Plugin {
+                wa8ded: false,
+                ports: vec![2],
+                commands: second_tx,
+            },
+        ];
+        let reply = ax25::build_ua_via_complete("ORIGIN", "DEST", true, &["DIGI"]);
+        dispatch(
+            &TncConfig::default(),
+            &plugins,
+            &[1, 2],
+            &mut hosts,
+            &events,
+            &mut Stagger::new(),
+            TncCommand::KissBroadcast {
+                ports: vec![1],
+                data: reply.clone(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            first_rx.try_recv(),
+            Ok(TncCommand::HostFrame { channel: 0, data }) if data == reply
+        ));
+        assert!(second_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn unavailable_selected_port_warns_without_rerouting() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let (events, mut event_rx) = mpsc::channel(8);
+        let plugins = [Plugin {
+            wa8ded: false,
+            ports: vec![2],
+            commands: tx,
+        }];
+        super::send_broadcast(
+            &TncConfig::default(),
+            &plugins,
+            &events,
+            &mut Stagger::new(),
+            &[1],
+            &ax25::build_ua_via_complete("ORIGIN", "DEST", true, &["DIGI"]),
+        )
+        .unwrap();
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(event_rx.try_recv(), Ok(crate::tnc::TncEvent::Warning(_))));
     }
 
     #[test]
