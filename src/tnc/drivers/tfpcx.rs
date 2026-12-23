@@ -215,14 +215,7 @@ fn dispatch(
         }
         TncCommand::HostFrame { channel, data } => {
             send_kiss(
-                tnc,
-                plugins,
-                kiss_ports,
-                hosts,
-                events,
-                stagger,
-                channel,
-                &data,
+                tnc, plugins, kiss_ports, hosts, events, stagger, channel, &data,
             )?;
         }
         TncCommand::KissBroadcast { ports, data } => {
@@ -372,9 +365,8 @@ fn send_broadcast(
             .any(|plugin| !plugin.wa8ded && plugin.ports.contains(port))
         {
             let name = crate::tnc::radio_name(tnc, *port);
-            let _ = events.blocking_send(TncEvent::Warning(format!(
-                "{name} is not on a KISS link"
-            )));
+            let _ =
+                events.blocking_send(TncEvent::Warning(format!("{name} is not on a KISS link")));
         }
     }
     let groups = ports_by_modem(plugins, ports);
@@ -537,9 +529,7 @@ fn send_on_logical(
         .find(|plugin| !plugin.wa8ded && plugin.ports.contains(&logical))
     else {
         let name = crate::tnc::radio_name(tnc, logical);
-        let _ = events.blocking_send(TncEvent::Warning(format!(
-            "{name} is not on a KISS link"
-        )));
+        let _ = events.blocking_send(TncEvent::Warning(format!("{name} is not on a KISS link")));
         return Ok(());
     };
     let Some(wire) = known_hosts::wire_port(&plugin.ports, logical) else {
@@ -856,7 +846,10 @@ mod digipeat_route_tests {
             .unwrap();
             assert!(first_rx.try_recv().is_err());
             assert!(second_rx.try_recv().is_err());
-            assert!(matches!(event_rx.try_recv(), Ok(crate::tnc::TncEvent::Warning(_))));
+            assert!(matches!(
+                event_rx.try_recv(),
+                Ok(crate::tnc::TncEvent::Warning(_))
+            ));
         }
     }
 
@@ -1009,7 +1002,10 @@ mod digipeat_route_tests {
         )
         .unwrap();
         assert!(rx.try_recv().is_err());
-        assert!(matches!(event_rx.try_recv(), Ok(crate::tnc::TncEvent::Warning(_))));
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(crate::tnc::TncEvent::Warning(_))
+        ));
     }
 
     #[test]
@@ -1040,4 +1036,3 @@ mod digipeat_route_tests {
         let _ = std::fs::remove_file(&path);
     }
 }
-

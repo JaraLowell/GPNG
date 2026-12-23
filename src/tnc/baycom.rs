@@ -440,4 +440,3 @@ fn flag_count(duration: Duration) -> usize {
     // Settings cap durations at 60s, so this also fits a 32-bit usize.
     ((duration.as_nanos() * u128::from(BIT_RATE) + 7_999_999_999) / 8_000_000_000).max(1) as usize
 }
-

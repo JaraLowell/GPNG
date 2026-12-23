@@ -986,9 +986,7 @@ impl KissSessions {
     fn reserved_ssids(&self, port: u8, pool: &str) -> Vec<u8> {
         self.configs
             .values()
-            .filter(|config| {
-                !config.elsewhere && (self.any_kiss_port || config.port == port)
-            })
+            .filter(|config| !config.elsewhere && (self.any_kiss_port || config.port == port))
             .filter_map(|config| {
                 if config.local.eq_ignore_ascii_case(pool) {
                     return None;
@@ -1259,7 +1257,9 @@ impl KissSessions {
             return out;
         };
         let Some(link) = self.links.get_mut(&ch) else {
-            out.push(Action::Warning(format!("missing link ch{ch} for matched frame")));
+            out.push(Action::Warning(format!(
+                "missing link ch{ch} for matched frame"
+            )));
             return out;
         };
         if link.local_peer.is_some() {
@@ -1307,8 +1307,20 @@ impl KissSessions {
             return out;
         }
         if frame.kind == Ax25FrameType::Other {
-            link.frmr(frame.control, true, false, false, false, frame.command, &mut out);
-            link.recover(now, "unimplemented or invalid AX.25 control field", &mut out);
+            link.frmr(
+                frame.control,
+                true,
+                false,
+                false,
+                false,
+                frame.command,
+                &mut out,
+            );
+            link.recover(
+                now,
+                "unimplemented or invalid AX.25 control field",
+                &mut out,
+            );
             return out;
         }
         if !matches!(
@@ -1319,12 +1331,28 @@ impl KissSessions {
             return out;
         }
         if frame.info.len() > 256 {
-            link.frmr(frame.control, false, false, true, false, frame.command, &mut out);
+            link.frmr(
+                frame.control,
+                false,
+                false,
+                true,
+                false,
+                frame.command,
+                &mut out,
+            );
             link.recover(now, "AX.25 information exceeds the receive limit", &mut out);
             return out;
         }
         if !link.acknowledge(frame.nr, &mut out) {
-            link.frmr(frame.control, false, false, false, true, frame.command, &mut out);
+            link.frmr(
+                frame.control,
+                false,
+                false,
+                false,
+                true,
+                frame.command,
+                &mut out,
+            );
             link.recover(now, "invalid acknowledgement sequence", &mut out);
             return out;
         }
@@ -1382,7 +1410,15 @@ impl KissSessions {
                     ax25::RecvRej::Resend if !link.busy => link.retransmit(now, &mut out),
                     ax25::RecvRej::Ack => {}
                     ax25::RecvRej::Reset { .. } => {
-                        link.frmr(frame.control, false, false, false, true, frame.command, &mut out);
+                        link.frmr(
+                            frame.control,
+                            false,
+                            false,
+                            false,
+                            true,
+                            frame.command,
+                            &mut out,
+                        );
                         link.recover(now, "REJ N(R) outside the send window", &mut out);
                     }
                     ax25::RecvRej::Resend => {}
@@ -1408,11 +1444,7 @@ impl KissSessions {
         let busy: Vec<u8> = self.links.keys().copied().collect();
         let taken = |channel: u8| busy.contains(&channel);
         let on_port = |c: &&ChannelConfig| self.any_kiss_port || c.port == port;
-        if let Some(config) = steer(
-            self.configs.values().filter(on_port),
-            &taken,
-            local,
-        ) {
+        if let Some(config) = steer(self.configs.values().filter(on_port), &taken, local) {
             let mut config = config.clone();
             config.port = port;
             config.elsewhere = false;
@@ -1420,19 +1452,22 @@ impl KissSessions {
         }
         // Exact identity is busy or absent: take the lowest free pool slot.
         let base = crate::cipher::base_call(local);
-        self.configs.values().find(|c| {
-            on_port(&c)
-                && !c.elsewhere
-                && !taken(c.channel)
-                && crate::cipher::base_call(&c.local).eq_ignore_ascii_case(&base)
-        }).map(|config| {
-            let mut config = config.clone();
-            config.port = port;
-            config.elsewhere = false;
-            // Answer from the requested pool name (SSID bump applied by caller).
-            config.local = local.to_string();
-            config
-        })
+        self.configs
+            .values()
+            .find(|c| {
+                on_port(&c)
+                    && !c.elsewhere
+                    && !taken(c.channel)
+                    && crate::cipher::base_call(&c.local).eq_ignore_ascii_case(&base)
+            })
+            .map(|config| {
+                let mut config = config.clone();
+                config.port = port;
+                config.elsewhere = false;
+                // Answer from the requested pool name (SSID bump applied by caller).
+                config.local = local.to_string();
+                config
+            })
     }
 
     pub fn tick(&mut self, now: Instant) -> Vec<Action> {
@@ -1502,9 +1537,10 @@ impl KissSessions {
             self.transmitted(port, payload, now);
             return;
         }
-        let mut matches = self.links.values().filter(|link| {
-            link.config.local == frame.src && link.remote == frame.dest
-        });
+        let mut matches = self
+            .links
+            .values()
+            .filter(|link| link.config.local == frame.src && link.remote == frame.dest);
         if let Some(link) = matches.next() {
             let link_port = link.config.port;
             if matches.next().is_none() {
@@ -1953,39 +1989,53 @@ mod port_tests {
         let now = Instant::now();
         let cb = 1;
         let lora = 3;
-        assert!(sessions.command(SessionCommand::Configure(vec![
-            ChannelConfig {
-                channel: 1,
-                port: cb,
-                local: "NL6MSK".into(),
-                elsewhere: false,
-                peer: None,
-            },
-            ChannelConfig {
-                channel: 2,
-                port: lora,
-                local: "NL6MSK".into(),
-                elsewhere: false,
-                peer: None,
-            },
-        ]), now).is_empty());
+        assert!(sessions
+            .command(
+                SessionCommand::Configure(vec![
+                    ChannelConfig {
+                        channel: 1,
+                        port: cb,
+                        local: "NL6MSK".into(),
+                        elsewhere: false,
+                        peer: None,
+                    },
+                    ChannelConfig {
+                        channel: 2,
+                        port: lora,
+                        local: "NL6MSK".into(),
+                        elsewhere: false,
+                        peer: None,
+                    },
+                ]),
+                now
+            )
+            .is_empty());
         assert_eq!(
             connected_port(&sessions.receive(cb, &ax25::build_sabm("NL6MSK", "NL1WNB"), now)),
             Some(cb)
         );
-        let actions = sessions.command(SessionCommand::Connect {
-            channel: 2,
-            port: lora,
-            local: "NL6MSK".into(),
-            remote: "NL1WNB".into(),
-            via: Vec::new(),
-        }, now);
-        let sabm = actions.iter().find_map(|action| match action {
-            Action::Transmit { frame, .. } => Some(frame.clone()),
-            _ => None,
-        }).expect("LoRa SABM");
+        let actions = sessions.command(
+            SessionCommand::Connect {
+                channel: 2,
+                port: lora,
+                local: "NL6MSK".into(),
+                remote: "NL1WNB".into(),
+                via: Vec::new(),
+            },
+            now,
+        );
+        let sabm = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Transmit { frame, .. } => Some(frame.clone()),
+                _ => None,
+            })
+            .expect("LoRa SABM");
         sessions.credit_transmit(2, &sabm, now);
-        assert!(sessions.links[&2].awaiting_write, "ambiguous probe must not credit either link");
+        assert!(
+            sessions.links[&2].awaiting_write,
+            "ambiguous probe must not credit either link"
+        );
         sessions.credit_transmit(lora, &sabm, now);
         assert!(!sessions.links[&2].awaiting_write);
         assert!(sessions.tick(now + Duration::from_secs(5)).iter().any(|action| {
@@ -2425,10 +2475,13 @@ mod port_tests {
         )));
         let info = ax25::build_i_via("NL6MSK", "NL1AS", 0, 0, false, b"hello", &["NL0MSK"]);
         assert!(sessions.receive(cm70, &info, now).is_empty());
-        assert!(sessions.receive(lora, &info, now).iter().any(|action| matches!(
-            action,
-            Action::Event(SessionEvent::Data { channel: 1, data, .. }) if data == b"hello"
-        )));
+        assert!(sessions
+            .receive(lora, &info, now)
+            .iter()
+            .any(|action| matches!(
+                action,
+                Action::Event(SessionEvent::Data { channel: 1, data, .. }) if data == b"hello"
+            )));
     }
 
     /// A peer SABM via our call on another radio must not reach the live circuit.
@@ -2953,7 +3006,8 @@ mod via_connect_map_tests {
             now,
         );
         assert!(
-            err.iter().any(|a| matches!(a, Action::Event(SessionEvent::Error { .. }))),
+            err.iter()
+                .any(|a| matches!(a, Action::Event(SessionEvent::Error { .. }))),
             "busy GUI channel must fail: {err:?}"
         );
         assert_eq!(sessions.links[&1].remote, "NL1AS");
@@ -3076,10 +3130,9 @@ mod via_connect_map_tests {
             &ax25::build_i("NL0MSK", "NL1AS", 0, 0, false, b"hi"),
             now,
         );
-        assert!(info.iter().any(|a| matches!(
-            a,
-            Action::Event(SessionEvent::Data { channel: 1, .. })
-        )));
+        assert!(info
+            .iter()
+            .any(|a| matches!(a, Action::Event(SessionEvent::Data { channel: 1, .. }))));
         assert!(info.iter().any(|a| match a {
             Action::Transmit { frame, .. } => {
                 ax25::parse_frame(frame).is_some_and(|f| f.kind == Ax25FrameType::Rnr)
@@ -3127,9 +3180,8 @@ mod via_connect_map_tests {
             kinds.contains(&Ax25FrameType::Sabm),
             "expected recover SABM: {kinds:?}"
         );
-        assert!(actions.iter().any(|a| matches!(
-            a,
-            Action::Event(SessionEvent::Reset { channel: 1, .. })
-        )));
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, Action::Event(SessionEvent::Reset { channel: 1, .. }))));
     }
 }

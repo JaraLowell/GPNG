@@ -1090,7 +1090,6 @@ mod tests {
         let parsed = ax25::parse_frame(&radio).unwrap();
         assert_eq!(parsed.repeated, [true, true, false]);
         assert_eq!(parsed.next_hop(), "NL2DIG");
-
     }
 
     #[test]
@@ -1135,9 +1134,15 @@ mod tests {
         );
         assert!(configured.is_empty());
         assert!(sessions.receive(MQTT_PORT, &other, now).is_empty());
-        assert!(sessions.receive(MQTT_PORT, &addressed, now).iter().any(|action| {
-            matches!(action, Action::Event(SessionEvent::Connected { channel: 1, .. }))
-        }));
+        assert!(sessions
+            .receive(MQTT_PORT, &addressed, now)
+            .iter()
+            .any(|action| {
+                matches!(
+                    action,
+                    Action::Event(SessionEvent::Connected { channel: 1, .. })
+                )
+            }));
     }
 
     #[test]
@@ -1173,7 +1178,8 @@ mod tests {
 
     #[test]
     fn incoming_presence_obeys_network_and_local_scope() {
-        let (client, _eventloop) = AsyncClient::new(MqttOptions::new("test", "localhost", 1883), 10);
+        let (client, _eventloop) =
+            AsyncClient::new(MqttOptions::new("test", "localhost", 1883), 10);
         let (events, mut rx) = mpsc::channel(10);
         let mut sessions = KissSessions::new(Settings::default());
         let mut stations = BTreeMap::new();
@@ -1215,7 +1221,8 @@ mod tests {
 
     #[test]
     fn changed_callsign_and_reconnect_are_reported_without_waiting_for_throttle() {
-        let (client, _eventloop) = AsyncClient::new(MqttOptions::new("test", "localhost", 1883), 10);
+        let (client, _eventloop) =
+            AsyncClient::new(MqttOptions::new("test", "localhost", 1883), 10);
         let (events, mut rx) = mpsc::channel(20);
         let mut sessions = KissSessions::new(Settings::default());
         let mut stations = BTreeMap::new();

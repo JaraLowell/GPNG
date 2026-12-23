@@ -56,8 +56,8 @@ use crate::remote::mail::{self, MailAsk};
 use crate::remote::userdir;
 use crate::tnc::ax25::{self, Ax25Frame, Ax25FrameType};
 use crate::tnc::mqtt::{
-    self, relay_toward_radio, topic_call, InetFail, MqttCmd, MqttEvt, MqttPhase,
-    MQTT_NAME, MQTT_PORT,
+    self, relay_toward_radio, topic_call, InetFail, MqttCmd, MqttEvt, MqttPhase, MQTT_NAME,
+    MQTT_PORT,
 };
 use crate::tnc::{
     apply_configured_paclen, detect_serial_ports, kiss_param_lines, kiss_payload_len,
@@ -81,8 +81,8 @@ use super::editor::{
     show_channel_text, GpEditor,
 };
 use super::icons::{
-    icon_file_label, list_icon_files, resolve_icon_path, toolbar_fitted,
-    IconEdit, IconLibrary, ICON_HEIGHT, ICON_SLOT_LABELS, ICON_WIDTH, VGA16_RGB,
+    icon_file_label, list_icon_files, resolve_icon_path, toolbar_fitted, IconEdit, IconLibrary,
+    ICON_HEIGHT, ICON_SLOT_LABELS, ICON_WIDTH, VGA16_RGB,
 };
 use super::layout::ActivePane;
 use super::map::{self, MapView};
@@ -96,6 +96,7 @@ use super::session::{
     Ax25UiFrame, SessionChrome,
 };
 use super::setup::{self, ColorSlot, EditBack, EditKind, Group, RowId, RowKind, View as SetupView};
+use super::subscribe;
 use super::theme::vga;
 
 const TYPED_HISTORY: usize = 10;
@@ -315,7 +316,7 @@ pub struct GpGuiApp {
     events: mpsc::Receiver<TncEvent>,
     cmd_tx: mpsc::Sender<TncCommand>,
     active: ActivePane,
-    /// Channel splitscreen. Off on Monitor, Spy, BBS-Menu, and Box-List.
+    /// Channel splitscreen. Off on Monitor, Spy, BBS-Menu, and Subscription.
     split_on: bool,
     /// Fraction of the QSO+monitor body given to the monitor (0.15..=0.75).
     split_lower: f32,
@@ -344,16 +345,21 @@ pub struct GpGuiApp {
     spy_auto_run: HashMap<String, u16>,
     /// BBS-Menu pad (`ActivePane::Check`).
     bbs_pad: TextPad,
-    /// DieBox-List pad (`ActivePane::List`).
-    box_pad: TextPad,
+    /// Subscription rooms (`ActivePane::List`). Each room is a UI destination.
+    sub_rooms: Vec<SubRoom>,
+    /// Selected subscription index.
+    sub_sel: usize,
+    /// ADD Sub dialog.
+    sub_add_open: bool,
+    sub_add_text: String,
+    /// Last own UI noted into a room, so a multi-radio listing is stored once.
+    sub_own_note: Option<(String, String, String, Instant)>,
+    /// Seen `{from, dest, payload}` rows and repeats still waiting to go out.
+    sub_store: subscribe::RepeatStore,
     bbs_rows: Vec<MailEntry>,
-    box_rows: Vec<MailEntry>,
     bbs_cursor: usize,
-    box_cursor: usize,
     bbs_pending: Vec<MailEntry>,
-    box_pending: Vec<MailEntry>,
     bbs_from: Option<u8>,
-    box_from: Option<u8>,
     bbs_sort_desc: bool,
     /// New DieBox list waiting for replace / append / interrupt.
     list_offer: Option<ListOffer>,
@@ -888,7 +894,7 @@ impl GpGuiApp {
         let ch_max = cfg.buffers.text_buffer.get(1).copied().unwrap_or(300) as usize;
         let spy_max = cfg.buffers.spy_buffer.max(1) as usize;
         let bbs_max = cfg.buffers.check_buffer.max(1) as usize;
-        let box_max = cfg.buffers.list_buffer.max(1) as usize;
+        let box_max = cfg.subscriptions.buffer.max(1) as usize;
         let mh_limit = cfg.buffers.mh_buffer.max(1) as usize;
         let log_dir = cfg.paths.log_dir.clone();
         let (mqtt_known, mqtt_known_readable) = Self::load_inet_known(&log_dir);
@@ -949,8 +955,9 @@ impl GpGuiApp {
 
         let mut bbs_pad = TextPad::new(bbs_max);
         bbs_pad.load_log(&padlog::bbs_path(&log_dir));
-        let mut box_pad = TextPad::new(box_max);
-        box_pad.load_log(&padlog::box_path(&log_dir));
+        let sub_rooms = load_sub_rooms(&cfg.subscriptions.rooms, &log_dir, box_max);
+        let mut sub_store = subscribe::RepeatStore::load(&log_dir);
+        sub_store.prune(subscribe::unix_now(), cfg.subscriptions.seen_secs());
 
         let slots = slot_cap as usize + 1;
         let console_bold = zoom_bold(cfg.session.zoom);
@@ -1074,21 +1081,22 @@ impl GpGuiApp {
             last_link_status: String::new(),
             last_error: String::new(),
             line_clip: String::new(),
-            compose: (0..slots).map(|_| ComposeSlot::default()).collect(),
+            compose: (0..=slots).map(|_| ComposeSlot::default()).collect(),
             pads,
             spy_pads,
             spy_auto_nnn: vec![None; 10],
             spy_auto_run: HashMap::new(),
             bbs_pad,
-            box_pad,
+            sub_rooms,
+            sub_sel: 0,
+            sub_add_open: false,
+            sub_add_text: String::new(),
+            sub_own_note: None,
+            sub_store,
             bbs_rows: Vec::new(),
-            box_rows: Vec::new(),
             bbs_cursor: 0,
-            box_cursor: 0,
             bbs_pending: Vec::new(),
-            box_pending: Vec::new(),
             bbs_from: None,
-            box_from: None,
             bbs_sort_desc: false,
             list_offer: None,
             autobin: None,
@@ -1386,7 +1394,19 @@ impl GpGuiApp {
                 Some((name, body))
             }
             ActivePane::Check => Some(("BBS.LOG".into(), self.bbs_pad.transcript_text())),
-            ActivePane::List => Some(("BOX.LOG".into(), self.box_pad.transcript_text())),
+            ActivePane::List => {
+                let dest = self
+                    .sub_rooms
+                    .get(self.sub_sel)
+                    .map(|room| room.dest.clone())
+                    .unwrap_or_else(|| "SUB".into());
+                let body = self
+                    .sub_rooms
+                    .get(self.sub_sel)
+                    .map(|room| room.pad.transcript_text())
+                    .unwrap_or_default();
+                Some((format!("{dest}.LOG"), body))
+            }
             ActivePane::Spy(n) => {
                 let call = transcript_call(self.spy_call(n));
                 let name = if call.is_empty() {
@@ -1787,6 +1807,15 @@ impl GpGuiApp {
                                     Some(frame.info_raw.as_slice()),
                                     Some(self.heard_text_port(channel)),
                                 );
+                                self.note_subscription_ui(
+                                    &frame.dest,
+                                    &frame.src,
+                                    &frame.info,
+                                    false,
+                                );
+                                if let Some(raw) = ax25::parse_frame(&payload) {
+                                    self.maybe_wide_relay(&raw);
+                                }
                                 (PadKind::Incoming, frame.display_line())
                             } else if text.chars().any(|c| c.is_ascii_graphic()) {
                                 spy_src = extract_heard_call(&text);
@@ -1827,6 +1856,9 @@ impl GpGuiApp {
                     let hide_monitor = idx == 0
                         && monitor_bytes
                         && !self.host_monitor_allowed(&monitor_rows, &line);
+                    if idx == 0 && monitor_bytes {
+                        self.note_subscription_monitor_rows(&monitor_rows);
+                    }
                     if !hide_monitor {
                         if let Some(src) = spy_src.as_deref() {
                             if monitor_rows.is_empty() {
@@ -1871,6 +1903,7 @@ impl GpGuiApp {
                         } else {
                             let parts = payload_lines(&line);
                             if idx == 0 {
+                                self.note_subscription_monitor_rows(&parts);
                                 self.note_heard_lines(&parts);
                                 for part in parts {
                                     self.push_mon_line(kind, stamp_monitor_fm(&part));
@@ -1907,6 +1940,9 @@ impl GpGuiApp {
             self.clear_channel_attention(n);
         }
         self.active = pane;
+        if matches!(pane, ActivePane::List) {
+            self.clear_selected_sub_unread();
+        }
         self.status = format!("active: {}", pane.label());
     }
 
@@ -2743,6 +2779,12 @@ impl GpGuiApp {
             }
         }
         if self.software_ax25() || !self.session.echo_for(SLOT_MONITOR) {
+            if matches!(self.active, ActivePane::List) && !self.software_ax25() {
+                if let Some(dest) = self.selected_sub_dest() {
+                    let src = self.effective_mycall(0);
+                    self.note_subscription_ui(&dest, &src, line, true);
+                }
+            }
             return;
         }
         self.list_host_transmit(line);
@@ -2771,9 +2813,17 @@ impl GpGuiApp {
                 .cloned()
                 .unwrap_or_default();
             (peer, via)
+        } else if matches!(self.active, ActivePane::List) {
+            let dest = self
+                .selected_sub_dest()
+                .unwrap_or_else(|| self.cfg.beacon.address.clone());
+            ax25::parse_unproto(&dest)
         } else {
             ax25::parse_unproto(&self.cfg.beacon.address)
         };
+        if peer.is_none() {
+            self.note_subscription_ui(&dest, &src, line, true);
+        }
         let header = if peer.is_some() {
             let via = if via.is_empty() {
                 String::new()
@@ -2916,6 +2966,9 @@ impl GpGuiApp {
             info.as_deref().unwrap_or(""),
             port,
         );
+        if frame.kind == Ax25FrameType::Ui {
+            self.note_subscription_ui(&frame.dest, &frame.src, info.as_deref().unwrap_or(""), true);
+        }
     }
 
     fn software_ax25(&self) -> bool {
@@ -3191,9 +3244,9 @@ impl GpGuiApp {
     /// so `inet` comes back as `iNET`.
     fn mheard_port_by_name(&self, args: &str) -> Option<u8> {
         let query = args.trim();
-        self.mheard_query_ports().into_iter().find(|port| {
-            mheard::port_query_matches(*port, &self.radio_face(*port), query)
-        })
+        self.mheard_query_ports()
+            .into_iter()
+            .find(|port| mheard::port_query_matches(*port, &self.radio_face(*port), query))
     }
 
     /// Radios a `//mh` port name can mean: configured links, iNET while it is
@@ -3240,7 +3293,10 @@ impl GpGuiApp {
             || self.mheard.entries.iter().any(|entry| {
                 entry.port == Some(MQTT_PORT)
                     || entry.radios.len() > 1
-                    || entry.radios.iter().any(|radio| radio.port == Some(MQTT_PORT))
+                    || entry
+                        .radios
+                        .iter()
+                        .any(|radio| radio.port == Some(MQTT_PORT))
             })
         {
             return true;
@@ -4539,6 +4595,9 @@ impl GpGuiApp {
                     ax25::unproto_to(&dest, &vias)
                 );
             }
+            ActivePane::List => {
+                self.send_subscription_bytes(info);
+            }
             _ => {
                 let (dest, vias) = ax25::parse_unproto(&self.cfg.beacon.address);
                 self.send_session_command(SessionCommand::Unproto {
@@ -4557,7 +4616,15 @@ impl GpGuiApp {
     /// List every decoded receive independently of endpoint delivery.
     fn kiss_show_transit(&mut self, frame: &Ax25Frame, payload: &[u8], port: u8) {
         if frame.kind == Ax25FrameType::Ui {
-            self.maybe_digipeat(frame, payload, port);
+            // WIDE frames are counted down and our call is inserted, whether
+            // or not the digipeater is on. Neither repeat sends a frame that
+            // already carries our call. With the digipeater on, UI frames
+            // that have no WIDE hop are repeated as well.
+            if ax25::has_wide_hop(frame) {
+                self.maybe_wide_relay(frame);
+            } else {
+                self.maybe_digipeat(frame, payload, port);
+            }
         }
         let info_mon =
             ax25::bytes_to_monitor_body(&frame.info, self.session.umlaut_for(SLOT_MONITOR));
@@ -4567,6 +4634,9 @@ impl GpGuiApp {
             Some(info_mon.as_str())
         };
         let info_text = decode_rx_text(&frame.info, self.session.umlaut_for(SLOT_MONITOR));
+        if frame.kind == Ax25FrameType::Ui {
+            self.note_subscription_ui(&frame.dest, &frame.src, &info_text, false);
+        }
         if !self.monitor_lists_frame(frame.kind, &frame.src, &frame.dest, &frame.via) {
             // Hidden UI frames never reach the monitor header, which is the
             // other place a packet is counted. Record them here, once.
@@ -4591,6 +4661,92 @@ impl GpGuiApp {
                 for line in ax25::monitor_payload_lines(text) {
                     self.feed_spy_pads(&frame.src, PadKind::Incoming, &line);
                 }
+            }
+        }
+    }
+
+    /// Repeat a UI frame whose next hop is our WIDE alias.
+    /// Any destination qualifies: we may not be in that room while another station is.
+    /// Returns true when this frame was handled here, including a duplicate
+    /// we already relayed and a path that already carries our call.
+    /// The Monitor still lists the frame either way.
+    fn maybe_wide_relay(&mut self, frame: &Ax25Frame) -> bool {
+        if frame.kind != Ax25FrameType::Ui || self.cfg.subscriptions.max_hops == 0 {
+            return false;
+        }
+        if self.path_has_our_call(frame) {
+            return true;
+        }
+        let dest = subscribe::normalize_dest(&frame.dest)
+            .unwrap_or_else(|| frame.dest.trim().to_ascii_uppercase());
+        let info = decode_rx_text(&frame.info, false);
+        let now = subscribe::unix_now();
+        if self
+            .sub_store
+            .already_relayed(&frame.src, &dest, &info, now)
+        {
+            return true;
+        }
+        let Some(raw) = ax25::digipeat_wide(
+            frame,
+            self.cfg.primary_mycall(),
+            self.cfg.subscriptions.wide as u8,
+            self.cfg.subscriptions.max_hops as u8,
+        ) else {
+            return false;
+        };
+        self.sub_store.note_relayed(&frame.src, &dest, &info, now);
+        self.save_sub_store();
+        self.send_subscription_raw(&raw, frame);
+        true
+    }
+
+    /// Our call is the source, or it is already a hop. That frame is not repeated.
+    fn path_has_our_call(&self, frame: &Ax25Frame) -> bool {
+        let ours = self.own_air_calls();
+        let ours_base = |call: &str| {
+            let base = crate::cipher::base_call(call.trim().trim_end_matches('*'));
+            !base.is_empty()
+                && ours
+                    .iter()
+                    .any(|mine| crate::cipher::base_call(mine) == base)
+        };
+        ours_base(&frame.src) || frame.via.iter().any(|hop| ours_base(hop))
+    }
+
+    /// Send an already built UI frame on every radio and on iNET.
+    fn send_subscription_raw(&mut self, raw: &[u8], frame: &Ax25Frame) {
+        let ports = self.cfg.tnc.kiss_beacon_ports();
+        if !ports.is_empty() {
+            let _ = self.cmd_tx.try_send(TncCommand::KissBroadcast {
+                ports,
+                data: raw.to_vec(),
+            });
+        }
+        if self.cfg.tnc.has_wa8ded() {
+            let mut command = format!("C {}", frame.dest);
+            let relayed = ax25::parse_frame(raw);
+            let vias = relayed
+                .as_ref()
+                .map(|built| built.via_labels())
+                .unwrap_or_else(|| frame.via_labels());
+            for hop in &vias {
+                command.push(' ');
+                command.push_str(hop.trim_end_matches('*'));
+            }
+            let _ = self.cmd_tx.try_send(TncCommand::HostFrame {
+                channel: 0,
+                data: command.into_bytes(),
+            });
+            let _ = self.send_session_command(SessionCommand::Send {
+                channel: 0,
+                data: frame.info.clone(),
+                id: None,
+            });
+        }
+        if self.mqtt_phase == MqttPhase::On {
+            if let Some(tx) = &self.mqtt_cmd {
+                let _ = tx.try_send(MqttCmd::Bridge(raw.to_vec()));
             }
         }
     }
@@ -4671,11 +4827,12 @@ impl GpGuiApp {
         self.finish_compose(true);
     }
 
-    /// Monitor = 0, channel *n* = *n*. Other panes have no compose slot.
+    /// Monitor = 0, channel *n* = *n*, Subscription = last slot.
     fn compose_slot_idx(&self) -> Option<usize> {
         match self.active {
             ActivePane::Monitor => Some(0),
             ActivePane::Channel(n) if (1..=self.channels).contains(&n) => Some(n as usize),
+            ActivePane::List => self.compose.len().checked_sub(1),
             _ => None,
         }
     }
@@ -4755,7 +4912,10 @@ impl GpGuiApp {
 
     fn dispatch_compose_line(&mut self, slot: usize, line: String, carriage_return: bool) {
         self.push_compose_history(slot, line.clone());
-        let channel_line = if matches!(self.active, ActivePane::Channel(_) | ActivePane::Monitor) {
+        let channel_line = if matches!(
+            self.active,
+            ActivePane::Channel(_) | ActivePane::Monitor | ActivePane::List
+        ) {
             expand_sgr_arrows(&line)
         } else {
             line.clone()
@@ -4790,12 +4950,12 @@ impl GpGuiApp {
         if !linked && self.mail_send_open(write_ch) && self.take_mail_line(write_ch, &line) {
             return;
         }
-        // Monitor text is sent as written. `//Help` there is not a command.
-        // A channel runs a command only when the line itself starts with `//`.
-        let on_monitor = matches!(self.active, ActivePane::Monitor);
+        // `//` commands run on a QSO channel only. Monitor and Subscription
+        // send the line as written, including `//Help`.
+        let on_channel = matches!(self.active, ActivePane::Channel(_));
         // Local test of a script: the next typed line is its input.
         // A second //RUN is refused. A linked channel sends typed text onward.
-        if !on_monitor && !linked && self.external_busy(write_ch) {
+        if on_channel && !linked && self.external_busy(write_ch) {
             if self.another_run(&line) {
                 self.warn_running(write_ch);
                 return;
@@ -4809,29 +4969,33 @@ impl GpGuiApp {
 
         // `M` lists frames on the monitor. KISS and TFPCX keep the packet
         // and only change this filter. WA8DED still sends `M` to the modem.
-        if self.take_monitor_command(&line) {
-            return;
-        }
-        if let Some(input) = MonitorFilter::parse_command(&line) {
-            if let MonitorInput::Set(args) = &input {
-                if let Ok(filter) = MonitorFilter::apply(&self.monitor_filter, args) {
-                    self.monitor_filter = filter;
-                    self.monitor_mode = self.monitor_filter.label();
-                    self.log_event(format!("monitor mode → {}", self.monitor_mode));
-                }
+        // Subscription chat sends `M` as text, same as any other line.
+        if !matches!(self.active, ActivePane::List) {
+            if self.take_monitor_command(&line) {
+                return;
             }
-            let _ = self.cmd_tx.try_send(TncCommand::HostFrame {
-                channel: 0,
-                data: line.trim().as_bytes().to_vec(),
-            });
-            return;
+            if let Some(input) = MonitorFilter::parse_command(&line) {
+                if let MonitorInput::Set(args) = &input {
+                    if let Ok(filter) = MonitorFilter::apply(&self.monitor_filter, args) {
+                        self.monitor_filter = filter;
+                        self.monitor_mode = self.monitor_filter.label();
+                        self.log_event(format!("monitor mode → {}", self.monitor_mode));
+                    }
+                }
+                let _ = self.cmd_tx.try_send(TncCommand::HostFrame {
+                    channel: 0,
+                    data: line.trim().as_bytes().to_vec(),
+                });
+                return;
+            }
         }
 
         // A linked channel: `//mh` and the rest go to the other station.
         // Running them here as well shows this station's answer (its own
         // heard list) and then the other station's answer on top.
         // A leading space is prose (` //Help`), on a channel and on the monitor.
-        if !on_monitor {
+        // Subscription never runs a `//` command, typed or received.
+        if on_channel {
             if let Some((action, args)) = parse_line(&line) {
                 if typed_runs_locally(linked, action) {
                     self.handle_remote(action, &args);
@@ -5248,6 +5412,12 @@ impl GpGuiApp {
             }
         }
         let on_monitor = matches!(self.active, ActivePane::Monitor);
+        if matches!(self.active, ActivePane::List) {
+            for chunk in chunks {
+                self.send_subscription_bytes(chunk.as_bytes());
+            }
+            return;
+        }
         for chunk in chunks {
             if self.software_ax25() {
                 self.send_kiss_text(&chunk);
@@ -5268,6 +5438,113 @@ impl GpGuiApp {
                 }
             }
         }
+    }
+
+    /// Subscription chat is a UI frame to the selected destination, on every
+    /// radio and on iNET while that link is up. Further copies wait in the
+    /// repeat queue and leave at `[subscriptions].interval_minutes`.
+    fn send_subscription_bytes(&mut self, info: &[u8]) {
+        let Some(room) = self.selected_sub_dest() else {
+            self.status = "Subscription — ADD Sub and select a destination".into();
+            return;
+        };
+        let my = self.mycall_for_active();
+        let (dest, vias) = ax25::parse_unproto(&room);
+        if self.transmit_subscription(&room, info) {
+            let text = String::from_utf8_lossy(info);
+            self.sub_store.queue_repeats(
+                &room,
+                &text,
+                self.cfg.subscriptions.repeats,
+                self.cfg.subscriptions.interval_minutes,
+                subscribe::unix_now(),
+            );
+            self.save_sub_store();
+            self.status = format!("UI {my} {}", ax25::unproto_to(&dest, &vias));
+        } else if self.status.is_empty()
+            || self.status.starts_with("UI ")
+            || self.status.starts_with("Subscription")
+        {
+            self.status = "Subscription — no radio or iNET is up".into();
+        }
+    }
+
+    /// One UI frame to `room`, on every radio and on iNET. `true` when something left.
+    fn transmit_subscription(&mut self, room: &str, info: &[u8]) -> bool {
+        let my = self.mycall_for_active();
+        let (dest, vias) = ax25::parse_unproto(room);
+        let mut sent = false;
+        let ports = self.cfg.tnc.kiss_beacon_ports();
+        if !ports.is_empty() {
+            sent |= self.send_session_command(SessionCommand::UnprotoBroadcast {
+                ports,
+                local: my.clone(),
+                remote: dest.clone(),
+                via: vias.clone(),
+                data: info.to_vec(),
+            });
+        }
+        if self.cfg.tnc.has_wa8ded() {
+            let mut command = format!("C {dest}");
+            for hop in &vias {
+                command.push(' ');
+                command.push_str(hop);
+            }
+            let _ = self.cmd_tx.try_send(TncCommand::HostFrame {
+                channel: 0,
+                data: command.into_bytes(),
+            });
+            sent |= self.send_session_command(SessionCommand::Send {
+                channel: 0,
+                data: info.to_vec(),
+                id: None,
+            });
+        }
+        if self.mqtt_phase == MqttPhase::On && self.mqtt_cmd.is_some() {
+            self.send_monitor_inet(&my, &dest, &vias, info);
+            sent = true;
+        }
+        sent
+    }
+
+    fn save_sub_store(&self) {
+        self.sub_store.save(&self.cfg.paths.log_dir);
+    }
+
+    /// Send queued Subscription repeats whose interval has elapsed.
+    fn poll_subscription_repeats(&mut self) {
+        let now = subscribe::unix_now();
+        self.sub_store
+            .prune(now, self.cfg.subscriptions.seen_secs());
+        if self.sub_store.repeats.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.sub_store.repeats);
+        if pending.iter().all(|entry| entry.due > now) {
+            self.sub_store.repeats = pending;
+            return;
+        }
+        let gap = u64::from(self.cfg.subscriptions.interval_minutes.max(1)) * 60;
+        let mut keep = Vec::new();
+        for mut entry in pending {
+            if entry.due > now {
+                keep.push(entry);
+                continue;
+            }
+            if self.transmit_subscription(&entry.dest, entry.payload.as_bytes()) {
+                entry.left = entry.left.saturating_sub(1);
+                if entry.left > 0 {
+                    entry.due = now.saturating_add(gap);
+                    keep.push(entry);
+                }
+            } else {
+                // Radio or iNET was down. Try again shortly.
+                entry.due = now.saturating_add(5);
+                keep.push(entry);
+            }
+        }
+        self.sub_store.repeats = keep;
+        self.save_sub_store();
     }
 
     /// Monitor UI also leaves on iNET while that radio is up.
@@ -6578,11 +6855,19 @@ impl GpGuiApp {
                 self.session.umlaut_for(SLOT_BBS),
                 font,
             ),
-            ActivePane::List => self.box_pad.layout_job_channel_links(
-                columns,
-                self.session.umlaut_for(SLOT_LIST),
-                font,
-            ),
+            ActivePane::List => self
+                .sub_rooms
+                .get(self.sub_sel)
+                .map(|room| {
+                    room.pad.layout_job_subscription_links(
+                        columns,
+                        self.monitor_fg,
+                        self.monitor_inv,
+                        self.session.umlaut_for(SLOT_LIST),
+                        font,
+                    )
+                })
+                .unwrap_or_default(),
             ActivePane::Channel(n) => self
                 .pads
                 .get(n as usize)
@@ -6600,7 +6885,7 @@ impl GpGuiApp {
         }
     }
 
-    /// Monospace point size for Monitor, channel, BBS-Menu, and Box-List.
+    /// Monospace point size for Monitor, channel, BBS-Menu, and Subscription.
     fn pad_font_px(&self) -> f32 {
         padlog::pad_font_px(self.cfg.session.pad_font_size)
     }
@@ -6647,6 +6932,7 @@ impl GpGuiApp {
             || self.show_name_dialog
             || self.show_mheard_spy_confirm
             || self.show_mheard_delete
+            || self.sub_add_open
             || self
                 .autobin
                 .as_ref()
@@ -6660,6 +6946,7 @@ impl GpGuiApp {
             || self.show_tnc
             || self.find_open
             || self.list_offer.is_some()
+            || self.sub_add_open
             || self.show_connect_names
             || self.show_radio_gate
     }
@@ -6951,7 +7238,11 @@ impl GpGuiApp {
             RowId::ChanBuffer => self.cfg.buffers.channel_lines().to_string(),
             RowId::SpyBuffer => self.cfg.buffers.spy_buffer.to_string(),
             RowId::CheckBuffer => self.cfg.buffers.check_buffer.to_string(),
-            RowId::ListBuffer => self.cfg.buffers.list_buffer.to_string(),
+            RowId::ListBuffer => self.cfg.subscriptions.buffer.to_string(),
+            RowId::SubRepeats => self.cfg.subscriptions.repeats.to_string(),
+            RowId::SubInterval => format!("{} min", self.cfg.subscriptions.interval_minutes),
+            RowId::SubWide => format!("WIDE{}", self.cfg.subscriptions.wide),
+            RowId::SubHops => self.cfg.subscriptions.max_hops.to_string(),
             RowId::MhStations => self.cfg.buffers.mh_buffer.to_string(),
             RowId::AutoSave => on_off(self.session.seven_plus_lit(pane)).into(),
             RowId::WordWrap => s.editor_wrap.to_string(),
@@ -7101,8 +7392,27 @@ impl GpGuiApp {
                 self.apply_buffer_caps();
             }
             RowId::ListBuffer => {
-                self.cfg.buffers.list_buffer = step_buffer(self.cfg.buffers.list_buffer, step);
+                self.cfg.subscriptions.buffer = step_buffer(self.cfg.subscriptions.buffer, step);
                 self.apply_buffer_caps();
+            }
+            RowId::SubRepeats => {
+                let n = self.cfg.subscriptions.repeats as i32 + step;
+                self.cfg.subscriptions.repeats = n.clamp(1, 9) as u32;
+            }
+            RowId::SubInterval => {
+                let n = self.cfg.subscriptions.interval_minutes as i32 + step;
+                self.cfg.subscriptions.interval_minutes = n.clamp(1, 24 * 60) as u32;
+            }
+            RowId::SubWide => {
+                self.cfg.subscriptions.wide = if self.cfg.subscriptions.wide == 2 {
+                    1
+                } else {
+                    2
+                };
+            }
+            RowId::SubHops => {
+                let n = self.cfg.subscriptions.max_hops as i32 + step;
+                self.cfg.subscriptions.max_hops = n.clamp(0, 7) as u32;
             }
             RowId::MhStations => {
                 self.cfg.buffers.mh_buffer = step_buffer(self.cfg.buffers.mh_buffer, step);
@@ -7128,8 +7438,10 @@ impl GpGuiApp {
         }
         self.bbs_pad
             .set_max_lines(self.cfg.buffers.check_buffer.max(1) as usize);
-        self.box_pad
-            .set_max_lines(self.cfg.buffers.list_buffer.max(1) as usize);
+        let sub_max = self.cfg.subscriptions.buffer.max(1) as usize;
+        for room in &mut self.sub_rooms {
+            room.pad.set_max_lines(sub_max);
+        }
     }
 
     fn activate_setup_row(&mut self) {
@@ -7150,6 +7462,7 @@ impl GpGuiApp {
                 RowId::SpySet => self.open_group(Group::Spy),
                 RowId::EditorSet => self.open_group(Group::Editor),
                 RowId::Bbs => self.open_group(Group::Bbs),
+                RowId::SubSet => self.open_group(Group::Subscriptions),
                 id => {
                     if let Some(slot) = id.color_slot() {
                         self.open_color_slot(slot, 0);
@@ -7230,7 +7543,9 @@ impl GpGuiApp {
         match id {
             RowId::MheardClear => self.clear_mheard_list(),
             RowId::InsertFromEditor => self.insert_editor_list(false),
-            RowId::InsertBox => self.insert_editor_list(true),
+            RowId::InsertBox => {
+                self.status = "Box-List is no longer used".into();
+            }
             _ => {}
         }
     }
@@ -7294,38 +7609,30 @@ impl GpGuiApp {
         if line.is_empty() {
             return;
         }
-        let prompt = bbs::is_diebox_prompt(line);
-        if channel as u32 == self.cfg.session.bbs_channel {
-            if prompt {
-                self.flush_mail(false, channel);
-            } else if let Some(entry) = bbs::parse_check(line) {
-                self.bbs_pending.push(entry);
-            }
+        // DieBox CHECK stays on the BBS menu. Subscription never takes LIST mail.
+        if channel as u32 != self.cfg.session.bbs_channel {
+            return;
         }
-        if channel as u32 == self.cfg.session.list_channel {
-            if prompt {
-                self.flush_mail(true, channel);
-            } else if let Some(entry) = bbs::parse_list(line) {
-                self.box_pending.push(entry);
-            }
+        if bbs::is_diebox_prompt(line) {
+            self.flush_mail(false, channel);
+        } else if let Some(entry) = bbs::parse_check(line) {
+            self.bbs_pending.push(entry);
         }
     }
 
     fn flush_mail(&mut self, list: bool, channel: u8) {
-        let pending = if list {
-            std::mem::take(&mut self.box_pending)
-        } else {
-            std::mem::take(&mut self.bbs_pending)
-        };
+        if list {
+            return;
+        }
+        let pending = std::mem::take(&mut self.bbs_pending);
         if pending.is_empty() {
             return;
         }
-        let existing = if list { &self.box_rows } else { &self.bbs_rows };
-        if existing.is_empty() {
-            self.commit_mail(list, pending, channel);
+        if self.bbs_rows.is_empty() {
+            self.commit_mail(false, pending, channel);
         } else {
             self.list_offer = Some(ListOffer {
-                list,
+                list: false,
                 rows: pending,
                 channel,
             });
@@ -7334,44 +7641,31 @@ impl GpGuiApp {
     }
 
     fn commit_mail(&mut self, list: bool, rows: Vec<MailEntry>, channel: u8) {
+        if list {
+            return;
+        }
         let n = rows.len();
         let shown: Vec<String> = rows.iter().map(MailEntry::display).collect();
-        let pad = if list {
-            self.box_from = Some(channel);
-            self.box_cursor = 0;
-            self.box_rows = rows;
-            &mut self.box_pad
-        } else {
-            self.bbs_from = Some(channel);
-            self.bbs_cursor = 0;
-            self.bbs_rows = rows;
-            &mut self.bbs_pad
-        };
-        pad.clear();
+        self.bbs_from = Some(channel);
+        self.bbs_cursor = 0;
+        self.bbs_rows = rows;
+        self.bbs_pad.clear();
         for line in shown {
-            pad.push(PadKind::Incoming, line);
+            self.bbs_pad.push(PadKind::Incoming, line);
         }
-        self.status = format!(
-            "{} list: {n} from channel {channel}",
-            if list { "Box" } else { "BBS" }
-        );
+        self.status = format!("BBS list: {n} from channel {channel}");
     }
 
     fn append_mail(&mut self, list: bool, rows: Vec<MailEntry>, channel: u8) {
-        let lines: Vec<String> = rows.iter().map(MailEntry::display).collect();
         if list {
-            self.box_from = Some(channel);
-            for line in lines {
-                self.box_pad.push(PadKind::Incoming, line);
-            }
-            self.box_rows.extend(rows);
-        } else {
-            self.bbs_from = Some(channel);
-            for line in lines {
-                self.bbs_pad.push(PadKind::Incoming, line);
-            }
-            self.bbs_rows.extend(rows);
+            return;
         }
+        let lines: Vec<String> = rows.iter().map(MailEntry::display).collect();
+        self.bbs_from = Some(channel);
+        for line in lines {
+            self.bbs_pad.push(PadKind::Incoming, line);
+        }
+        self.bbs_rows.extend(rows);
     }
 
     fn drop_mail_for(&mut self, channel: u8) {
@@ -7382,39 +7676,19 @@ impl GpGuiApp {
             self.bbs_from = None;
             self.bbs_pad.clear();
         }
-        if self.box_from == Some(channel) {
-            self.box_rows.clear();
-            self.box_pending.clear();
-            self.box_cursor = 0;
-            self.box_from = None;
-            self.box_pad.clear();
-        }
     }
 
-    fn mail_rows(&self, list: bool) -> &[MailEntry] {
-        if list {
-            &self.box_rows
-        } else {
-            &self.bbs_rows
-        }
+    fn mail_rows(&self, _list: bool) -> &[MailEntry] {
+        &self.bbs_rows
     }
 
-    fn mail_cursor(&self, list: bool) -> usize {
-        if list {
-            self.box_cursor
-        } else {
-            self.bbs_cursor
-        }
+    fn mail_cursor(&self, _list: bool) -> usize {
+        self.bbs_cursor
     }
 
-    fn set_mail_cursor(&mut self, list: bool, cursor: usize) {
-        let n = self.mail_rows(list).len();
-        let cursor = if n == 0 { 0 } else { cursor % n };
-        if list {
-            self.box_cursor = cursor;
-        } else {
-            self.bbs_cursor = cursor;
-        }
+    fn set_mail_cursor(&mut self, _list: bool, cursor: usize) {
+        let n = self.bbs_rows.len();
+        self.bbs_cursor = if n == 0 { 0 } else { cursor % n };
     }
 
     fn step_mail_cursor(&mut self, list: bool, step: i32) {
@@ -7426,15 +7700,180 @@ impl GpGuiApp {
         self.set_mail_cursor(list, (cur + step).rem_euclid(n) as usize);
     }
 
-    fn toggle_mail_mark(&mut self, list: bool) {
-        let cursor = self.mail_cursor(list);
-        let row = if list {
-            self.box_rows.get_mut(cursor)
-        } else {
-            self.bbs_rows.get_mut(cursor)
-        };
-        if let Some(row) = row {
+    fn toggle_mail_mark(&mut self, _list: bool) {
+        let cursor = self.bbs_cursor;
+        if let Some(row) = self.bbs_rows.get_mut(cursor) {
             row.marked = !row.marked;
+        }
+    }
+
+    fn selected_sub_dest(&self) -> Option<String> {
+        self.sub_rooms
+            .get(self.sub_sel)
+            .map(|room| room.dest.clone())
+    }
+
+    fn clear_selected_sub_unread(&mut self) {
+        if let Some(room) = self.sub_rooms.get_mut(self.sub_sel) {
+            room.unread = false;
+        }
+    }
+
+    /// Empty the selected room's chat and rewrite its log.
+    fn clear_selected_subscription(&mut self) {
+        let Some(room) = self.sub_rooms.get_mut(self.sub_sel) else {
+            self.status = "no subscription selected".into();
+            return;
+        };
+        let dest = room.dest.clone();
+        room.pad.clear();
+        room.unread = false;
+        room.pad
+            .save_log(&padlog::subscription_path(&self.cfg.paths.log_dir, &dest));
+        self.status = format!("{dest} cleared");
+    }
+
+    fn persist_subscriptions(&mut self) {
+        self.cfg.subscriptions.rooms = self
+            .sub_rooms
+            .iter()
+            .map(|room| room.dest.clone())
+            .collect();
+        self.cfg.session.subscriptions = self.cfg.subscriptions.rooms.clone();
+        if let Err(e) = self.cfg.persist_setup(&self.config_path) {
+            self.status = format!("config: {e}");
+        }
+    }
+
+    fn add_subscription(&mut self, raw: &str) {
+        let Some(dest) = subscribe::normalize_dest(raw) else {
+            self.status = "ADD Sub needs a UI destination (CQ, BEACON, APZ001, …)".into();
+            return;
+        };
+        if let Some(i) = self
+            .sub_rooms
+            .iter()
+            .position(|room| subscribe::dest_matches(&room.dest, &dest))
+        {
+            self.sub_sel = i;
+            self.clear_selected_sub_unread();
+            self.status = format!("already subscribed to {dest}");
+            return;
+        }
+        if self.sub_rooms.len() >= subscribe::MAX_ROOMS {
+            self.status = format!("at most {} subscriptions", subscribe::MAX_ROOMS);
+            return;
+        }
+        let max = self.cfg.subscriptions.buffer.max(1) as usize;
+        let mut pad = TextPad::new(max);
+        pad.load_subscription_log(&padlog::subscription_path(&self.cfg.paths.log_dir, &dest));
+        self.sub_rooms.push(SubRoom {
+            dest: dest.clone(),
+            pad,
+            unread: false,
+        });
+        self.sub_sel = self.sub_rooms.len() - 1;
+        self.persist_subscriptions();
+        self.status = format!("subscribed to {dest}");
+    }
+
+    fn del_subscription(&mut self) {
+        if self.sub_rooms.is_empty() {
+            self.status = "no subscription to delete".into();
+            return;
+        }
+        let dest = self.sub_rooms.remove(self.sub_sel).dest;
+        if self.sub_sel >= self.sub_rooms.len() {
+            self.sub_sel = self.sub_rooms.len().saturating_sub(1);
+        }
+        self.sub_store.drop_dest(&dest);
+        self.save_sub_store();
+        self.persist_subscriptions();
+        self.status = format!("unsubscribed from {dest}");
+    }
+
+    /// Keep a UI frame whose destination matches a room. APRS and packet UI both qualify.
+    /// A `//` payload is chat here. Remote commands run on a QSO channel only.
+    fn note_subscription_ui(&mut self, dest: &str, src: &str, payload: &str, own: bool) {
+        let Some(room_dest) = subscribe::normalize_dest(dest) else {
+            return;
+        };
+        if !self
+            .sub_rooms
+            .iter()
+            .any(|room| subscribe::dest_matches(&room.dest, &room_dest))
+        {
+            return;
+        }
+        if own {
+            let key = (
+                room_dest.clone(),
+                src.to_ascii_uppercase(),
+                payload.to_string(),
+            );
+            if self.sub_own_note.as_ref().is_some_and(|(d, s, p, at)| {
+                d == &key.0 && s == &key.1 && p == &key.2 && at.elapsed() < Duration::from_secs(3)
+            }) {
+                return;
+            }
+            self.sub_own_note = Some((key.0, key.1, key.2, Instant::now()));
+        }
+        if self.sub_store.note_seen(
+            src,
+            &room_dest,
+            payload,
+            subscribe::unix_now(),
+            self.cfg.subscriptions.seen_secs(),
+        ) {
+            return;
+        }
+        self.save_sub_store();
+        let now = Local::now();
+        let date = subscribe::date_stamp(now.month(), now.day());
+        let time = now.format("%H:%M").to_string();
+        let header = subscribe::message_header(&date, &time, src);
+        let rows = subscribe::payload_rows(payload);
+        let kind = if own { PadKind::Own } else { PadKind::Incoming };
+        let watching = matches!(self.active, ActivePane::List)
+            && self
+                .sub_rooms
+                .get(self.sub_sel)
+                .is_some_and(|room| subscribe::dest_matches(&room.dest, &room_dest));
+        let log_dir = self.cfg.paths.log_dir.clone();
+        for room in &mut self.sub_rooms {
+            if !subscribe::dest_matches(&room.dest, &room_dest) {
+                continue;
+            }
+            room.pad.push_subscription_header(kind, header.clone());
+            for row in &rows {
+                room.pad.push_subscription_payload(kind, row.clone());
+            }
+            let looking = watching && subscribe::dest_matches(&room.dest, &room_dest);
+            if !looking {
+                room.unread = true;
+            }
+            if self.cfg.session.backup {
+                room.pad
+                    .save_log(&padlog::subscription_path(&log_dir, &room.dest));
+            }
+        }
+    }
+
+    /// Hostmode monitor text: only UI headers, destination after `to`.
+    fn note_subscription_monitor_rows(&mut self, lines: &[String]) {
+        for (i, line) in lines.iter().enumerate() {
+            if !is_fm_header(line) || !subscribe::header_is_ui(line) {
+                continue;
+            }
+            let Some((src, dest, _)) = heard_from_fm(line) else {
+                continue;
+            };
+            let info = lines
+                .get(i + 1)
+                .map(String::as_str)
+                .filter(|next| !is_fm_header(next))
+                .unwrap_or("");
+            self.note_subscription_ui(&dest, &src, info, false);
         }
     }
 
@@ -7462,7 +7901,7 @@ impl GpGuiApp {
     }
 
     fn run_find(&mut self) {
-        let list = matches!(self.active, ActivePane::List);
+        let list = false;
         let term = self.find_text.trim().to_string();
         if term.is_empty() {
             self.status = "find needs a word".into();
@@ -7494,11 +7933,10 @@ impl GpGuiApp {
     }
 
     fn read_mail(&mut self, list: bool) {
-        let channel = if list {
-            self.cfg.session.list_channel
-        } else {
-            self.cfg.session.bbs_channel
-        } as u8;
+        if list {
+            return;
+        }
+        let channel = self.cfg.session.bbs_channel as u8;
         let drawer = self.cfg.session.file_drawer.clone();
         let cursor = self.mail_cursor(list);
         let cmds: Vec<String> = {
@@ -7795,6 +8233,10 @@ impl GpGuiApp {
     }
 
     fn insert_editor_list(&mut self, list: bool) {
+        if list {
+            self.status = "Subscription does not take DieBox lists".into();
+            return;
+        }
         let text = self.editor.text.clone();
         if text.trim().is_empty() {
             self.status = "editor is empty".into();
@@ -7802,29 +8244,17 @@ impl GpGuiApp {
         }
         let mut found = Vec::new();
         for line in text.lines() {
-            if let Some(entry) = if list {
-                bbs::parse_list(line)
-            } else {
-                bbs::parse_check(line)
-            } {
+            if let Some(entry) = bbs::parse_check(line) {
                 found.push(entry);
             }
         }
         if found.is_empty() {
-            self.status = if list {
-                "editor has no Box-List lines".into()
-            } else {
-                "editor has no BBS list lines".into()
-            };
+            self.status = "editor has no BBS list lines".into();
             return;
         }
         let n = found.len();
-        let channel = if list {
-            self.cfg.session.list_channel
-        } else {
-            self.cfg.session.bbs_channel
-        } as u8;
-        self.append_mail(list, found, channel);
+        let channel = self.cfg.session.bbs_channel as u8;
+        self.append_mail(false, found, channel);
         self.status = format!("appended {n} list lines");
     }
 
@@ -8154,28 +8584,13 @@ impl GpGuiApp {
             };
             let font = menu_font(17.0);
             if row.kind == RowKind::Number {
-                let hit = retro::entry_step(
-                    ui,
-                    &label,
-                    &value,
-                    tab,
-                    i == cursor,
-                    retro::ROW_W,
-                    font,
-                );
+                let hit =
+                    retro::entry_step(ui, &label, &value, tab, i == cursor, retro::ROW_W, font);
                 if hit.response.clicked() && !hit.response.double_clicked() {
                     self.click_menu_row(place, i, *row, hit.step);
                 }
             } else {
-                let resp = retro::entry(
-                    ui,
-                    &label,
-                    &value,
-                    tab,
-                    i == cursor,
-                    retro::ROW_W,
-                    font,
-                );
+                let resp = retro::entry(ui, &label, &value, tab, i == cursor, retro::ROW_W, font);
                 if resp.clicked() && !resp.double_clicked() {
                     self.click_menu_row(place, i, *row, 0);
                 }
@@ -8207,7 +8622,10 @@ impl GpGuiApp {
                 }
             }
             MenuPlace::Group(which) => {
-                self.setup_view = SetupView::Group { which, cursor: index };
+                self.setup_view = SetupView::Group {
+                    which,
+                    cursor: index,
+                };
             }
         }
     }
@@ -8372,17 +8790,14 @@ impl GpGuiApp {
                     egui::Id::new("gp_setup_theme"),
                     &mut open,
                 )
-                .show(
-                    ctx,
-                    |ui| {
-                        ui.set_min_width(retro::ROW_W);
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        self.paint_setup_list(ui, &rows, cursor, MenuPlace::Theme);
-                        if retro::apply(ui, false, menu_font(20.0)) {
-                            back = true;
-                        }
-                    },
-                );
+                .show(ctx, |ui| {
+                    ui.set_min_width(retro::ROW_W);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    self.paint_setup_list(ui, &rows, cursor, MenuPlace::Theme);
+                    if retro::apply(ui, false, menu_font(20.0)) {
+                        back = true;
+                    }
+                });
                 if back || !open {
                     self.setup_icon_pick = false;
                     self.setup_view = SetupView::Main;
@@ -8437,7 +8852,7 @@ impl GpGuiApp {
                     ui.label(
                         RichText::new(crate::i18n::t_or(
                             "setup.digipeater_ui_only",
-                            "Routes apply to UI frames; explicit VIA forwarding is separate.",
+                            "Routes repeat UI frames that have no WIDE hop. WIDE frames follow the WIDE setting. Explicit VIA forwarding is separate.",
                         ))
                         .font(menu_font(16.0))
                         .color(Color32::BLACK),
@@ -8642,8 +9057,12 @@ impl GpGuiApp {
             } => {
                 let mut open = true;
                 let mut applied = false;
-                centered_popup(&RowId::Inet.label(), egui::Id::new("gp_setup_inet"), &mut open)
-                    .show(ctx, |ui| {
+                centered_popup(
+                    &RowId::Inet.label(),
+                    egui::Id::new("gp_setup_inet"),
+                    &mut open,
+                )
+                .show(ctx, |ui| {
                     ui.set_min_width(retro::ROW_W);
                     ui.spacing_mut().item_spacing.y = 4.0;
                     let font = menu_font(17.0);
@@ -8731,8 +9150,8 @@ impl GpGuiApp {
                     let listen_label = crate::i18n::t_or("setup.listen", "Listen");
                     ui.label(
                         RichText::new(format!("{topic}  {station}"))
-                        .font(menu_font(16.0))
-                        .color(Color32::BLACK),
+                            .font(menu_font(16.0))
+                            .color(Color32::BLACK),
                     );
                     ui.label(
                         RichText::new(format!("{callsign}  {call}"))
@@ -8750,7 +9169,13 @@ impl GpGuiApp {
                 });
                 if applied {
                     self.commit_inet(
-                        host, port, username, password, country, licensed_amateur, local_only,
+                        host,
+                        port,
+                        username,
+                        password,
+                        country,
+                        licensed_amateur,
+                        local_only,
                     );
                     self.finish_inet_panel();
                 } else if !open {
@@ -8844,43 +9269,43 @@ impl GpGuiApp {
             egui::Id::new("gp_setup_icons"),
             &mut open,
         )
-            .order(egui::Order::Tooltip)
-            .show(ctx, |ui| {
-                ui.set_min_width(280.0);
-                ui.spacing_mut().item_spacing.y = 6.0;
-                let width = ui.available_width().max(240.0);
-                if retro::button(
-                    ui,
-                    &crate::i18n::t_or("setup.icon_editor", "Icon editor"),
-                    width,
-                    30.0,
-                    menu_font(18.0),
-                ) {
-                    edit = true;
-                }
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .max_height(360.0)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        let width = ui.available_width().max(240.0);
-                        for name in &names {
-                            let selected = name.eq_ignore_ascii_case(&current);
-                            let row = retro::entry(
-                                ui,
-                                name,
-                                "",
-                                Color32::TRANSPARENT,
-                                selected,
-                                width,
-                                menu_font(17.0),
-                            );
-                            if row.clicked() && !row.double_clicked() {
-                                chosen = Some(name.clone());
-                            }
+        .order(egui::Order::Tooltip)
+        .show(ctx, |ui| {
+            ui.set_min_width(280.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let width = ui.available_width().max(240.0);
+            if retro::button(
+                ui,
+                &crate::i18n::t_or("setup.icon_editor", "Icon editor"),
+                width,
+                30.0,
+                menu_font(18.0),
+            ) {
+                edit = true;
+            }
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .max_height(360.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    let width = ui.available_width().max(240.0);
+                    for name in &names {
+                        let selected = name.eq_ignore_ascii_case(&current);
+                        let row = retro::entry(
+                            ui,
+                            name,
+                            "",
+                            Color32::TRANSPARENT,
+                            selected,
+                            width,
+                            menu_font(17.0),
+                        );
+                        if row.clicked() && !row.double_clicked() {
+                            chosen = Some(name.clone());
                         }
-                    });
-            });
+                    }
+                });
+        });
         if edit {
             self.setup_icon_pick = false;
             self.open_icon_editor();
@@ -8921,16 +9346,13 @@ impl GpGuiApp {
                 egui::Id::new("gp_icon_editor"),
                 &mut open,
             )
-            .show(
-                ctx,
-                |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 16.0;
-                        paint_icon_grid(ui, edit);
-                        icon_editor_side(ui, edit, &mut close, &mut reload, &mut note);
-                    });
-                },
-            );
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    paint_icon_grid(ui, edit);
+                    icon_editor_side(ui, edit, &mut close, &mut reload, &mut note);
+                });
+            });
         }
         if let Some(path) = reload {
             let tex = textures_from_icon_file(ctx, &path);
@@ -9117,6 +9539,32 @@ impl GpGuiApp {
             let _ = self.accept_autobin(channel);
         } else if answer == Some(false) || !open {
             self.cancel_autobin();
+        }
+    }
+
+    fn paint_sub_add(&mut self, ctx: &Context) {
+        if !self.sub_add_open {
+            return;
+        }
+        let mut text = self.sub_add_text.clone();
+        let mut open = true;
+        let mut applied = false;
+        centered_popup("ADD Sub", egui::Id::new("gp_sub_add"), &mut open).show(ctx, |ui| {
+            ui.set_min_width(320.0);
+            ui.label(RichText::new("UI destination (CQ, BEACON, APZ001, …)").font(menu_font(16.0)));
+            let edit = retro::field(ui, &mut text, ui.available_width(), "", menu_font(17.0));
+            edit.request_focus();
+            if retro::apply(ui, false, menu_font(20.0)) {
+                applied = true;
+            }
+        });
+        self.sub_add_text = text;
+        if applied {
+            let dest = self.sub_add_text.clone();
+            self.add_subscription(&dest);
+            self.sub_add_open = false;
+        } else if !open {
+            self.sub_add_open = false;
         }
     }
 
@@ -9606,6 +10054,17 @@ impl GpGuiApp {
             }
             return;
         }
+        if self.sub_add_open {
+            if eat_key(ctx, none, egui::Key::Escape) {
+                self.sub_add_open = false;
+            }
+            if eat_key(ctx, none, egui::Key::Enter) {
+                let dest = self.sub_add_text.clone();
+                self.add_subscription(&dest);
+                self.sub_add_open = false;
+            }
+            return;
+        }
         if self.find_open {
             if eat_key(ctx, none, egui::Key::Escape) {
                 self.find_open = false;
@@ -9846,8 +10305,8 @@ impl GpGuiApp {
             return;
         }
 
-        if matches!(self.active, ActivePane::Check | ActivePane::List) {
-            let list = matches!(self.active, ActivePane::List);
+        if matches!(self.active, ActivePane::Check) {
+            let list = false;
             if eat_key(ctx, none, egui::Key::Escape) {
                 self.select(ActivePane::Monitor);
                 return;
@@ -9968,7 +10427,7 @@ impl GpGuiApp {
     }
 
     fn hotkey_file_send(&mut self) {
-        if matches!(self.active, ActivePane::Check | ActivePane::List) {
+        if matches!(self.active, ActivePane::Check) {
             self.find_open = true;
             self.find_text.clear();
             return;
@@ -10163,7 +10622,7 @@ impl GpGuiApp {
     }
 
     /// Channel: ▲▼ size the split. Monitor: they still nudge the pad.
-    /// Spy, BBS-Menu, and Box-List do not use them.
+    /// Spy, BBS-Menu, and Subscription do not use them.
     fn on_scroll_arrow(&mut self, dir: f32) {
         if matches!(self.active, ActivePane::Channel(_)) {
             if self.split_drag_dy.abs() > SPLIT_DRAG_SLOP {
@@ -10213,15 +10672,7 @@ impl GpGuiApp {
                 self.bbs_pad.save_log(&padlog::bbs_path(&dir));
                 self.status = "BBS menu cleared".into();
             }
-            ActivePane::List => {
-                self.box_rows.clear();
-                self.box_pending.clear();
-                self.box_cursor = 0;
-                self.box_from = None;
-                self.box_pad.clear();
-                self.box_pad.save_log(&padlog::box_path(&dir));
-                self.status = "Box list cleared".into();
-            }
+            ActivePane::List => self.clear_selected_subscription(),
             ActivePane::Editor => {
                 self.editor.text.clear();
                 self.editor.dirty = true;
@@ -10253,7 +10704,10 @@ impl GpGuiApp {
             pad.save_log(&padlog::spy_path(dir, (i + 1) as u8));
         }
         self.bbs_pad.save_log(&padlog::bbs_path(dir));
-        self.box_pad.save_log(&padlog::box_path(dir));
+        for room in &self.sub_rooms {
+            room.pad
+                .save_log(&padlog::subscription_path(dir, &room.dest));
+        }
     }
 
     /// Once an hour while Backup is on, so a forced kill loses at most ~1 h.
@@ -10280,6 +10734,7 @@ impl GpGuiApp {
         if self.cfg.session.backup {
             self.save_pad_logs();
         }
+        self.save_sub_store();
         // Leave JHOST1 before the window drops the radio channels.
         self.store_inet_enabled(matches!(
             self.mqtt_phase,
@@ -10305,7 +10760,7 @@ impl GpGuiApp {
             ActivePane::Map => "Map".into(),
             ActivePane::Editor => "GP-Editor".into(),
             ActivePane::Check => "BBS-Menu".into(),
-            ActivePane::List => "DieBox-List".into(),
+            ActivePane::List => "Subscription".into(),
             ActivePane::Spy(n) => format!("Spy {n}"),
         }
     }
@@ -10858,6 +11313,7 @@ impl eframe::App for GpGuiApp {
             if self.cfg.session.backup {
                 self.save_pad_logs();
             }
+            self.save_sub_store();
         }
         self.mqtt_after_modem_setup();
         self.touch_sysop_activity(ctx);
@@ -10874,6 +11330,7 @@ impl eframe::App for GpGuiApp {
         self.maybe_backup_pads();
         self.maybe_clean_mheard();
         self.poll_beacon();
+        self.poll_subscription_repeats();
         let now = Instant::now();
         // Each wake rebuilds the monitor galley. Stay asleep unless something
         // on screen is actually changing.
@@ -11078,6 +11535,7 @@ impl eframe::App for GpGuiApp {
         }
         self.paint_tnc_command(ctx);
         self.paint_list_offer(ctx);
+        self.paint_sub_add(ctx);
         self.paint_autobin_offer(ctx);
         self.paint_find(ctx);
         self.paint_start_screen(ctx);
@@ -12369,7 +12827,7 @@ impl GpGuiApp {
                     if !enabled {
                         ui.centered_and_justified(|ui| {
                             ui.label(
-                                RichText::new("Input — Monitor or channel only")
+                                RichText::new("Input — Monitor, channel, or Subscription")
                                     .color(ink)
                                     .font(FontId::monospace(15.0)),
                             );
@@ -12544,6 +13002,7 @@ impl GpGuiApp {
                         && !self.show_tnc
                         && !self.find_open
                         && self.list_offer.is_none()
+                        && !self.sub_add_open
                         && ui.input(|i| i.key_pressed(egui::Key::Enter))
                     {
                         let mods = ui.input(|i| i.modifiers);
@@ -13174,22 +13633,10 @@ impl GpGuiApp {
                 )
             }
             ActivePane::List => {
-                let sel = self
-                    .box_rows
-                    .get(self.box_cursor)
-                    .map(|e| e.number.to_string())
-                    .unwrap_or_else(|| "(none)".into());
-                let drawer = if self.cfg.session.file_drawer.trim().is_empty() {
-                    "(current)".into()
-                } else {
-                    self.cfg.session.file_drawer.clone()
-                };
+                let sel = self.selected_sub_dest().unwrap_or_else(|| "(none)".into());
                 (
-                    vec![
-                        format!("Selected: {sel}"),
-                        format!("Reference: ch {}", self.cfg.session.list_channel),
-                    ],
-                    vec![format!("File drawer: {drawer}")],
+                    vec![format!("Selected: {sel}")],
+                    vec![format!("Rooms: {}", self.sub_rooms.len())],
                 )
             }
             ActivePane::Mh => {
@@ -13270,7 +13717,8 @@ impl GpGuiApp {
         if let ActivePane::Channel(n) = self.active {
             self.clear_channel_attention(n);
         }
-        if self.channel_unread.iter().any(|on| *on) {
+        if self.channel_unread.iter().any(|on| *on) || self.sub_rooms.iter().any(|room| room.unread)
+        {
             // White/red is a step, not a fade. Wake on the change only.
             let t = ui.input(|i| i.time);
             let period = ALERT_BLINK_HALF * 2.0;
@@ -13288,7 +13736,7 @@ impl GpGuiApp {
         let menu_bg = self.menu_bg;
         painter.rect_filled(rect, 0.0, menu_bg);
 
-        // 6 columns; BBS-Menu and Box-List always the last two cells used.
+        // 6 columns; BBS-Menu and Subscription always the last two cells used.
         // Two rows for ≤10 channels; a third row only when 11..=15 are configured.
         let cols = 6usize;
         let rows = crate::ui::channel_bits::channel_bar_rows(self.channels);
@@ -13317,7 +13765,7 @@ impl GpGuiApp {
                 } else if n == bbs_slot {
                     ("BBS-Menu".into(), Some(ActivePane::Check))
                 } else if n == list_slot {
-                    ("Box-List".into(), Some(ActivePane::List))
+                    ("Subscription".into(), Some(ActivePane::List))
                 } else {
                     continue;
                 };
@@ -13330,9 +13778,20 @@ impl GpGuiApp {
                 };
                 // Face stays dark. A connect or unread text, while this
                 // channel is not open, blinks the label white → red.
-                let alert = matches!(action, Some(ActivePane::Channel(ch)) if {
-                    !selected && self.channel_unread.get(ch as usize).copied().unwrap_or(false)
-                });
+                let alert = match action {
+                    Some(ActivePane::Channel(ch)) => {
+                        !selected
+                            && self
+                                .channel_unread
+                                .get(ch as usize)
+                                .copied()
+                                .unwrap_or(false)
+                    }
+                    Some(ActivePane::List) => {
+                        !selected && self.sub_rooms.iter().any(|room| room.unread)
+                    }
+                    _ => false,
+                };
                 let fill = if selected { menu_bg } else { VGA_DARK_GRAY };
                 let text_color = if alert {
                     let t = ui.input(|i| i.time);
@@ -13446,6 +13905,190 @@ impl GpGuiApp {
         }
     }
 
+    /// Chat-style Subscription window: rooms on the left, UI messages on the right.
+    fn subscription_pane(&mut self, ui: &mut Ui, width: f32, height: f32) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, self.monitor_bg);
+        // ADD and DEL share one row, so the room buttons under them are wider.
+        let btn_font = FontId::monospace(13.0);
+        let (add_text_w, del_text_w, clear_text_w) = ui.fonts(|f| {
+            (
+                f.layout_no_wrap("ADD Sub".to_string(), btn_font.clone(), Color32::BLACK)
+                    .size()
+                    .x,
+                f.layout_no_wrap("DEL Sub".to_string(), btn_font.clone(), Color32::BLACK)
+                    .size()
+                    .x,
+                f.layout_no_wrap("Clear".to_string(), btn_font.clone(), Color32::BLACK)
+                    .size()
+                    .x,
+            )
+        });
+        let add_w = (add_text_w + 14.0).max(64.0);
+        let del_w = (del_text_w + 14.0).max(64.0);
+        let clear_w = (clear_text_w + 14.0).max(52.0);
+        let dest_font = FontId::monospace(14.0);
+        let dest_w = self.sub_rooms.iter().fold(0.0_f32, |w, room| {
+            w.max(ui.fonts(|f| {
+                f.layout_no_wrap(room.dest.clone(), dest_font.clone(), VGA_GRAY)
+                    .size()
+                    .x
+            }))
+        });
+        let left_w = (add_w + del_w + clear_w + 16.0)
+            .max(dest_w + 12.0)
+            .min(rect.width() * 0.55)
+            .max(168.0);
+        let left = Rect::from_min_max(rect.min, Pos2::new(rect.left() + left_w, rect.bottom()));
+        // 1px black rule on the right of the room column, then a little gap.
+        let right = Rect::from_min_max(Pos2::new(left.right() + 2.0, rect.top()), rect.max);
+
+        let mut add = false;
+        let mut del = false;
+        let mut clear = false;
+        let mut pick = None;
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left), |ui| {
+            ui.set_min_size(left.size());
+            ui.painter().rect_filled(left, 0.0, self.menu_bg);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.spacing_mut().item_spacing.x = 4.0;
+                add = sub_bar_button(ui, "ADD Sub", add_w);
+                del = sub_bar_button(ui, "DEL Sub", del_w);
+                clear = sub_bar_button(ui, "Clear", clear_w);
+            });
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("sub_rooms")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if self.sub_rooms.is_empty() {
+                        ui.label(
+                            RichText::new("No rooms")
+                                .color(VGA_GRAY)
+                                .font(FontId::monospace(13.0)),
+                        );
+                    }
+                    for (i, room) in self.sub_rooms.iter().enumerate() {
+                        let selected = i == self.sub_sel;
+                        let (row, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width().max(20.0), 24.0),
+                            Sense::click(),
+                        );
+                        // Keep the room button off the column edges.
+                        let cell = row.shrink2(Vec2::new(4.0, 1.0));
+                        let fill = if selected {
+                            self.menu_bg
+                        } else {
+                            VGA_DARK_GRAY
+                        };
+                        retro::paint(
+                            ui.painter(),
+                            cell,
+                            fill,
+                            selected || resp.is_pointer_button_down_on(),
+                            retro::TOP_ROUND,
+                        );
+                        let alert = room.unread && !selected;
+                        let text_color = if alert {
+                            let t = ui.input(|inp| inp.time);
+                            if (t / ALERT_BLINK_HALF) as i64 % 2 == 0 {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(220, 32, 32)
+                            }
+                        } else {
+                            VGA_GRAY
+                        };
+                        ui.painter().with_clip_rect(cell).text(
+                            cell.center(),
+                            egui::Align2::CENTER_CENTER,
+                            &room.dest,
+                            FontId::monospace(14.0),
+                            text_color,
+                        );
+                        if resp.clicked() {
+                            pick = Some(i);
+                        }
+                    }
+                });
+        });
+        ui.painter().line_segment(
+            [
+                Pos2::new(left.right(), left.top()),
+                Pos2::new(left.right(), left.bottom()),
+            ],
+            Stroke::new(1.0_f32, Color32::BLACK),
+        );
+        if add {
+            self.sub_add_open = true;
+            self.sub_add_text.clear();
+        }
+        if del {
+            self.del_subscription();
+        }
+        if clear {
+            self.clear_selected_subscription();
+        }
+        if let Some(i) = pick {
+            self.sub_sel = i;
+            self.clear_selected_sub_unread();
+        }
+
+        if self
+            .sub_rooms
+            .get(self.sub_sel)
+            .is_some_and(|room| room.unread)
+        {
+            let t = ui.input(|i| i.time);
+            let period = ALERT_BLINK_HALF * 2.0;
+            let phase = t % period;
+            let wait = if phase < ALERT_BLINK_HALF {
+                ALERT_BLINK_HALF - phase
+            } else {
+                period - phase
+            };
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(wait.max(0.05)));
+        }
+
+        let stick = !self.session.scr_lock;
+        let smooth = self.session.softscroll_for(SLOT_LIST);
+        let show_bar = self.session.scrollbar;
+        let nudge = self.session.take_scroll_nudge();
+        let opened = paint_text_pane(
+            ui,
+            right,
+            self.monitor_bg,
+            "sub_rx",
+            stick,
+            smooth,
+            pane_scroll_owner(ActivePane::List),
+            show_bar,
+            nudge,
+            false,
+            self.pad_font_px(),
+            |cols| {
+                self.sub_rooms
+                    .get(self.sub_sel)
+                    .map(|room| {
+                        room.pad.layout_job_subscription_links(
+                            cols,
+                            self.monitor_fg,
+                            self.monitor_inv,
+                            self.session.umlaut_for(SLOT_LIST),
+                            self.pad_font_px(),
+                        )
+                    })
+                    .unwrap_or_default()
+            },
+        );
+        if let Some(url) = opened {
+            self.open_clicked_url(&url);
+        }
+    }
+
     /// Live view of the program on this channel, under the clock.
     /// At most a quarter of the screen wide, in a small face.
     fn draw_run_terminal(&self, ui: &mut Ui, panel: Rect) {
@@ -13537,8 +14180,8 @@ impl GpGuiApp {
             self.mail_list_pane(ui, width, height, false);
             return;
         }
-        if matches!(self.active, ActivePane::List) && !self.box_rows.is_empty() {
-            self.mail_list_pane(ui, width, height, true);
+        if matches!(self.active, ActivePane::List) {
+            self.subscription_pane(ui, width, height);
             return;
         }
         let bg = match self.active {
@@ -13710,7 +14353,15 @@ impl GpGuiApp {
                         Rect::from_min_size(ui.cursor().min, Vec2::new(text.width(), head_h));
                     ui.allocate_rect(header, Sense::hover());
                     paint_mheard_sheet_header(ui.painter(), header, &cols, &head_font, text_fg, bg);
-                    paint_mheard_sheet_grid(ui.painter(), header.min, &cols, head_h, 1, false, rule);
+                    paint_mheard_sheet_grid(
+                        ui.painter(),
+                        header.min,
+                        &cols,
+                        head_h,
+                        1,
+                        false,
+                        rule,
+                    );
 
                     let body = Rect::from_min_max(
                         Pos2::new(text.left(), header.bottom()),
@@ -14149,7 +14800,7 @@ impl GpGuiApp {
             // ▲▼ are not toggles, so they never use the green “on” face.
             // Only a channel with the split open draws them as live buttons.
             // The Monitor has no split, so the pair stays grey there, same as
-            // a closed split, Spy, BBS-Menu, and Box-List.
+            // a closed split, Spy, BBS-Menu, and Subscription.
             let arrow = matches!(glyph, CellGlyph::TriUp | CellGlyph::TriDown);
             let arrow_clickable = match self.active {
                 ActivePane::Channel(_) => true,
@@ -15351,7 +16002,11 @@ impl GpGuiApp {
         while let Ok(event) = self.mqtt_events.try_recv() {
             match event {
                 MqttEvt::Session(event) => self.handle_session_event(event),
-                MqttEvt::Joined { node, call, country } => {
+                MqttEvt::Joined {
+                    node,
+                    call,
+                    country,
+                } => {
                     self.note_inet_join(node, call, country);
                 }
                 _ => {}
@@ -15363,8 +16018,7 @@ impl GpGuiApp {
     }
 
     fn note_inet_join(&mut self, node: String, call: String, country: String) {
-        let (fresh, changed) =
-            note_inet_known(&mut self.mqtt_known, node, &call, inet_unix());
+        let (fresh, changed) = note_inet_known(&mut self.mqtt_known, node, &call, inet_unix());
         if fresh || changed {
             self.store_inet_known();
         }
@@ -16558,11 +17212,11 @@ impl GpGuiApp {
                     }
                 }
                 "FIND" => {
-                    if matches!(self.active, ActivePane::Check | ActivePane::List) {
+                    if matches!(self.active, ActivePane::Check) {
                         self.find_open = true;
                         self.find_text.clear();
                     } else {
-                        self.status = "Find is the BBS menu or the Box list".into();
+                        self.status = "Find is the BBS menu".into();
                     }
                 }
                 "MONITOR" => self.select(ActivePane::Monitor),
@@ -16831,6 +17485,38 @@ fn file_ftime(path: &std::path::Path) -> u32 {
         local.minute(),
         local.second(),
     )
+}
+
+struct SubRoom {
+    dest: String,
+    pad: TextPad,
+    unread: bool,
+}
+
+fn load_sub_rooms(dests: &[String], log_dir: &Path, max_lines: usize) -> Vec<SubRoom> {
+    let mut rooms = Vec::new();
+    for raw in dests {
+        let Some(dest) = subscribe::normalize_dest(raw) else {
+            continue;
+        };
+        if rooms
+            .iter()
+            .any(|room: &SubRoom| subscribe::dest_matches(&room.dest, &dest))
+        {
+            continue;
+        }
+        let mut pad = TextPad::new(max_lines);
+        pad.load_subscription_log(&padlog::subscription_path(log_dir, &dest));
+        rooms.push(SubRoom {
+            dest,
+            pad,
+            unread: false,
+        });
+        if rooms.len() >= subscribe::MAX_ROOMS {
+            break;
+        }
+    }
+    rooms
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17252,7 +17938,6 @@ impl ModemFace {
     }
 }
 
-
 struct HeardSheetRow {
     date: String,
     time: String,
@@ -17486,14 +18171,7 @@ fn paint_mheard_radio_line(
     font: &FontId,
     fg: Color32,
 ) {
-    paint_mheard_sheet_cells(
-        painter,
-        rect,
-        cols,
-        |key| line.cell(key),
-        font,
-        fg,
-    );
+    paint_mheard_sheet_cells(painter, rect, cols, |key| line.cell(key), font, fg);
 }
 
 fn paint_mheard_sheet_cells<'a>(
@@ -17765,7 +18443,9 @@ fn frame_mark(raw: &[u8]) -> u64 {
 fn bridge_echo(recent: &VecDeque<(u64, u8, Instant)>, raw: &[u8], input: u8, now: Instant) -> bool {
     let mark = frame_mark(raw);
     recent.iter().any(|(have, port, at)| {
-        *have == mark && *port == input && now.saturating_duration_since(*at) < Duration::from_secs(8)
+        *have == mark
+            && *port == input
+            && now.saturating_duration_since(*at) < Duration::from_secs(8)
     })
 }
 
@@ -17810,7 +18490,12 @@ mod bridge_echo_tests {
         assert!(bridge_echo(&recent, raw, MQTT_PORT, now));
         assert!(!bridge_echo(&recent, raw, 3, now));
         assert!(!bridge_echo(&recent, b"other", MQTT_PORT, now));
-        assert!(!bridge_echo(&recent, raw, MQTT_PORT, now + Duration::from_secs(8)));
+        assert!(!bridge_echo(
+            &recent,
+            raw,
+            MQTT_PORT,
+            now + Duration::from_secs(8)
+        ));
     }
 
     #[test]
@@ -17834,9 +18519,15 @@ mod bridge_echo_tests {
         let reply = ax25::parse_frame(&ua).unwrap();
         assert_eq!(routes.observe(&start, 1, now), Decision::Discover);
         let decision = routes.observe(&reply, 2, now);
-        assert_eq!(digipeat_target(decision, &ua, true, |_| true), DigiTarget::Radio(1));
+        assert_eq!(
+            digipeat_target(decision, &ua, true, |_| true),
+            DigiTarget::Radio(1)
+        );
         let decision = routes.observe(&start, 1, now);
-        assert_eq!(digipeat_target(decision, &sabm, true, |_| true), DigiTarget::Radio(2));
+        assert_eq!(
+            digipeat_target(decision, &sabm, true, |_| true),
+            DigiTarget::Radio(2)
+        );
         assert_eq!(
             digipeat_target(Decision::Forward(MQTT_PORT), &ua, false, |_| false),
             DigiTarget::Inet
@@ -19476,6 +20167,30 @@ fn insert_at_char(text: &mut String, char_index: usize, extra: &str) -> usize {
         .unwrap_or(text.len());
     text.insert_str(byte, extra);
     at + extra.chars().count()
+}
+
+fn sub_bar_button(ui: &mut Ui, label: &str, width: f32) -> bool {
+    let font = FontId::monospace(13.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(56.0), 22.0), Sense::click());
+    retro::paint(
+        ui.painter(),
+        rect,
+        if resp.hovered() {
+            Color32::from_rgb(214, 214, 214)
+        } else {
+            VGA_GRAY
+        },
+        resp.is_pointer_button_down_on(),
+        retro::TOP_ROUND,
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        Color32::BLACK,
+    );
+    resp.clicked()
 }
 
 fn compose_id_for(slot: usize) -> egui::Id {

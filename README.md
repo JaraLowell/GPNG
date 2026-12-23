@@ -30,7 +30,7 @@ settings are saved for next time; `Config.toml` remains available for the
 settings that are not on a menu.
 
 Connect and disconnect, packet chat, Shift-F macros, MHeard, DieBox
-BBS-Menu / Box-List, `//` remote commands, and AutoBin file transfer are
+BBS-Menu, UI-frame Subscription, `//` remote commands, and AutoBin file transfer are
 available. Some of the old GP functions are still being worked on. Mail is
 currently a simple “leave a note” service (`*.GPM`), not a full BBS. The
 remaining compatibility work is listed in `docs/GAPS.md`.

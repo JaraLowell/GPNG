@@ -147,4 +147,3 @@ impl Refresh {
 fn serial_kiss(link: &TncLink) -> bool {
     link.is_kiss() && !link.uses_tcp()
 }
-

@@ -190,9 +190,9 @@ impl HeardStation {
             .radios
             .iter()
             .max_by(|left, right| {
-                left.heard_ms.cmp(&right.heard_ms).then_with(|| {
-                    (left.port == prefer).cmp(&(right.port == prefer))
-                })
+                left.heard_ms
+                    .cmp(&right.heard_ms)
+                    .then_with(|| (left.port == prefer).cmp(&(right.port == prefer)))
             })
             .cloned()
         else {
@@ -224,9 +224,9 @@ impl HeardStation {
         order.sort_by(|&left, &right| {
             let a = &self.radios[left];
             let b = &self.radios[right];
-            b.heard_ms.cmp(&a.heard_ms).then_with(|| {
-                (b.port == self.port).cmp(&(a.port == self.port))
-            })
+            b.heard_ms
+                .cmp(&a.heard_ms)
+                .then_with(|| (b.port == self.port).cmp(&(a.port == self.port)))
         });
         order
             .into_iter()
@@ -866,7 +866,10 @@ mod per_radio {
         let mut list = MheardList::load_from(path.clone());
         list.clear().unwrap();
         let mut raw = crate::tnc::ax25::build_ui(
-            "APRS", "NL0PEL-15", &["NL1WNB", "NL1AS-15", "UNUSED"], b"relayed",
+            "APRS",
+            "NL0PEL-15",
+            &["NL1WNB", "NL1AS-15", "UNUSED"],
+            b"relayed",
         );
         // Set the H bits of the two digipeaters that already repeated.
         raw[20] |= 0x80;
@@ -949,7 +952,8 @@ mod per_radio {
             dirty: false,
             limit: 128,
         };
-        let mut older = HeardStation::from_ax25(&frame("NL1ACC", "APRS", "old"), Local::now(), Some(1));
+        let mut older =
+            HeardStation::from_ax25(&frame("NL1ACC", "APRS", "old"), Local::now(), Some(1));
         older.date = "2020/01/01".into();
         older.time = "00:00".into();
         older.heard_ms = 1;
@@ -1005,10 +1009,8 @@ mod per_radio {
 
     #[test]
     fn port_filter_lists_that_radio_and_prints_its_own_spelling() {
-        let path = std::env::temp_dir().join(format!(
-            "gpng-mheard-port-{}.json",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("gpng-mheard-port-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut list = MheardList {
             entries: Vec::new(),
@@ -1037,15 +1039,11 @@ mod per_radio {
         let inet_calls = inet.matches("NL1AS").count();
         assert_eq!(inet_calls, 1, "{inet}");
 
-        let cb = list.remote_table(
-            "cb24",
-            Some(1),
-            |port| match port {
-                Some(1) => "CB24 Serial-link".into(),
-                Some(port) => format!("{port:<4} Serial-link"),
-                None => "-".into(),
-            },
-        );
+        let cb = list.remote_table("cb24", Some(1), |port| match port {
+            Some(1) => "CB24 Serial-link".into(),
+            Some(port) => format!("{port:<4} Serial-link"),
+            None => "-".into(),
+        });
         assert!(cb.contains("CB24"), "{cb}");
         assert!(cb.contains("NL1AS"), "{cb}");
         assert!(cb.contains("NL3ZZ"), "{cb}");

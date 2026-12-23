@@ -3,7 +3,7 @@
 //! ```text
 //! ┌──────────────────────────── channel grid (2×6) ─────────────┬─ clock ─┐
 //! │ 1: …  2: …  3: …  4: …  5: …  6: …                          │ analog  │
-//! │ 7: …  8: …  9: … 10: …  BBS-Menu  Box-List                  │ date/ver│
+//! │ 7: …  8: …  9: … 10: …  BBS-Menu  Subscription              │ date/ver│
 //! ├─────────────────────────────────────────────────────────────┴─────────┤
 //! │ MAGENTA title: Monitor │ Mode IUSC │ Buffers │ … │ Global Mycall      │
 //! ├───────────────────────────────────────────────────────────────────────┤
@@ -42,7 +42,7 @@ impl ActivePane {
             Self::Channel(n) => format!("{n}"),
             Self::Editor => "Editor".into(),
             Self::Check => "BBS-Menu".into(),
-            Self::List => "Box-List".into(),
+            Self::List => "Subscription".into(),
             Self::Mh => "MHeard".into(),
             Self::Map => "Map".into(),
             Self::Spy(n) => format!("Spy {n}"),

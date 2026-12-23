@@ -40,8 +40,10 @@ pub enum RowId {
     SpySet,
     /// Editor wrap and backup files.
     EditorSet,
-    /// BBS-Menu and Box-List.
+    /// BBS-Menu.
     Bbs,
+    /// Subscription rooms, buffer, and repeats.
+    SubSet,
     ColorsInput,
     ColorsMonitor,
     ColorsChannel,
@@ -71,7 +73,7 @@ pub enum RowId {
     Language,
     /// DOS `Zoom`. Off is JetBrains Mono Regular, on is Bold.
     Zoom,
-    /// Monospace size for Monitor, channel, BBS-Menu, and Box-List. Default 14.
+    /// Monospace size for Monitor, channel, BBS-Menu, and Subscription. Default 14.
     FontSize,
     Icons,
     PacketLen,
@@ -79,10 +81,10 @@ pub enum RowId {
     WordWrap,
     EditorBak,
     RefChannel,
-    /// Box-List reference channel. BBS-Menu uses [`Self::RefChannel`].
+    /// Legacy Box-List reference channel. Unused; Subscription uses UI destinations.
     ListChannel,
     InsertFromEditor,
-    /// Append editor lines to the Box-List.
+    /// Legacy Insert Box list. Unused.
     InsertBox,
     /// Monitor scrollback (`text_buffer[0]`).
     MonBuffer,
@@ -92,8 +94,16 @@ pub enum RowId {
     SpyBuffer,
     /// BBS-Menu scrollback.
     CheckBuffer,
-    /// Box-List scrollback.
+    /// Subscription scrollback.
     ListBuffer,
+    /// Times our Subscription chat is sent. Default 3.
+    SubRepeats,
+    /// Minutes between those sends. Default 10.
+    SubInterval,
+    /// WIDE1 or WIDE2 for UI frames, subscribed or not.
+    SubWide,
+    /// Highest WIDE hop we repeat. Default 2. 0 is off.
+    SubHops,
     /// Most stations kept on MHeard.
     MhStations,
     FileDrawer,
@@ -161,7 +171,7 @@ impl ColorSlot {
             Self::Channel => ("setup.colors_channel", "Colours of Channel window"),
             Self::Editor => ("setup.colors_editor", "Colours of Editor window"),
             Self::Check => ("setup.colors_bbs", "Colours of BBS window"),
-            Self::List => ("setup.colors_list", "Colours of Box-List window"),
+            Self::List => ("setup.colors_list", "Colours of Subscription window"),
             Self::Mh => ("setup.colors_mheard", "Colours of MHeard window"),
             Self::Spy => ("setup.colors_spy", "Colours of Spy window"),
             Self::State => ("setup.colors_state", "Colours of State window"),
@@ -197,6 +207,7 @@ impl RowId {
             Self::SpySet => ("setup.spy", "Spy"),
             Self::EditorSet => ("setup.editor", "Editor"),
             Self::Bbs => ("setup.bbs", "BBS"),
+            Self::SubSet => ("setup.subscriptions", "Subscription"),
             Self::Prompt => ("setup.prompt", "Remote control prompt"),
             Self::Remote => ("setup.remote", "Remote control"),
             Self::Backup => ("setup.backup", "Backup text buffers"),
@@ -226,7 +237,11 @@ impl RowId {
             Self::ChanBuffer => ("setup.chan_buffer", "Channel buffer"),
             Self::SpyBuffer => ("setup.spy_buffer", "Spy buffer"),
             Self::CheckBuffer => ("setup.bbs_buffer", "BBS buffer"),
-            Self::ListBuffer => ("setup.box_buffer", "Box buffer"),
+            Self::ListBuffer => ("setup.box_buffer", "Subscriptions buffer"),
+            Self::SubRepeats => ("setup.sub_repeats", "Subscription repeats"),
+            Self::SubInterval => ("setup.sub_interval", "Repeat interval"),
+            Self::SubWide => ("setup.sub_wide", "WIDE alias"),
+            Self::SubHops => ("setup.sub_hops", "Max WIDE hops"),
             Self::MhStations => ("setup.mh_stations", "Max stations"),
             Self::FileDrawer => ("setup.file_drawer", "File drawer"),
             Self::AutoSpy => ("setup.auto_spy", "Auto Spy"),
@@ -381,6 +396,7 @@ pub fn main_rows() -> Vec<Row> {
         (RowId::SpySet, RowKind::Submenu),
         (RowId::EditorSet, RowKind::Submenu),
         (RowId::Bbs, RowKind::Submenu),
+        (RowId::SubSet, RowKind::Submenu),
         (RowId::Use, RowKind::Exit),
     ])
 }
@@ -395,10 +411,11 @@ pub enum Group {
     Spy,
     Editor,
     Bbs,
+    Subscriptions,
 }
 
 impl Group {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Screen,
         Self::Station,
         Self::Channel,
@@ -406,6 +423,7 @@ impl Group {
         Self::Spy,
         Self::Editor,
         Self::Bbs,
+        Self::Subscriptions,
     ];
 
     pub fn row(self) -> RowId {
@@ -417,6 +435,7 @@ impl Group {
             Self::Spy => RowId::SpySet,
             Self::Editor => RowId::EditorSet,
             Self::Bbs => RowId::Bbs,
+            Self::Subscriptions => RowId::SubSet,
         }
     }
 }
@@ -465,12 +484,16 @@ pub fn group_rows(which: Group) -> Vec<Row> {
         ]),
         Group::Bbs => rows(&[
             (RowId::RefChannel, RowKind::Number),
-            (RowId::ListChannel, RowKind::Number),
             (RowId::FileDrawer, RowKind::Submenu),
             (RowId::InsertFromEditor, RowKind::Action),
-            (RowId::InsertBox, RowKind::Action),
             (RowId::CheckBuffer, RowKind::Number),
+        ]),
+        Group::Subscriptions => rows(&[
             (RowId::ListBuffer, RowKind::Number),
+            (RowId::SubRepeats, RowKind::Number),
+            (RowId::SubInterval, RowKind::Number),
+            (RowId::SubWide, RowKind::Toggle),
+            (RowId::SubHops, RowKind::Number),
         ]),
     }
 }

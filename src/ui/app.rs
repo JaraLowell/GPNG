@@ -356,12 +356,16 @@ impl UiApp {
         }
         self.append_active(format!("> {line}"));
 
-        if let Some((action, args)) = parse_line(&line) {
-            self.status = format!("remote {:?}: {args}", action);
-            if action == RemoteAction::Version {
-                self.append_active(format!("*** Graphic Packet (modern) / compat GP 1.63"));
+        // `//` commands stay on a QSO channel. Subscription and the other
+        // panes send the line as ordinary text.
+        if matches!(self.active, ActivePane::Channel(_)) {
+            if let Some((action, args)) = parse_line(&line) {
+                self.status = format!("remote {:?}: {args}", action);
+                if action == RemoteAction::Version {
+                    self.append_active(format!("*** Graphic Packet (modern) / compat GP 1.63"));
+                }
+                return;
             }
-            return;
         }
 
         let channel = match self.active {
@@ -520,7 +524,7 @@ impl UiApp {
         }
 
         const BBS: &str = " BBS-Menu ";
-        const BOX: &str = " Box-List ";
+        const BOX: &str = " Subscription ";
         // Last used linear cells after the channel buttons (same as the pixel UI).
         let extras_row = ((self.channels as usize) / 6).min(bar_rows.saturating_sub(1));
         lines[extras_row].push(Span::styled(
@@ -650,7 +654,7 @@ impl UiApp {
             ActivePane::Channel(n) => format!(" Channel {n} "),
             ActivePane::Editor => " Editor ".into(),
             ActivePane::Check => " Check ".into(),
-            ActivePane::List => " List ".into(),
+            ActivePane::List => " Subscription ".into(),
             ActivePane::Mh => " MH ".into(),
             ActivePane::Map => " Map ".into(),
             ActivePane::Spy(n) => format!(" Spy {n} "),

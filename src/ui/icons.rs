@@ -347,7 +347,7 @@ pub const TOOLBAR_SPY: &[usize] = &[12, 3, 10, 6, 9, 14, 15, 4];
 pub const TOOLBAR_EDITOR: &[usize] = &[12, 3, 10, 6, 2, 9, 5, 4];
 /// BBS-Menu strip — SAVE writes the menu pad. SORT and FIND stay.
 pub const TOOLBAR_BBS_MENU: &[usize] = &[12, 3, 10, 6, 9, 13, 16, 4];
-/// Box-List strip — SAVE writes the list pad. FIND stays.
+/// Subscription strip — SAVE writes the selected room. FIND is unused.
 pub const TOOLBAR_BOX_LIST: &[usize] = &[12, 3, 10, 6, 2, 9, 16, 4];
 
 /// Default / Monitor labels (kept for TUI).
@@ -473,7 +473,10 @@ mod fitted_toolbar {
             ["MHEARD", "DISCONNECT", "EMPTY", "EDIT"]
         );
 
-        assert_eq!(labels(&toolbar_fitted(ActivePane::Monitor, false, 8))[0], "MHEARD");
+        assert_eq!(
+            labels(&toolbar_fitted(ActivePane::Monitor, false, 8))[0],
+            "MHEARD"
+        );
         assert_eq!(
             labels(&toolbar_fitted(ActivePane::Monitor, false, 9))[..3],
             ["MHEARD", "CONNECT", "EDIT"]

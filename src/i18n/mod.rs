@@ -496,4 +496,3 @@ mod inet_help_tests {
         );
     }
 }
-

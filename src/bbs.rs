@@ -1,4 +1,7 @@
-//! DieBox `CHECK` and `LIST` lines for the BBS menu and the Box-List.
+//! DieBox `CHECK` and `LIST` lines for the BBS menu.
+//!
+//! The Subscription window does not read these lists. It keeps UI frames
+//! whose destination matches a subscribed room.
 //!
 //! The samples are the ones in the DieBox mailbox handbook (DB0HB):
 //! `1 DL8FAZ > ALLE......53 12.05.90 ALLE 611 10 Pr-Programme`

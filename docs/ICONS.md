@@ -65,7 +65,7 @@ Per-screen strips (`toolbar_for` in `icons.rs`):
 - Map: MHEARD EMPTY(MAP) SETUP MONITOR DOS SPY CONNECT EXIT
 - Editor: MHEARD EDIT SETUP MONITOR DOS SAVE LOAD EXIT
 - BBS-Menu: MHEARD EDIT SETUP MONITOR SAVE SORT FIND EXIT
-- Box-List: MHEARD EDIT SETUP MONITOR DOS SAVE FIND EXIT
+- Subscription: MHEARD EDIT SETUP MONITOR DOS SAVE FIND EXIT
 - Spy: MHEARD EDIT SETUP MONITOR SAVE SPY KILLSPY EXIT
 
 On a channel, DISCONNECT replaces CONNECT as soon as a connection attempt
@@ -73,7 +73,7 @@ starts. Press it to cancel before the handshake completes. KISS cancellation
 sends one DISC, stops connection retries, and frees the channel immediately;
 an established KISS link still waits for the normal disconnect acknowledgment.
 
-Channel tabs `1:`…`10:`, `BBS-Menu`, `Box-List` are **drawn chrome**, not
+Channel tabs `1:`…`10:`, `BBS-Menu`, `Subscription` are **drawn chrome**, not
 `ICONS.GP` bitmaps. The analog clock is BGI vector drawing, also not an icon.
 
 ## Modern use

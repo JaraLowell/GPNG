@@ -275,4 +275,3 @@ fn point_in_ring(lon: f64, lat: f64, ring: &[[f64; 2]]) -> bool {
     }
     inside
 }
-

@@ -8,7 +8,7 @@
 //! | 1..=16 | QSO channels |
 //! | 17..=26 | Spy 1..=10 |
 //! | 27 | BBS-Menu |
-//! | 28 | Box-List |
+//! | 28 | Subscription |
 //!
 //! Each setting has an apply mask: only those bits are meaningful. Monitor
 //! toggles write every bit in the mask; a channel/spy/BBS/List toggle flips
@@ -16,7 +16,7 @@
 
 use super::layout::ActivePane;
 
-/// Button rows in the channel bar (6 columns; BBS-Menu and Box-List last).
+/// Button rows in the channel bar (6 columns; BBS-Menu and Subscription last).
 ///
 /// Ten QSO channels + the two menus fit in two rows. More channels add a third
 /// row at the same cell height so the buttons stay large enough to click.

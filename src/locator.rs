@@ -500,4 +500,3 @@ fn parse_compressed_body(s: &str) -> Option<PositionFix> {
         from_aprs: true,
     })
 }
-

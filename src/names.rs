@@ -1021,4 +1021,3 @@ fn split_lines(text: &str) -> Vec<String> {
         .map(|l| l.trim_end_matches('\r').to_string())
         .collect()
 }
-

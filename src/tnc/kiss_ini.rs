@@ -927,4 +927,3 @@ fn expand_line(line: &str) -> (Vec<Action>, bool) {
 
     (actions, !suppress_cr)
 }
-

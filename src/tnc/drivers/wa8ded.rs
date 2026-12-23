@@ -567,4 +567,3 @@ impl Poller {
         Ok(())
     }
 }
-

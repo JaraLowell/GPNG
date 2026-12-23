@@ -102,6 +102,8 @@ pub struct Config {
     pub serial: SerialConfig,
     pub session: SessionConfig,
     pub buffers: BufferConfig,
+    /// Subscription rooms, per-room scrollback, and chat repeats.
+    pub subscriptions: SubscriptionConfig,
     pub paths: PathConfig,
     pub tnc: TncConfig,
     /// Extra radio on MQTT. The node is this PC, not a callsign. Plain TCP, no TLS.
@@ -120,6 +122,7 @@ impl Default for Config {
             serial: SerialConfig::default(),
             session: SessionConfig::default(),
             buffers: BufferConfig::default(),
+            subscriptions: SubscriptionConfig::default(),
             paths: PathConfig::default(),
             tnc: TncConfig::default(),
             mqtt: MqttConfig::default(),
@@ -226,6 +229,7 @@ impl Config {
         cfg.paths.log_dir = anchor_to(base, cfg.paths.log_dir);
         cfg.paths.spy_dir = anchor_to(base, cfg.paths.spy_dir);
         cfg.buffers.snap_steps();
+        cfg.normalize_subscriptions();
         Ok(cfg)
     }
 
@@ -241,11 +245,25 @@ impl Config {
             source,
         })?;
         upgrade_document(&text)
-            .map(|upgraded| upgraded.cfg)
+            .map(|upgraded| {
+                let mut cfg = upgraded.cfg;
+                cfg.normalize_subscriptions();
+                cfg
+            })
             .map_err(|source| ConfigError::Toml {
                 path: path.to_path_buf(),
                 source,
             })
+    }
+
+    /// Rooms live under `[subscriptions]`. An older file that only has
+    /// `session.subscriptions` is copied across once.
+    pub fn normalize_subscriptions(&mut self) {
+        if self.subscriptions.rooms.is_empty() && !self.session.subscriptions.is_empty() {
+            self.subscriptions.rooms = self.session.subscriptions.clone();
+        }
+        self.subscriptions.clamp();
+        self.session.subscriptions = self.subscriptions.rooms.clone();
     }
 
     /// Overlay values from a classic `CONFIG.GP` key=value document.
@@ -733,6 +751,12 @@ impl Config {
         put_key(path, "session", "bbs_channel", &s.bbs_channel.to_string())?;
         put_key(path, "session", "list_channel", &s.list_channel.to_string())?;
         put_key(path, "session", "file_drawer", &toml_string(&s.file_drawer))?;
+        put_key(
+            path,
+            "session",
+            "subscriptions",
+            &toml_string_list(&self.subscriptions.rooms),
+        )?;
         put_key(path, "session", "auto_spy", &toml_string_list(&s.auto_spy))?;
         put_key(
             path,
@@ -786,6 +810,17 @@ impl Config {
             "mh_buffer",
             &self.buffers.mh_buffer.to_string(),
         )?;
+        let rooms = toml_string_list(&self.subscriptions.rooms);
+        let body = format!(
+            "# Lines kept in each Subscription room.\nbuffer = {}\n# Times our chat is sent. 1 is once.\nrepeats = {}\n# Minutes between those sends.\ninterval_minutes = {}\n# WIDE alias answered for UI frames: 1 or 2. Applies whether or not we are subscribed.\nwide = {}\n# Highest WIDE hop we repeat. 0 is off.\nmax_hops = {}\n# UI destinations. ADD / DEL write this list.\nrooms = {rooms}\n",
+            self.subscriptions.buffer,
+            self.subscriptions.repeats,
+            self.subscriptions.interval_minutes,
+            self.subscriptions.wide,
+            self.subscriptions.max_hops,
+        );
+        upsert_toml_section(path, "subscriptions", &body)?;
+        put_key(path, "session", "subscriptions", &rooms)?;
         let c = &self.colors;
         for (key, value) in [
             ("clock_background", c.clock_background.as_str()),
@@ -1345,7 +1380,7 @@ pub struct SessionConfig {
     pub backup: bool,
     /// DOS `Zoom`. `1` is off (JetBrains Mono Regular). `2` is on (Bold).
     pub zoom: u32,
-    /// Monospace size for Monitor, channel, BBS-Menu, and Box-List. Default 14.
+    /// Monospace size for Monitor, channel, BBS-Menu, and Subscription. Default 14.
     #[serde(default = "default_pad_font_size")]
     pub pad_font_size: u32,
     pub prompt: String,
@@ -1372,10 +1407,13 @@ pub struct SessionConfig {
     pub editor_bak: bool,
     /// BBS-Menu reference channel.
     pub bbs_channel: u32,
-    /// Box-List reference channel.
+    /// Legacy Box-List reference channel. Kept so old Config.toml still loads.
     pub list_channel: u32,
-    /// Box-List file drawer name.
+    /// Legacy Box-List file drawer. Kept so old Config.toml still loads.
     pub file_drawer: String,
+    /// Older room list. `[subscriptions].rooms` is the live copy.
+    #[serde(default)]
+    pub subscriptions: Vec<String>,
     pub security: bool,
     pub remote: Vec<String>,
     pub no_remote: Vec<String>,
@@ -1409,7 +1447,7 @@ fn default_pad_font_size() -> u32 {
     14
 }
 
-/// Monitor, channel, BBS-Menu, and Box-List size. `0` is the default.
+/// Monitor, channel, BBS-Menu, and Subscription size. `0` is the default.
 pub fn clamp_pad_font(size: u32) -> u32 {
     let size = if size == 0 {
         default_pad_font_size()
@@ -1454,6 +1492,7 @@ impl Default for SessionConfig {
             bbs_channel: 1,
             list_channel: 1,
             file_drawer: String::new(),
+            subscriptions: Vec::new(),
             security: false,
             remote: Vec::new(),
             no_remote: Vec::new(),
@@ -1574,6 +1613,69 @@ impl Default for SessionChromeConfig {
     }
 }
 
+/// Subscription window settings (`[subscriptions]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubscriptionConfig {
+    /// Lines kept in each room pad.
+    pub buffer: u32,
+    /// Times our chat goes out. The first send counts. `1` is once.
+    pub repeats: u32,
+    /// Minutes between those sends.
+    pub interval_minutes: u32,
+    /// UI destinations the window listens to (`CQ`, `APZ001`, …).
+    pub rooms: Vec<String>,
+    /// WIDE alias we answer for UI frames: `1` or `2`.
+    pub wide: u32,
+    /// Highest `WIDEn-N` hop we repeat. `0` leaves UI frames alone.
+    pub max_hops: u32,
+}
+
+impl Default for SubscriptionConfig {
+    fn default() -> Self {
+        Self {
+            buffer: 512,
+            repeats: 3,
+            interval_minutes: 10,
+            rooms: Vec::new(),
+            wide: 1,
+            max_hops: 2,
+        }
+    }
+}
+
+impl SubscriptionConfig {
+    pub fn clamp(&mut self) {
+        self.buffer = nearest_buffer_step(self.buffer);
+        self.repeats = self.repeats.clamp(1, 9);
+        self.interval_minutes = self.interval_minutes.clamp(1, 24 * 60);
+        self.wide = if self.wide == 2 { 2 } else { 1 };
+        self.max_hops = self.max_hops.min(7);
+        let mut rooms = Vec::new();
+        for raw in &self.rooms {
+            let Some(dest) = crate::ui::subscribe::normalize_dest(raw) else {
+                continue;
+            };
+            if rooms
+                .iter()
+                .any(|have: &String| crate::ui::subscribe::dest_matches(have, &dest))
+            {
+                continue;
+            }
+            rooms.push(dest);
+            if rooms.len() >= crate::ui::subscribe::MAX_ROOMS {
+                break;
+            }
+        }
+        self.rooms = rooms;
+    }
+
+    /// How long a `{from, dest, payload}` stays known, so a later repeat is ignored.
+    pub fn seen_secs(&self) -> u64 {
+        u64::from(self.interval_minutes.max(1)) * u64::from(self.repeats.max(1)) * 60
+    }
+}
+
 /// Scroll-back sizes in lines (classic GP: ~80 columns).
 ///
 /// The menu offers [`BUFFER_STEPS`] for the sizes the windows actually keep.
@@ -1690,6 +1792,31 @@ mod buffer_step_tests {
         assert_eq!(super::step_buffer(128, -1), 128);
         assert_eq!(super::step_buffer(128, 1), 256);
         assert_eq!(super::step_buffer(4096, 1), 4096);
+    }
+
+    #[test]
+    fn subscription_defaults_and_legacy_rooms_survive_reload() {
+        let cfg = super::Config::default();
+        assert_eq!(cfg.subscriptions.buffer, 512);
+        assert_eq!(cfg.subscriptions.repeats, 3);
+        assert_eq!(cfg.subscriptions.interval_minutes, 10);
+        assert_eq!(cfg.subscriptions.wide, 1);
+        assert_eq!(cfg.subscriptions.max_hops, 2);
+
+        let path =
+            std::env::temp_dir().join(format!("gpng-sub-config-{}.toml", std::process::id()));
+        std::fs::write(&path, "[session]\nsubscriptions = [\"cq\", \"NEWS\"]\n").unwrap();
+        let mut loaded = super::Config::from_toml_file(&path).unwrap();
+        loaded.normalize_subscriptions();
+        assert_eq!(loaded.subscriptions.rooms, vec!["CQ", "NEWS"]);
+        loaded.subscriptions.rooms = vec!["BEACON".into()];
+        loaded.subscriptions.repeats = 2;
+        loaded.persist_setup(&path).unwrap();
+        let restored = super::Config::from_toml_file(&path).unwrap();
+        assert_eq!(restored.subscriptions.rooms, vec!["BEACON"]);
+        assert_eq!(restored.subscriptions.repeats, 2);
+        assert_eq!(restored.subscriptions.buffer, 512);
+        std::fs::remove_file(path).unwrap();
     }
 }
 
@@ -2609,7 +2736,9 @@ mod beacon_radio_tests {
         assert_eq!(restored.beacon.radio(2), radio);
         assert_eq!(restored.beacon.radio(crate::tnc::mqtt::MQTT_PORT), disabled);
         assert_eq!(restored.beacon.radio(3).text, "Original");
-        assert!(restored.beacon.for_radio(crate::tnc::mqtt::MQTT_PORT)
+        assert!(restored
+            .beacon
+            .for_radio(crate::tnc::mqtt::MQTT_PORT)
             .body_for_transmit()
             .unwrap()
             .is_none());

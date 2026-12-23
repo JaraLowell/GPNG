@@ -67,7 +67,8 @@ pub use payload::{
 pub use serial::{detect_serial_ports, DetectedPort};
 pub(crate) use session::{air_call_for_pair_reserved, occupied_ssid};
 pub use session::{
-    ChannelConfig, SessionCommand, SessionEvent, GUI_CHANNEL_MAX, GUI_CHANNEL_MIN, MODEM_CHANNEL_MAX,
+    ChannelConfig, SessionCommand, SessionEvent, GUI_CHANNEL_MAX, GUI_CHANNEL_MIN,
+    MODEM_CHANNEL_MAX,
 };
 pub use wa8ded_ini::{
     resolve_wa8ded_ini, section_lines as wa8ded_section_lines, timing_banner_fallback,

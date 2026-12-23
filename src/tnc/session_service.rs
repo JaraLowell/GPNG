@@ -1201,8 +1201,7 @@ impl HostSessions {
                         .iter()
                         .map(|(ours, theirs)| (ours.as_str(), theirs.as_str()))
                         .collect();
-                    let Some(local) =
-                        air_call_for_pair_reserved(&pool, &remote, &refs, &reserved)
+                    let Some(local) = air_call_for_pair_reserved(&pool, &remote, &refs, &reserved)
                     else {
                         self.tnc_of_ui.retain(|_, hardware| *hardware != tnc);
                         return (
@@ -1394,7 +1393,10 @@ mod channel_map {
                     .await
                     .unwrap();
                 commands.send(super::TncCommand::QueryTiming).await.unwrap();
-                assert!(matches!(driver_rx.recv().await, Some(super::TncCommand::QueryTiming)));
+                assert!(matches!(
+                    driver_rx.recv().await,
+                    Some(super::TncCommand::QueryTiming)
+                ));
 
                 if outgoing {
                     commands
@@ -1408,8 +1410,10 @@ mod channel_map {
                         .await
                         .unwrap();
                     let sent = driver_rx.recv().await.unwrap();
-                    assert!(matches!(sent, super::TncCommand::HostFrame { channel, ref data }
-                        if channel == port && ax25::parse_frame(data).unwrap().kind == ax25::Ax25FrameType::Sabm));
+                    assert!(
+                        matches!(sent, super::TncCommand::HostFrame { channel, ref data }
+                        if channel == port && ax25::parse_frame(data).unwrap().kind == ax25::Ax25FrameType::Sabm)
+                    );
                 }
                 let handshake = if outgoing {
                     ax25::build_ua("NL0MSK", "NL1AS", true)
@@ -1437,8 +1441,10 @@ mod channel_map {
                 .unwrap_or_else(|_| panic!("direct handshake failed: switch={switch}, outgoing={outgoing}"));
                 if !outgoing {
                     let sent = driver_rx.recv().await.unwrap();
-                    assert!(matches!(sent, super::TncCommand::HostFrame { channel, ref data }
-                        if channel == port && ax25::parse_frame(data).unwrap().kind == ax25::Ax25FrameType::Ua));
+                    assert!(
+                        matches!(sent, super::TncCommand::HostFrame { channel, ref data }
+                        if channel == port && ax25::parse_frame(data).unwrap().kind == ax25::Ax25FrameType::Ua)
+                    );
                 }
                 driver_events
                     .send(TncEvent::HostFrame {
@@ -1483,17 +1489,22 @@ mod channel_map {
             super::SabmDedup::default(),
         ));
         commands
-            .send(super::TncCommand::Session(SessionCommand::Configure(vec![ChannelConfig {
-                channel: 1,
-                port: 0,
-                local: "NL0MSK".into(),
-                elsewhere: false,
-                peer: None,
-            }])))
+            .send(super::TncCommand::Session(SessionCommand::Configure(vec![
+                ChannelConfig {
+                    channel: 1,
+                    port: 0,
+                    local: "NL0MSK".into(),
+                    elsewhere: false,
+                    peer: None,
+                },
+            ])))
             .await
             .unwrap();
         commands.send(super::TncCommand::QueryTiming).await.unwrap();
-        assert!(matches!(driver_rx.recv().await, Some(super::TncCommand::QueryTiming)));
+        assert!(matches!(
+            driver_rx.recv().await,
+            Some(super::TncCommand::QueryTiming)
+        ));
 
         let raw = ax25::build_sabm_via("BEER", "NL6MSK", &["NL0MSK", "NL1AS"]);
         driver_events
@@ -1512,12 +1523,20 @@ mod channel_map {
                     None => panic!("session service stopped before routing"),
                 }
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(routed.0, 0);
         assert_eq!(ax25::parse_frame(&routed.1).unwrap().next_hop(), "NL1AS");
-        assert!(driver_rx.try_recv().is_err(), "must not send a radio copy before routing");
+        assert!(
+            driver_rx.try_recv().is_err(),
+            "must not send a radio copy before routing"
+        );
         commands.send(super::TncCommand::Shutdown).await.unwrap();
-        assert!(matches!(driver_rx.recv().await, Some(super::TncCommand::Shutdown)));
+        assert!(matches!(
+            driver_rx.recv().await,
+            Some(super::TncCommand::Shutdown)
+        ));
         drop(driver_events);
         task.await.unwrap();
     }

@@ -231,4 +231,3 @@ fn spawn_detached(command: &mut Command) -> io::Result<()> {
     });
     Ok(())
 }
-

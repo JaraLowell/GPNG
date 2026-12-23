@@ -113,7 +113,7 @@ fn latin1_umlaut(ch: char) -> Option<u8> {
         .map(|(byte, _)| *byte)
 }
 
-/// Channel / BBS / Box-List bytes on the air.
+/// Channel / BBS / Subscription bytes on the air.
 ///
 /// Off is CP437 (`ä` → `0x84`). On is the shifted table (`ä` → `0xE4`).
 /// Every other character stays CP437. CR and LF stay CR and LF.

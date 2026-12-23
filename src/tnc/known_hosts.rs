@@ -302,4 +302,3 @@ pub fn wire_port(logical_ports: &[u8], logical: u8) -> Option<u8> {
         .position(|port| *port == logical)
         .and_then(|index| u8::try_from(index).ok())
 }
-

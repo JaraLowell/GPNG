@@ -312,4 +312,3 @@ mod version_tests {
         assert!(!plausible_version(b"\x00\x00"));
     }
 }
-

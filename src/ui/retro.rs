@@ -218,10 +218,7 @@ fn entry_hit(
 fn step_keys(rect: Rect, shift: Vec2) -> (Rect, Rect) {
     let size = Vec2::new(22.0, 18.0);
     let y = rect.center().y - size.y * 0.5 + shift.y;
-    let plus = Rect::from_min_size(
-        egui::pos2(rect.right() - 8.0 - size.x + shift.x, y),
-        size,
-    );
+    let plus = Rect::from_min_size(egui::pos2(rect.right() - 8.0 - size.x + shift.x, y), size);
     let minus = Rect::from_min_size(egui::pos2(plus.left() - 4.0 - size.x, y), size);
     (minus, plus)
 }

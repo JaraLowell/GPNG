@@ -7,7 +7,7 @@ Reference PNGs live in `docs/screenshots/`.
 ```text
 ┌── purple pre-write (history ~10 + 3-line compose) ──┬─ analog clock ─┐
 ├── channel buttons (2×6) ────────────────────────────┤  tall column   │
-│ 1…10 / BBS-Menu / Box-List                          │  spans all 3   │
+│ 1…10 / BBS-Menu / Subscription                      │  spans all 3   │
 ├── magenta status grid (same height as channels) ────┤                │
 │ ┌──────────┬─────────────────┬──────────────┐       │                │
 │ │ Monitor  │ Monitor Mode: … │ Buffers: n   │ row1  │                │

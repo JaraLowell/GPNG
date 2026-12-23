@@ -204,7 +204,6 @@ pub fn run(
     }
 }
 
-
 fn run_link(
     serial: &SerialConfig,
     tnc_cfg: &TncConfig,
@@ -266,8 +265,15 @@ fn run_link(
 
     loop {
         while let Ok(cmd) = commands.try_recv() {
-            match accept_command(&mut link, serial, tnc_cfg, events, &mut stream, &mut sense, cmd)
-            {
+            match accept_command(
+                &mut link,
+                serial,
+                tnc_cfg,
+                events,
+                &mut stream,
+                &mut sense,
+                cmd,
+            ) {
                 Ok(Drive::Stop) => return super::super::reconnect::Attempt::Stop,
                 Ok(Drive::Parked) => return super::super::reconnect::Attempt::Parked,
                 Ok(_) => {}
@@ -535,9 +541,8 @@ fn handle_command(
                 *link = KissLink::open(serial, tnc_cfg)?;
                 link.watch(events.clone());
                 let label = crate::tnc::modem_name(serial, tnc_cfg);
-                let _ = events.blocking_send(TncEvent::Status(format!(
-                    "TCP OPEN {label} — KISS listen"
-                )));
+                let _ = events
+                    .blocking_send(TncEvent::Status(format!("TCP OPEN {label} — KISS listen")));
             } else {
                 link.leave_kiss_for_commands(tnc_cfg.kiss_dtr_pulse);
                 if let Err(err) = run_kiss_init(link, tnc_cfg) {
@@ -1023,4 +1028,3 @@ mod wire_tests {
         ));
     }
 }
-

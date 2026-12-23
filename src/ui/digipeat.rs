@@ -26,8 +26,11 @@ impl Digipeater {
         now: Instant,
     ) -> Option<Forward> {
         let own = |call: &str| {
-            let base = crate::cipher::base_call(call);
-            !base.is_empty() && ours.iter().any(|our| crate::cipher::base_call(our) == base)
+            let base = crate::cipher::base_call(call.trim().trim_end_matches('*'));
+            !base.is_empty()
+                && ours
+                    .iter()
+                    .any(|our| crate::cipher::base_call(our.trim().trim_end_matches('*')) == base)
         };
         if own(&frame.src) || frame.via.iter().any(|hop| own(hop)) {
             return None;

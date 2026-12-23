@@ -6,9 +6,8 @@
 pub mod ansi;
 pub mod app;
 mod beacon;
-mod digipeat;
-mod via_routes;
 pub mod channel_bits;
+mod digipeat;
 pub mod editor;
 pub mod gui;
 pub mod icons;
@@ -20,7 +19,9 @@ pub mod padlog;
 pub mod retro;
 pub mod session;
 pub mod setup;
+pub mod subscribe;
 pub mod theme;
+mod via_routes;
 
 use std::path::PathBuf;
 

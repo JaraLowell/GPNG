@@ -3,13 +3,14 @@
 //! Files under `[paths].log_dir`/`PADS/`:
 //! `monitor.txt`, `ch01.txt`…, `spy01.txt`…, `bbs.txt`, `box.txt`.
 //!
-//! Channel, BBS, and Box-List rows: green is what we sent, white is what
-//! we received. On the monitor, every payload uses the inverse colour.
-//! A received `fm … to …` header uses the foreground colour. A header we
-//! sent uses Info / Error, so a transmission stands apart from what
-//! arrived. Those colours are applied when the pad is drawn, so a setup
-//! change recolours the lines already on screen. Orange System lines are
-//! never written.
+//! Channel and BBS rows: green is what we sent, white is what we received.
+//! On the monitor, every payload uses the inverse colour. A received
+//! `fm … to …` header uses the foreground colour. A header we sent uses
+//! Info / Error, so a transmission stands apart from what arrived.
+//! Subscription chat uses those same Monitor header and payload colours
+//! for every station, including our own. Those colours are applied when
+//! the pad is drawn, so a setup change recolours the lines already on
+//! screen. Orange System lines are never written.
 //!
 //! Record format: `W|text` (own) or `G|text` (incoming).
 
@@ -24,7 +25,7 @@ use eframe::egui::{Color32, FontId};
 
 use super::links::{self, TextLink};
 
-/// Default monospace size for the Monitor, channel, BBS-Menu, and Box-List pads.
+/// Default monospace size for the Monitor, channel, BBS-Menu, and Subscription pads.
 pub const PAD_FONT_SIZE: f32 = 14.0;
 
 /// Theme Setup value as a monospace point size. `0` stays at [`PAD_FONT_SIZE`].
@@ -155,7 +156,10 @@ impl TextPad {
         for (part, style) in decoder.push_text(line, allow_color) {
             for (i, segment) in part.split('\n').enumerate() {
                 if i > 0 {
-                    rows.push((indent.to_string(), monitor_paint_runs(indent, MONITOR_PAYLOAD)));
+                    rows.push((
+                        indent.to_string(),
+                        monitor_paint_runs(indent, MONITOR_PAYLOAD),
+                    ));
                 }
                 let part = crate::tnc::ax25::escape_monitor_text(segment);
                 let (text, runs) = rows.last_mut().expect("monitor row");
@@ -348,6 +352,77 @@ impl TextPad {
         )
     }
 
+    /// Subscription chat. Same Monitor header / payload colours for every
+    /// station, including our own. Rows stay at the left, unlike the monitor indent.
+    pub fn layout_job_subscription_links(
+        &self,
+        columns: usize,
+        header: Color32,
+        payload: Color32,
+        umlaut: bool,
+        font_px: f32,
+    ) -> (LayoutJob, Vec<TextLink>) {
+        self.layout_job_wrapped_indent(
+            columns,
+            false,
+            umlaut,
+            false,
+            Some((header, payload)),
+            None,
+            None,
+            font_px,
+        )
+    }
+
+    /// Date / time / from row, stored as a monitor header role.
+    pub fn push_subscription_header(&mut self, kind: PadKind, line: impl Into<String>) {
+        self.push_subscription_row(kind, line.into(), MONITOR_FM);
+    }
+
+    /// Payload row, stored as a monitor payload role.
+    pub fn push_subscription_payload(&mut self, kind: PadKind, line: impl Into<String>) {
+        self.push_subscription_row(kind, line.into(), MONITOR_PAYLOAD);
+    }
+
+    fn push_subscription_row(&mut self, kind: PadKind, line: String, base: Color32) {
+        let line = crate::tnc::ax25::escape_monitor_text(&line);
+        let runs = monitor_paint_runs(&line, base);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.lines.push_back(PadLine {
+            kind,
+            text: line,
+            runs,
+            seq,
+            nowrap: false,
+        });
+        while self.lines.len() > self.max_lines {
+            self.lines.pop_front();
+        }
+    }
+
+    /// Subscription log. Header rows and payload rows keep monitor roles.
+    pub fn load_subscription_log(&mut self, path: &Path) {
+        let Ok(file) = File::open(path) else {
+            return;
+        };
+        for raw in BufReader::new(file).lines().map_while(Result::ok) {
+            let Some((tag, text)) = raw.split_once('|') else {
+                continue;
+            };
+            let kind = match tag {
+                "W" | "w" | "O" | "o" => PadKind::Own,
+                "G" | "g" | "I" | "i" => PadKind::Incoming,
+                _ => continue,
+            };
+            if super::subscribe::is_message_header(text) {
+                self.push_subscription_header(kind, text);
+            } else {
+                self.push_subscription_payload(kind, text);
+            }
+        }
+    }
+
     /// Spy pad. Heard lines use `fg`; the other side uses `inverse`.
     pub fn layout_job_spy(
         &self,
@@ -393,7 +468,7 @@ impl TextPad {
         .0
     }
 
-    /// Channel, BBS-Menu, and Box-List. `umlaut` maps the seven Latin-1
+    /// Channel, BBS-Menu, and Subscription. `umlaut` maps the seven Latin-1
     /// glyphs back to äöüÄÖÜß. The stored row stays CP437, so turning the
     /// button off shows the shift again.
     pub fn layout_job_channel(&self, columns: usize, umlaut: bool, font_px: f32) -> LayoutJob {
@@ -695,6 +770,11 @@ pub fn bbs_path(log_dir: &Path) -> PathBuf {
 
 pub fn box_path(log_dir: &Path) -> PathBuf {
     pads_dir(log_dir).join("box.txt")
+}
+
+/// One Subscription room (`CQ`, `APZ001`, …).
+pub fn subscription_path(log_dir: &Path, dest: &str) -> PathBuf {
+    super::subscribe::log_path(log_dir, dest)
 }
 
 /// Role colour stored on the row. Foreground and inverse replace these at draw time.
@@ -1128,9 +1208,10 @@ mod tests {
         assert!(second.runs.iter().any(|run| {
             run.text == "second" && run.ansi.is_some_and(|style| style.fg == Some(31))
         }));
-        assert!(second.runs.iter().any(|run| {
-            run.text == "<0x07>" && run.color == MONITOR_HEX && run.ansi.is_none()
-        }));
+        assert!(second
+            .runs
+            .iter()
+            .any(|run| { run.text == "<0x07>" && run.color == MONITOR_HEX && run.ansi.is_none() }));
     }
 
     #[test]
@@ -1160,7 +1241,11 @@ mod tests {
             assert!(row.starts_with("   "), "{row:?}");
             assert!(row.chars().count() <= 16, "{row:?}");
         }
-        let joined: String = rows.iter().map(|row| row.trim()).collect::<Vec<_>>().join(" ");
+        let joined: String = rows
+            .iter()
+            .map(|row| row.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
         assert_eq!(joined, "alpha bravo charlie delta echo foxtrot");
     }
 
@@ -1169,10 +1254,7 @@ mod tests {
         let mut pad = TextPad::new(8);
         pad.push_monitor(PadKind::Incoming, "   before <0x1c> after");
         let rows = rows_of(&pad, 24);
-        assert!(
-            rows.iter().any(|row| row.contains("<0x1c>")),
-            "{rows:?}"
-        );
+        assert!(rows.iter().any(|row| row.contains("<0x1c>")), "{rows:?}");
 
         let mut narrow = TextPad::new(8);
         narrow.push_monitor(PadKind::Incoming, "   <0x1c>");
@@ -1195,4 +1277,3 @@ mod tests {
         }
     }
 }
-

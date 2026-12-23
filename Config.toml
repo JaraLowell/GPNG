@@ -58,6 +58,8 @@ editor_bak = false
 bbs_channel = 2
 list_channel = 1
 file_drawer = ""
+# Older Subscription room list. The live list is `[subscriptions].rooms`.
+subscriptions = []
 # Legacy LOG. When true, a disconnect appends one line to data/LOG/<base call>.GPL.
 log = false
 # Legacy UTC. Minutes added to the PC clock for that journal line.
@@ -110,6 +112,22 @@ input_buffer = 200
 # Newlines are `\n` and stay inside the packet; they do not each start one.
 # 144Mhz 255 and up
 packet_payload = 128
+
+[subscriptions]
+# Lines kept in each Subscription room.
+buffer = 512
+# Times our chat is sent. 1 is once. The first send counts.
+repeats = 3
+# Minutes between those sends.
+interval_minutes = 10
+# WIDE alias answered for UI frames: 1 or 2. Applies whether or not we
+# are subscribed to that destination.
+wide = 1
+# Highest WIDE hop we repeat. 0 leaves those frames alone. Default 2.
+max_hops = 2
+# UI destinations. APRS and packet UI frames whose destination matches a
+# room are stored there. ADD / DEL write this list.
+rooms = []
 
 [paths]
 # Legacy: USERDIR, EXTERNALDIR, SAVEDIR, LOGDIR, SPYDIR

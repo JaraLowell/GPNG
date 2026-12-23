@@ -25,15 +25,16 @@ macros), and `docs/TRANSFER.md` (AutoBin / 7Plus).
 | ALT-T send menu (text / raw / AutoBin / editor) | **Missing** | AutoBin and 7+ already run via session bar / `//RPrg` / `//WPrg` / `//Read` |
 | Transfer resume after quit | **Missing** | Progress strip is live; resume is not |
 | Continuous channel save | **Missing** | ALT-S invokes the current window's SAVE action instead |
-| ALT-F send file (channel) | **Missing** | On BBS/Box-List ALT-F finds |
+| ALT-F send file (channel) | **Missing** | On BBS-Menu ALT-F finds |
 | Marked QSO → editor (Ctrl-K / drag-select) | **Missing** | |
 | Print to LPT / DefaultPrint | **Missing** | Keys parsed in legacy config only |
 | DieBox `(BIN)` mail via AutoBin on READ | **Partial** | Channel AutoBin works; CHECK `(BIN)` titles are not special-cased |
 
-### Mailbox lists (BBS-Menu / Box-List)
+### Mailbox lists (BBS-Menu)
 
-DieBox `CHECK` / `LIST` on the setup reference channel: **done** (mark, READ,
-find, sort, replace/append). Still open:
+DieBox `CHECK` on the BBS reference channel: **done** (mark, READ,
+find, sort, replace/append). The old Box-List pane is now **Subscription**:
+UI frames (APRS or packet) whose **destination** matches a room. Still open:
 
 | Gap | Status | Notes |
 |-----|--------|-------|
@@ -128,11 +129,31 @@ Full command / macro table: `docs/COMPATIBILITY.md`.
 - **ALT-Z / Theme Zoom** — bold console font on/off (not DOS VGA zoom).
 - **Session chrome bits** — umlaut, softscroll, echo, bell, 7+, remote are
   per-slot bit masks in `[session.chrome]`. Monitor toggles set every bit that
-  setting uses; a channel / spy / BBS / Box-List toggle flips only that slot.
+  setting uses; a channel / spy / BBS / Subscription toggle flips only that slot.
   7+ and remote apply to QSO channels only.
 - **7Plus / AutoBin / Transfer80** — live on KISS with DOS GP; see `docs/TRANSFER.md`.
-- **DieBox BBS-Menu / Box-List** — live client for `CHECK` / `LIST` on the
-  reference channel.
+- **DieBox BBS-Menu** — live client for `CHECK` on the BBS reference channel.
+- **Subscription** — UI destinations (`CQ`, APRS tocalls) in `[subscriptions]`.
+  Setup has its own Subscription menu under BBS: buffer, repeats, interval,
+  WIDE alias (`1` or `2`), and max hops (default 2). Any UI frame whose next
+  hop is that WIDE alias is counted down and our call is inserted, including
+  destinations we are not subscribed to. A path that already carries our call
+  is shown on the Monitor and not sent again. The same from and payload is
+  relayed once, even if the hop count comes back lower.
+  WIDE frames are repeated whether or not the digipeater is on. A frame that
+  already carries our call is shown on the Monitor and not sent again.
+  With the digipeater on, UI frames that have no WIDE hop are repeated as well
+  and our call is added. Off, those frames are not repeated, unless a route
+  names the radio. The digipeater also leaves a frame that already carries our call.
+  ADD Sub / DEL Sub / Clear sit in the left room column so the chat starts at the top.
+  Clear empties the selected room.
+  Room buttons blink on unread. The log uses Monitor colours: green
+  `{date} {time} {from}`, inverse payload, left-aligned. Each room keeps
+  `buffer` lines (default 512). Our chat goes out as UI to the selected dest,
+  then repeats (`repeats`, default 3) every `interval_minutes` (default 10).
+  A later copy with the same from, destination, and payload is not shown again.
+  Rooms and the repeat queue survive a reload. A `//` line in a room is chat;
+  those commands run on a QSO channel only.
 
 ---
 
