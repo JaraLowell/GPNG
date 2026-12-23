@@ -881,20 +881,26 @@ fn build_ui_hops(dest: &str, src: &str, via: &[(&str, bool)], info: &[u8]) -> Ve
     })
 }
 
-/// True for `WIDE1` or `WIDE2`, with or without a hop count. The H-bit star is ignored.
+/// True for `WIDE1` … `WIDE8`, with or without a hop count. The H-bit star is ignored.
 pub fn wide_call(call: &str) -> bool {
-    let call = call.trim().trim_end_matches('*');
-    let base = call.split('-').next().unwrap_or(call).to_ascii_uppercase();
-    base == "WIDE1" || base == "WIDE2"
+    wide_name(call).is_some()
 }
 
-/// True when the path contains `WIDE1` or `WIDE2`, repeated or not.
+/// `WIDEx` hop request, `1..=8`. The H-bit star is ignored.
+fn wide_name(call: &str) -> Option<u8> {
+    let call = call.trim().trim_end_matches('*');
+    let base = call.split('-').next().unwrap_or(call).to_ascii_uppercase();
+    let n = base.strip_prefix("WIDE")?.parse::<u8>().ok()?;
+    (1..=8).contains(&n).then_some(n)
+}
+
+/// True when the path contains a `WIDEx` hop, repeated or not.
 /// Those frames follow the WIDE rules. The transparent digipeater repeats the others.
 pub fn has_wide_hop(frame: &Ax25Frame) -> bool {
     frame.via.iter().any(|hop| wide_call(hop))
 }
 
-/// True while a `WIDE1` or `WIDE2` hop has not repeated yet.
+/// True while a `WIDEx` hop has not repeated yet.
 pub fn pending_wide_hop(frame: &Ax25Frame) -> bool {
     frame
         .via
@@ -903,25 +909,22 @@ pub fn pending_wide_hop(frame: &Ax25Frame) -> bool {
         .any(|(i, hop)| !frame.repeated.get(i).copied().unwrap_or(false) && wide_call(hop))
 }
 
-/// `WIDE1-1` / `WIDE2-2`. The H-bit star is ignored. Other aliases are `None`.
+/// `WIDEx-y`: `x` is the hops requested, `y` is the hops still left.
+/// The H-bit star is ignored. Other aliases are `None`.
 pub fn wide_alias(call: &str) -> Option<(u8, u8)> {
     let call = call.trim().trim_end_matches('*');
     let (base, ssid) = call.split_once('-')?;
-    let base = base.to_ascii_uppercase();
-    let n = base.strip_prefix("WIDE")?.parse::<u8>().ok()?;
-    if n != 1 && n != 2 {
-        return None;
-    }
+    let n = wide_name(base)?;
     let ssid = ssid.parse::<u8>().ok()?;
     Some((n, ssid))
 }
 
-/// Repeat a UI frame whose next hop is the configured `WIDE{n}-x`.
+/// Repeat a UI frame whose next hop is `WIDEx-y`.
 ///
-/// The hop count comes down by one and our call is inserted in front of it,
-/// with the H bit set. `WIDE1-1` becomes `MYCALL*,WIDE1-0*`. `None` when this
-/// frame is not ours to repeat.
-pub fn digipeat_wide(frame: &Ax25Frame, mycall: &str, wide: u8, max_hops: u8) -> Option<Vec<u8>> {
+/// `x` stays, `y` comes down by one, and our call is inserted in front,
+/// with the H bit set. `WIDE2-2` becomes `MYCALL*,WIDE2-1`. `WIDE2-1`
+/// becomes `MYCALL*,WIDE2*`. `None` when this frame is not ours to repeat.
+pub fn digipeat_wide(frame: &Ax25Frame, mycall: &str, max_hops: u8) -> Option<Vec<u8>> {
     if frame.kind != Ax25FrameType::Ui || max_hops == 0 {
         return None;
     }
@@ -939,7 +942,7 @@ pub fn digipeat_wide(frame: &Ax25Frame, mycall: &str, wide: u8, max_hops: u8) ->
         .find(|(i, _)| !frame.repeated.get(*i).copied().unwrap_or(false))
         .map(|(i, _)| i)?;
     let (n, ssid) = wide_alias(&frame.via[idx])?;
-    if n != wide || ssid == 0 || ssid > max_hops {
+    if ssid == 0 || ssid > n || n > max_hops || n > 8 {
         return None;
     }
     if frame.via.len() + 1 > AX25_VIA_CAP {
@@ -1499,38 +1502,44 @@ mod address_validation_tests {
 
     #[test]
     fn wide_hop_counts_down_and_inserts_our_call() {
-        let raw = build_ui("CQ", "DL1ABC", &["WIDE1-2"], b"hello");
+        let raw = build_ui("CQ", "DL1ABC", &["WIDE2-2"], b"hello");
         let frame = parse_frame(&raw).expect("UI");
-        let out = digipeat_wide(&frame, "PA0XYZ", 1, 2).expect("repeat");
+        let out = digipeat_wide(&frame, "PA0XYZ", 2).expect("repeat");
         let heard = parse_frame(&out).expect("relayed");
         assert_eq!(heard.src, "DL1ABC");
         assert_eq!(heard.dest, "CQ");
-        assert_eq!(heard.via, vec!["PA0XYZ", "WIDE1-1"]);
+        assert_eq!(heard.via, vec!["PA0XYZ", "WIDE2-1"]);
         assert_eq!(heard.repeated, vec![true, false]);
         assert_eq!(heard.info, b"hello");
 
-        let last = digipeat_wide(&heard, "PB0AAA", 1, 2).expect("last hop");
+        let last = digipeat_wide(&heard, "PB0AAA", 2).expect("last hop");
         let done = parse_frame(&last).expect("done");
-        assert_eq!(done.via, vec!["PA0XYZ", "PB0AAA", "WIDE1"]);
+        assert_eq!(done.via, vec!["PA0XYZ", "PB0AAA", "WIDE2"]);
         assert_eq!(done.repeated, vec![true, true, true]);
     }
 
     #[test]
-    fn wide_hop_ignores_the_other_alias_and_a_short_limit() {
+    fn wide_hop_counts_the_requested_hops_down() {
         let raw = build_ui("CQ", "DL1ABC", &["WIDE2-2"], b"hello");
         let frame = parse_frame(&raw).expect("UI");
-        assert!(digipeat_wide(&frame, "PA0XYZ", 1, 2).is_none());
-        assert!(digipeat_wide(&frame, "PA0XYZ", 2, 1).is_none());
-        assert!(digipeat_wide(&frame, "PA0XYZ", 2, 2).is_some());
-        assert!(digipeat_wide(&frame, "DL1ABC", 2, 2).is_none());
-        let out = digipeat_wide(&frame, "PA0XYZ", 2, 2).expect("first hop");
+        assert!(digipeat_wide(&frame, "PA0XYZ", 1).is_none());
+        assert!(digipeat_wide(&frame, "PA0XYZ", 2).is_some());
+        assert!(digipeat_wide(&frame, "DL1ABC", 2).is_none());
+        let out = digipeat_wide(&frame, "PA0XYZ", 2).expect("first hop");
         let heard = parse_frame(&out).expect("our call is now in the path");
-        assert!(digipeat_wide(&heard, "PA0XYZ", 2, 2).is_none());
+        assert_eq!(heard.via, vec!["PA0XYZ", "WIDE2-1"]);
+        assert!(digipeat_wide(&heard, "PA0XYZ", 2).is_none());
+
+        let far = build_ui("CQ", "DL1ABC", &["WIDE8-8"], b"hello");
+        let far = parse_frame(&far).expect("UI");
+        let out = digipeat_wide(&far, "PA0XYZ", 8).expect("eight hops");
+        let heard = parse_frame(&out).expect("relayed");
+        assert_eq!(heard.via, vec!["PA0XYZ", "WIDE8-7"]);
     }
 
     #[test]
     fn transparent_digipeat_leaves_wide_frames_and_our_own_path() {
-        let wide = build_ui("CQ", "DL1ABC", &["WIDE1-2"], b"hello");
+        let wide = build_ui("CQ", "DL1ABC", &["WIDE2-2"], b"hello");
         let frame = parse_frame(&wide).expect("UI");
         assert!(has_wide_hop(&frame));
         assert!(digipeat_beacon(&wide, "PA0XYZ").is_none());
@@ -1545,10 +1554,10 @@ mod address_validation_tests {
         let named = build_ui("CQ", "DL1ABC", &["PA0XYZ"], b"hello");
         assert!(digipeat_beacon(&named, "PA0XYZ").is_none());
 
-        let done = digipeat_wide(&frame, "PA0XYZ", 1, 2).expect("count down");
+        let done = digipeat_wide(&frame, "PA0XYZ", 2).expect("count down");
         let heard_wide = parse_frame(&done).expect("our call is now in the path");
-        assert!(digipeat_wide(&heard_wide, "PA0XYZ", 1, 2).is_none());
-        let again = digipeat_wide(&heard_wide, "PB0AAA", 1, 2).expect("last hop");
+        assert!(digipeat_wide(&heard_wide, "PA0XYZ", 2).is_none());
+        let again = digipeat_wide(&heard_wide, "PB0AAA", 2).expect("last hop");
         let finished = parse_frame(&again).expect("finished");
         assert!(has_wide_hop(&finished));
         assert!(!pending_wide_hop(&finished));

@@ -257,12 +257,34 @@ impl Config {
     }
 
     /// Rooms live under `[subscriptions]`. An older file that only has
-    /// `session.subscriptions` is copied across once.
+    /// `session.subscriptions` is copied across once. No rooms at all
+    /// becomes `GLOBAL` and `GPNG`.
     pub fn normalize_subscriptions(&mut self) {
-        if self.subscriptions.rooms.is_empty() && !self.session.subscriptions.is_empty() {
-            self.subscriptions.rooms = self.session.subscriptions.clone();
+        let defaults = ["GLOBAL", "GPNG"];
+        let rooms_are_default = self.subscriptions.rooms.is_empty()
+            || (self.subscriptions.rooms.len() == defaults.len()
+                && self
+                    .subscriptions
+                    .rooms
+                    .iter()
+                    .zip(defaults)
+                    .all(|(have, want)| have.eq_ignore_ascii_case(want)));
+        if rooms_are_default && !self.session.subscriptions.is_empty() {
+            let legacy_is_default = self.session.subscriptions.len() == defaults.len()
+                && self
+                    .session
+                    .subscriptions
+                    .iter()
+                    .zip(defaults)
+                    .all(|(have, want)| have.eq_ignore_ascii_case(want));
+            if self.subscriptions.rooms.is_empty() || !legacy_is_default {
+                self.subscriptions.rooms = self.session.subscriptions.clone();
+            }
         }
         self.subscriptions.clamp();
+        if self.subscriptions.rooms.is_empty() {
+            self.subscriptions.rooms = defaults.iter().map(|room| (*room).to_string()).collect();
+        }
         self.session.subscriptions = self.subscriptions.rooms.clone();
     }
 
@@ -812,11 +834,10 @@ impl Config {
         )?;
         let rooms = toml_string_list(&self.subscriptions.rooms);
         let body = format!(
-            "# Lines kept in each Subscription room.\nbuffer = {}\n# Times our chat is sent. 1 is once.\nrepeats = {}\n# Minutes between those sends.\ninterval_minutes = {}\n# WIDE alias answered for UI frames: 1 or 2. Applies whether or not we are subscribed.\nwide = {}\n# Highest WIDE hop we repeat. 0 is off.\nmax_hops = {}\n# UI destinations. ADD / DEL write this list.\nrooms = {rooms}\n",
+            "# Lines kept in each Subscription room.\nbuffer = {}\n# Times our chat is sent. 1 is once.\nrepeats = {}\n# Minutes between those sends.\ninterval_minutes = {}\n# WIDEx-y hops requested on our Subscription sends, and the highest WIDEx we repeat.\n# 2 goes out as WIDE2-2. 0 is off. At most 8.\nmax_hops = {}\n# UI destinations. ADD / DEL write this list. Empty becomes GLOBAL and GPNG.\nrooms = {rooms}\n",
             self.subscriptions.buffer,
             self.subscriptions.repeats,
             self.subscriptions.interval_minutes,
-            self.subscriptions.wide,
             self.subscriptions.max_hops,
         );
         upsert_toml_section(path, "subscriptions", &body)?;
@@ -1625,9 +1646,9 @@ pub struct SubscriptionConfig {
     pub interval_minutes: u32,
     /// UI destinations the window listens to (`CQ`, `APZ001`, …).
     pub rooms: Vec<String>,
-    /// WIDE alias we answer for UI frames: `1` or `2`.
-    pub wide: u32,
-    /// Highest `WIDEn-N` hop we repeat. `0` leaves UI frames alone.
+    /// Hops requested on our Subscription sends, as `WIDEn-n`. Default `2` is `WIDE2-2`.
+    /// The same number is the highest `WIDEx` we repeat. `0` leaves UI frames alone
+    /// and sends with no WIDE path. At most `8`.
     pub max_hops: u32,
 }
 
@@ -1637,8 +1658,7 @@ impl Default for SubscriptionConfig {
             buffer: 512,
             repeats: 3,
             interval_minutes: 10,
-            rooms: Vec::new(),
-            wide: 1,
+            rooms: vec!["GLOBAL".into(), "GPNG".into()],
             max_hops: 2,
         }
     }
@@ -1649,8 +1669,7 @@ impl SubscriptionConfig {
         self.buffer = nearest_buffer_step(self.buffer);
         self.repeats = self.repeats.clamp(1, 9);
         self.interval_minutes = self.interval_minutes.clamp(1, 24 * 60);
-        self.wide = if self.wide == 2 { 2 } else { 1 };
-        self.max_hops = self.max_hops.min(7);
+        self.max_hops = self.max_hops.min(8);
         let mut rooms = Vec::new();
         for raw in &self.rooms {
             let Some(dest) = crate::ui::subscribe::normalize_dest(raw) else {
@@ -1800,8 +1819,8 @@ mod buffer_step_tests {
         assert_eq!(cfg.subscriptions.buffer, 512);
         assert_eq!(cfg.subscriptions.repeats, 3);
         assert_eq!(cfg.subscriptions.interval_minutes, 10);
-        assert_eq!(cfg.subscriptions.wide, 1);
         assert_eq!(cfg.subscriptions.max_hops, 2);
+        assert_eq!(cfg.subscriptions.rooms, vec!["GLOBAL", "GPNG"]);
 
         let path =
             std::env::temp_dir().join(format!("gpng-sub-config-{}.toml", std::process::id()));
@@ -1816,6 +1835,10 @@ mod buffer_step_tests {
         assert_eq!(restored.subscriptions.rooms, vec!["BEACON"]);
         assert_eq!(restored.subscriptions.repeats, 2);
         assert_eq!(restored.subscriptions.buffer, 512);
+
+        std::fs::write(&path, "[subscriptions]\nrooms = []\n").unwrap();
+        let empty = super::Config::from_toml_file(&path).unwrap();
+        assert_eq!(empty.subscriptions.rooms, vec!["GLOBAL", "GPNG"]);
         std::fs::remove_file(path).unwrap();
     }
 }

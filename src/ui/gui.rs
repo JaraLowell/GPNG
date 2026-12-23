@@ -4690,7 +4690,6 @@ impl GpGuiApp {
         let Some(raw) = ax25::digipeat_wide(
             frame,
             self.cfg.primary_mycall(),
-            self.cfg.subscriptions.wide as u8,
             self.cfg.subscriptions.max_hops as u8,
         ) else {
             return false;
@@ -5449,7 +5448,7 @@ impl GpGuiApp {
             return;
         };
         let my = self.mycall_for_active();
-        let (dest, vias) = ax25::parse_unproto(&room);
+        let (dest, vias) = self.subscription_path(&room);
         if self.transmit_subscription(&room, info) {
             let text = String::from_utf8_lossy(info);
             self.sub_store.queue_repeats(
@@ -5469,10 +5468,18 @@ impl GpGuiApp {
         }
     }
 
+    /// Destination plus the configured APRS WIDE hop. `0` hops sends with no via.
+    fn subscription_path(&self, room: &str) -> (String, Vec<String>) {
+        let dest =
+            subscribe::normalize_dest(room).unwrap_or_else(|| room.trim().to_ascii_uppercase());
+        let vias = subscribe::wide_path(self.cfg.subscriptions.max_hops);
+        (dest, vias)
+    }
+
     /// One UI frame to `room`, on every radio and on iNET. `true` when something left.
     fn transmit_subscription(&mut self, room: &str, info: &[u8]) -> bool {
         let my = self.mycall_for_active();
-        let (dest, vias) = ax25::parse_unproto(room);
+        let (dest, vias) = self.subscription_path(room);
         let mut sent = false;
         let ports = self.cfg.tnc.kiss_beacon_ports();
         if !ports.is_empty() {
@@ -7241,7 +7248,6 @@ impl GpGuiApp {
             RowId::ListBuffer => self.cfg.subscriptions.buffer.to_string(),
             RowId::SubRepeats => self.cfg.subscriptions.repeats.to_string(),
             RowId::SubInterval => format!("{} min", self.cfg.subscriptions.interval_minutes),
-            RowId::SubWide => format!("WIDE{}", self.cfg.subscriptions.wide),
             RowId::SubHops => self.cfg.subscriptions.max_hops.to_string(),
             RowId::MhStations => self.cfg.buffers.mh_buffer.to_string(),
             RowId::AutoSave => on_off(self.session.seven_plus_lit(pane)).into(),
@@ -7403,16 +7409,9 @@ impl GpGuiApp {
                 let n = self.cfg.subscriptions.interval_minutes as i32 + step;
                 self.cfg.subscriptions.interval_minutes = n.clamp(1, 24 * 60) as u32;
             }
-            RowId::SubWide => {
-                self.cfg.subscriptions.wide = if self.cfg.subscriptions.wide == 2 {
-                    1
-                } else {
-                    2
-                };
-            }
             RowId::SubHops => {
                 let n = self.cfg.subscriptions.max_hops as i32 + step;
-                self.cfg.subscriptions.max_hops = n.clamp(0, 7) as u32;
+                self.cfg.subscriptions.max_hops = n.clamp(0, 8) as u32;
             }
             RowId::MhStations => {
                 self.cfg.buffers.mh_buffer = step_buffer(self.cfg.buffers.mh_buffer, step);
@@ -7862,10 +7861,14 @@ impl GpGuiApp {
     /// Hostmode monitor text: only UI headers, destination after `to`.
     fn note_subscription_monitor_rows(&mut self, lines: &[String]) {
         for (i, line) in lines.iter().enumerate() {
-            if !is_fm_header(line) || !subscribe::header_is_ui(line) {
+            let header = line.to_ascii_uppercase();
+            if !is_fm_header(&header) || !subscribe::header_is_ui(&header) {
                 continue;
             }
-            let Some((src, dest, _)) = heard_from_fm(line) else {
+            let Some((src, _, _)) = heard_from_fm(&header) else {
+                continue;
+            };
+            let Some(dest) = subscribe::dest_in_line(&header) else {
                 continue;
             };
             let info = lines
@@ -9554,6 +9557,7 @@ impl GpGuiApp {
             ui.label(RichText::new("UI destination (CQ, BEACON, APZ001, …)").font(menu_font(16.0)));
             let edit = retro::field(ui, &mut text, ui.available_width(), "", menu_font(17.0));
             edit.request_focus();
+            text.make_ascii_uppercase();
             if retro::apply(ui, false, menu_font(20.0)) {
                 applied = true;
             }
@@ -17767,7 +17771,7 @@ fn heard_from_fm(line: &str) -> Option<(String, String, Vec<String>)> {
         .split_whitespace()
         .next()?
         .trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-        .to_string();
+        .to_ascii_uppercase();
     if dest.is_empty() {
         return None;
     }

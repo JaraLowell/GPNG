@@ -100,9 +100,7 @@ pub enum RowId {
     SubRepeats,
     /// Minutes between those sends. Default 10.
     SubInterval,
-    /// WIDE1 or WIDE2 for UI frames, subscribed or not.
-    SubWide,
-    /// Highest WIDE hop we repeat. Default 2. 0 is off.
+    /// WIDEx-y hops requested, and the highest WIDEx we repeat. Default 2. 0 is off.
     SubHops,
     /// Most stations kept on MHeard.
     MhStations,
@@ -240,7 +238,6 @@ impl RowId {
             Self::ListBuffer => ("setup.box_buffer", "Subscriptions buffer"),
             Self::SubRepeats => ("setup.sub_repeats", "Subscription repeats"),
             Self::SubInterval => ("setup.sub_interval", "Repeat interval"),
-            Self::SubWide => ("setup.sub_wide", "WIDE alias"),
             Self::SubHops => ("setup.sub_hops", "Max WIDE hops"),
             Self::MhStations => ("setup.mh_stations", "Max stations"),
             Self::FileDrawer => ("setup.file_drawer", "File drawer"),
@@ -492,7 +489,6 @@ pub fn group_rows(which: Group) -> Vec<Row> {
             (RowId::ListBuffer, RowKind::Number),
             (RowId::SubRepeats, RowKind::Number),
             (RowId::SubInterval, RowKind::Number),
-            (RowId::SubWide, RowKind::Toggle),
             (RowId::SubHops, RowKind::Number),
         ]),
     }

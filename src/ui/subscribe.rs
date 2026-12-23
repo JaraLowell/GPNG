@@ -15,6 +15,16 @@ use super::padlog;
 /// Rooms kept in the window. Extra adds are refused.
 pub const MAX_ROOMS: usize = 32;
 
+/// APRS `WIDEx-y` path for our Subscription send. `2` goes out as `WIDE2-2`.
+/// `x` is the hops requested and `y` starts equal to `x`. `0` leaves the path empty.
+pub fn wide_path(max_hops: u32) -> Vec<String> {
+    if max_hops == 0 {
+        return Vec::new();
+    }
+    let hops = max_hops.min(8);
+    vec![format!("WIDE{hops}-{hops}")]
+}
+
 /// Destination token: 1..=6 callsign characters, optional `-0`…`-15`.
 pub fn normalize_dest(raw: &str) -> Option<String> {
     let token = raw
@@ -48,11 +58,26 @@ pub fn normalize_dest(raw: &str) -> Option<String> {
 }
 
 /// True when this UI destination is the subscribed room.
+/// Both sides are uppercased first, so `global` and `GLOBAL` are the same room.
 pub fn dest_matches(frame_dest: &str, room: &str) -> bool {
     match (normalize_dest(frame_dest), normalize_dest(room)) {
         (Some(a), Some(b)) => a == b,
         _ => false,
     }
+}
+
+/// Destination after `to` on a monitor header. The line is uppercased first,
+/// so `to global` matches the room `GLOBAL`.
+pub fn dest_in_line(line: &str) -> Option<String> {
+    let up = line.to_ascii_uppercase();
+    let to_at = up.find(" TO ")?;
+    let after = up[to_at + 4..].trim_start();
+    let end = [" VIA ", " CTL "]
+        .iter()
+        .filter_map(|mark| after.find(mark))
+        .min()
+        .unwrap_or(after.len());
+    normalize_dest(after[..end].split_whitespace().next().unwrap_or(""))
 }
 
 /// Monitor header whose control field is UI (`ctl UI`, `ctl UI^`).
@@ -327,6 +352,7 @@ impl RepeatStore {
 }
 
 pub fn log_path(log_dir: &Path, dest: &str) -> PathBuf {
+    let dest = normalize_dest(dest).unwrap_or_else(|| dest.trim().to_ascii_uppercase());
     let safe: String = dest
         .chars()
         .map(|c| {
@@ -345,7 +371,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subscription_path_is_the_configured_wide_hop() {
+        assert_eq!(wide_path(2), vec!["WIDE2-2"]);
+        assert_eq!(wide_path(1), vec!["WIDE1-1"]);
+        assert_eq!(wide_path(8), vec!["WIDE8-8"]);
+        assert!(wide_path(0).is_empty());
+        assert_eq!(wide_path(9), vec!["WIDE8-8"]);
+    }
+
+    #[test]
     fn dest_is_the_ui_to_call() {
+        assert_eq!(normalize_dest("global").as_deref(), Some("GLOBAL"));
         assert_eq!(normalize_dest(" cq ").as_deref(), Some("CQ"));
         assert_eq!(normalize_dest("CQ-0").as_deref(), Some("CQ"));
         assert_eq!(normalize_dest("APZ001").as_deref(), Some("APZ001"));
@@ -359,12 +395,26 @@ mod tests {
 
     #[test]
     fn only_the_same_destination_matches() {
+        assert!(dest_matches("global", "GLOBAL"));
         assert!(dest_matches("CQ", "cq"));
         assert!(dest_matches("APRS", "APRS"));
         assert!(dest_matches("NEWS", "NEWS"));
         assert!(!dest_matches("CQ", "BEACON"));
         assert!(!dest_matches("APZ001", "APRS"));
         assert!(!dest_matches("WIDE1-1", "NEWS"));
+    }
+
+    #[test]
+    fn a_monitor_line_is_uppercased_before_the_room_check() {
+        assert_eq!(
+            dest_in_line("fm dl1abc to global via wide1-2 ctl UI").as_deref(),
+            Some("GLOBAL")
+        );
+        assert!(dest_matches(
+            &dest_in_line("1:fm pe1aaa to Global ctl UI^").unwrap(),
+            "global"
+        ));
+        assert!(dest_in_line("fm dl1abc to CQ ctl I").is_some());
     }
 
     #[test]
