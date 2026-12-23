@@ -200,6 +200,43 @@ pub struct RepeatStore {
 /// How long a relayed `{from, dest, payload}` stays blocked.
 pub const RELAY_SECS: u64 = 120;
 
+/// How long a UI frame we already sent stays in memory.
+/// A copy heard on radio with the same from and payload is not sent again,
+/// even when our call is not in that path. iNET stations can put it back on air.
+pub const SENT_UI_SECS: u64 = 60;
+
+/// UI frames this station already transmitted. Kept in memory only.
+#[derive(Debug, Default)]
+pub struct SentUiCache {
+    entries: Vec<(String, String, u64)>,
+}
+
+impl SentUiCache {
+    fn prune(&mut self, now: u64) {
+        self.entries
+            .retain(|(_, _, at)| now.saturating_sub(*at) < SENT_UI_SECS);
+    }
+
+    /// True when we already sent this `{from, payload}` inside the window.
+    pub fn already_sent(&mut self, from: &str, payload: &str, now: u64) -> bool {
+        self.prune(now);
+        let from = from.trim().to_ascii_uppercase();
+        let payload = payload_key(payload);
+        self.entries
+            .iter()
+            .any(|(have_from, have_payload, _)| have_from == &from && have_payload == &payload)
+    }
+
+    /// Remember a UI frame we just sent.
+    pub fn note_sent(&mut self, from: &str, payload: &str, now: u64) {
+        if self.already_sent(from, payload, now) {
+            return;
+        }
+        self.entries
+            .push((from.trim().to_ascii_uppercase(), payload_key(payload), now));
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SeenEntry {
     pub from: String,
@@ -471,6 +508,17 @@ mod tests {
         assert_eq!(store.repeats.len(), 1);
         store.queue_repeats("CQ", "once", 1, 10, 1_000);
         assert_eq!(store.repeats.len(), 1);
+    }
+
+    #[test]
+    fn a_sent_ui_frame_is_not_sent_again_for_one_minute() {
+        let mut cache = SentUiCache::default();
+        assert!(!cache.already_sent("DL1ABC", "hello", 10));
+        cache.note_sent("dl1abc", "hello\r", 10);
+        assert!(cache.already_sent("DL1ABC", "hello", 20));
+        assert!(!cache.already_sent("DL1ABC", "other", 20));
+        assert!(!cache.already_sent("PE1AAA", "hello", 20));
+        assert!(!cache.already_sent("DL1ABC", "hello", 10 + SENT_UI_SECS));
     }
 
     #[test]

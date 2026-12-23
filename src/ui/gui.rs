@@ -356,6 +356,9 @@ pub struct GpGuiApp {
     sub_own_note: Option<(String, String, String, Instant)>,
     /// Seen `{from, dest, payload}` rows and repeats still waiting to go out.
     sub_store: subscribe::RepeatStore,
+    /// UI frames we already sent. A radio copy with the same from and payload
+    /// is not relayed again for one minute, even if our call is not in the path.
+    ui_sent: subscribe::SentUiCache,
     bbs_rows: Vec<MailEntry>,
     bbs_cursor: usize,
     bbs_pending: Vec<MailEntry>,
@@ -1093,6 +1096,7 @@ impl GpGuiApp {
             sub_add_text: String::new(),
             sub_own_note: None,
             sub_store,
+            ui_sent: subscribe::SentUiCache::default(),
             bbs_rows: Vec::new(),
             bbs_cursor: 0,
             bbs_pending: Vec::new(),
@@ -4681,6 +4685,11 @@ impl GpGuiApp {
             .unwrap_or_else(|| frame.dest.trim().to_ascii_uppercase());
         let info = decode_rx_text(&frame.info, false);
         let now = subscribe::unix_now();
+        // Another iNET station may have put this frame on the radio already.
+        // Same from and payload means we, or they a moment before us, sent it.
+        if self.ui_sent.already_sent(&frame.src, &info, now) {
+            return true;
+        }
         if self
             .sub_store
             .already_relayed(&frame.src, &dest, &info, now)
@@ -4696,6 +4705,7 @@ impl GpGuiApp {
         };
         self.sub_store.note_relayed(&frame.src, &dest, &info, now);
         self.save_sub_store();
+        self.ui_sent.note_sent(&frame.src, &info, now);
         self.send_subscription_raw(&raw, frame);
         true
     }
@@ -4752,6 +4762,11 @@ impl GpGuiApp {
 
     /// Repeat UI frames only on the configured transparent routes.
     fn maybe_digipeat(&mut self, frame: &Ax25Frame, payload: &[u8], port: u8) {
+        let info = decode_rx_text(&frame.info, false);
+        let sent_at = subscribe::unix_now();
+        if self.ui_sent.already_sent(&frame.src, &info, sent_at) {
+            return;
+        }
         let ours = self.own_air_calls();
         let now = Instant::now();
         let inet_up = self.mqtt_up();
@@ -4768,12 +4783,14 @@ impl GpGuiApp {
             .filter(|&target| target != MQTT_PORT)
             .collect();
         let to_inet = plan.targets.contains(&MQTT_PORT);
+        let mut sent = false;
         if !ports.is_empty() {
             match self.cmd_tx.try_send(TncCommand::KissBroadcast {
                 ports: ports.clone(),
                 data: plan.frame.clone(),
             }) {
                 Ok(()) => {
+                    sent = true;
                     for target in ports {
                         self.digipeater.remember(target, &plan.frame, now);
                     }
@@ -4785,6 +4802,7 @@ impl GpGuiApp {
             if let Some(tx) = &self.mqtt_cmd {
                 match tx.try_send(MqttCmd::Bridge(plan.frame.clone())) {
                     Ok(()) => {
+                        sent = true;
                         self.digipeater.remember(MQTT_PORT, &plan.frame, now);
                     }
                     Err(err) => self.status = format!("Digipeater iNET queue: {err}"),
@@ -4792,6 +4810,9 @@ impl GpGuiApp {
             } else {
                 self.status = "Digipeater iNET queue is unavailable".into();
             }
+        }
+        if sent {
+            self.ui_sent.note_sent(&frame.src, &info, sent_at);
         }
     }
 

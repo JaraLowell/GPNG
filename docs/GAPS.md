@@ -145,6 +145,10 @@ Full command / macro table: `docs/COMPATIBILITY.md`.
   relayed once, even if the hop count comes back lower.
   WIDE frames are repeated whether or not the digipeater is on. A frame that
   already carries our call is shown on the Monitor and not sent again.
+  A UI frame we already sent stays in memory for 1 minute. A later copy with
+  the same from and payload is not sent again, even when our call is not in
+  the path. That stops a second relay when another iNET station put the frame
+  back on the radio.
   With the digipeater on, UI frames that have no WIDE hop are repeated as well
   and our call is added. Off, those frames are not repeated, unless a route
   names the radio. The digipeater also leaves a frame that already carries our call.
