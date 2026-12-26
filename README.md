@@ -65,7 +65,8 @@ Build with ![Language](https://img.shields.io/badge/language-RUST-dea584.svg) Ru
 | `docs/TRANSFER.md` | AutoBin `#BIN#` + 7Plus Code-AutoSave (≠ 7-Zip) for DOS GP interop |
 | `src/transfer/` | `#BIN#` state machine, CCITT CRC, `go_7+.` / `stop_7+.` sniffer, and `sevenplus_codec` |
 | `src/main.rs` | Tokio entry. Default window is the pixel UI; `--tui` selects the text UI |
-| `Config.toml` | On-disk defaults and what the menus write back. Optional `CONFIG.GP` beside it overlays recognised keys on load |
+| `Config.toml` | Local settings created from `Config.example.toml` on first launch; the menus write back here. Optional `CONFIG.GP` beside it overlays recognised keys on load |
+| `Config.example.toml` | Safe starter template copied to `Config.toml` on first launch |
 
 ### GUI strategy (no EGAVGA.BGI)
 
@@ -118,8 +119,8 @@ directly without its required VIA.
 
 When a release is published, download the archive for your operating system
 from [GPNG Releases](https://github.com/JaraLowell/GPNG/releases). Extract the
-whole archive and keep the program, `Config.toml`, and `data` folder together;
-do not copy out just the executable.
+whole archive and keep the program, `Config.example.toml`, and `data` folder
+together; do not copy out just the executable.
 
 | Computer | Release package and minimum |
 |----------|-----------------------------|
@@ -139,9 +140,10 @@ a terminal in the extracted folder and run:
 ./GPNG
 ```
 
-The supplied `Config.toml` and `data` folder contain the starter station
-settings, help, sounds, and sample programs. Change the example call sign and
-radio settings in **Radio setup** before going on the air. Select the correct
+The supplied `Config.example.toml` and `data` folder contain the starter
+settings, help, sounds, and sample programs. On first launch, GPNG creates a
+local `Config.toml` from the example. Change the call sign and radio settings
+in **Radio setup** before going on the air. Select the correct
 TNC driver and port; a USB serial adapter's operating-system driver may also
 be required. Baycom has additional hardware and safety requirements; see
 [`docs/BAYCOM.md`](docs/BAYCOM.md).
@@ -206,7 +208,8 @@ cargo build --release
 Run Cargo from the source folder on each system. `cargo run` starts the normal
 windowed program; `cargo run -- --tui` starts the text interface. The optimized
 executable is placed under `target/release` (with `.exe` on Windows). The
-checked-out `Config.toml` and `data` folder are used while developing.
+checked-out `Config.example.toml` and `data` folder are used while developing.
+The first launch creates a local, ignored `Config.toml` beside the example.
 
 ## Quick start
 

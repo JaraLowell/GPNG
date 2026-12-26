@@ -64,7 +64,7 @@ jobs:
             bin="${bin}.exe"
           fi
           cp "$bin" stage/
-          cp Config.toml stage/
+          cp Config.example.toml stage/
           cp -R data/. stage/data/
           # Live logs stay out of the zip. The empty folder keeps the classic name.
           rm -rf stage/data/log stage/data/LOG

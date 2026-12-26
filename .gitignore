@@ -1,4 +1,5 @@
 /target/
+/Config.toml
 **/*.rs.bk
 **/__pycache__
 Cargo.lock

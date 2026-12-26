@@ -5,7 +5,9 @@
 // Debug builds stay console apps so `cargo run` still shows logs.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use graphic_packet::config::Config;
@@ -38,7 +40,7 @@ fn main() -> Result<()> {
             .display()
     );
 
-    let config_path = resolve_config_path();
+    let config_path = resolve_config_path()?;
     let mut cfg = Config::load(&config_path)
         .map_err(|err| {
             error!("loading config from {}: {err}", config_path.display());
@@ -120,11 +122,104 @@ fn attach_console() {
     }
 }
 
-fn resolve_config_path() -> PathBuf {
-    for name in ["Config.toml", "config.toml", "CONFIG.GP", "config.gp"] {
+fn resolve_config_path() -> Result<PathBuf> {
+    for name in ["Config.toml", "config.toml"] {
         if let Some(path) = graphic_packet::paths::find_file(name) {
-            return path;
+            return Ok(path);
         }
     }
-    PathBuf::from("Config.toml")
+    let legacy = ["CONFIG.GP", "config.gp"]
+        .iter()
+        .find_map(|name| graphic_packet::paths::find_file(name));
+    let example = graphic_packet::paths::find_file("Config.example.toml");
+    let root = legacy
+        .as_ref()
+        .and_then(|path| path.parent())
+        .or_else(|| example.as_ref().and_then(|path| path.parent()))
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(Path::to_path_buf))
+        })
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let config_path = root.join("Config.toml");
+    create_config_file(&config_path, example.as_deref())?;
+    Ok(config_path)
+}
+
+fn create_config_file(path: &Path, example: Option<&Path>) -> Result<()> {
+    let contents = if let Some(example) = example {
+        fs::read(example)
+            .with_context(|| format!("reading config template {}", example.display()))?
+    } else {
+        toml::to_string_pretty(&Config::default())
+            .context("serializing built-in config defaults")?
+            .into_bytes()
+    };
+    let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("creating config file {}", path.display()))
+        }
+    };
+    if let Err(err) = file.write_all(&contents) {
+        drop(file);
+        if let Err(cleanup_err) = fs::remove_file(path) {
+            tracing::warn!(
+                "could not remove incomplete config {}: {cleanup_err}",
+                path.display()
+            );
+        }
+        return Err(err).with_context(|| format!("writing config file {}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod startup_config_tests {
+    use super::*;
+
+    fn test_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("gpng-config-init-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn copies_example_without_overwriting_existing_config() {
+        let root = test_dir("example");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let example = root.join("Config.example.toml");
+        let config = root.join("Config.toml");
+        fs::write(&example, "# example\n").unwrap();
+
+        create_config_file(&config, Some(&example)).unwrap();
+        assert_eq!(fs::read_to_string(&config).unwrap(), "# example\n");
+
+        let loaded = Config::load(&config).unwrap();
+        assert_eq!(
+            loaded.station.mycall.first().map(String::as_str),
+            Some("N0CALL")
+        );
+        assert!(fs::read_to_string(&config).unwrap().contains("[station]"));
+
+        fs::write(&config, "# operator config\n").unwrap();
+        create_config_file(&config, Some(&example)).unwrap();
+        assert_eq!(fs::read_to_string(&config).unwrap(), "# operator config\n");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn creates_parseable_config_when_no_example_exists() {
+        let root = test_dir("defaults");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let config = root.join("Config.toml");
+
+        create_config_file(&config, None).unwrap();
+        assert!(Config::from_toml_file(&config).is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
 }
