@@ -120,9 +120,10 @@ buffer = 512
 repeats = 3
 # Minutes between those sends. At most 15.
 interval_minutes = 10
-# WIDEx-y hops requested on our Subscription sends, and the highest WIDEx
-# we repeat. x is the hops asked for, y is the hops still left. 2 goes out
-# as WIDE2-2; the next relay makes that WIDE2-1. 0 leaves those frames
+# WIDEx-y hops requested on our Subscription sends. x is the hops asked
+# for, y is the hops still left. 2 goes out as WIDE2-2. Above 0, any
+# WIDEn-x with hops left is relayed and y is counted down. A hop that is
+# already used, or whose y is 0, is not relayed. 0 leaves those frames
 # alone and sends with no WIDE path. Default 2. At most 8.
 max_hops = 2
 # UI destinations. APRS and packet UI frames whose destination matches a

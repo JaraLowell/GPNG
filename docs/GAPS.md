@@ -138,7 +138,7 @@ Full command / macro table: `docs/COMPATIBILITY.md`.
   Setup has its own Subscription menu under BBS: buffer, repeats, interval,
   and max hops (default 2, at most 8). The path is `WIDEx-y`: `x` is the hops
   requested and `y` is the hops still left. Any UI frame whose next hop is
-  `WIDEx-y` with `x` at most our max is counted down and our call is inserted,
+  `WIDEx-y` with hops still left is counted down and our call is inserted,
   including destinations we are not subscribed to. `WIDE2-2` becomes
   `MYCALL*,WIDE2-1`. A path that already carries our call
   is shown on the Monitor and not sent again. The same from and payload is

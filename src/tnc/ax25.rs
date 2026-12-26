@@ -923,7 +923,12 @@ pub fn wide_alias(call: &str) -> Option<(u8, u8)> {
 ///
 /// `x` stays, `y` comes down by one, and our call is inserted in front,
 /// with the H bit set. `WIDE2-2` becomes `MYCALL*,WIDE2-1`. `WIDE2-1`
-/// becomes `MYCALL*,WIDE2*`. `None` when this frame is not ours to repeat.
+/// becomes `MYCALL*,WIDE2*`. The same count-down applies through `WIDE8-8`.
+/// Any `WIDEn-x` with hops left is repeated, including a request wider
+/// than our own send path. `y` of 0, and a hop that has already repeated,
+/// are left alone. If the path already has eight addresses, the last
+/// remaining hop replaces that WIDE alias with our call. `max_hops == 0`
+/// turns the relay off. `None` when this frame is not ours to repeat.
 pub fn digipeat_wide(frame: &Ax25Frame, mycall: &str, max_hops: u8) -> Option<Vec<u8>> {
     if frame.kind != Ax25FrameType::Ui || max_hops == 0 {
         return None;
@@ -942,14 +947,10 @@ pub fn digipeat_wide(frame: &Ax25Frame, mycall: &str, max_hops: u8) -> Option<Ve
         .find(|(i, _)| !frame.repeated.get(*i).copied().unwrap_or(false))
         .map(|(i, _)| i)?;
     let (n, ssid) = wide_alias(&frame.via[idx])?;
-    if ssid == 0 || ssid > n || n > max_hops || n > 8 {
-        return None;
-    }
-    if frame.via.len() + 1 > AX25_VIA_CAP {
+    if ssid == 0 || ssid > n || n > 8 {
         return None;
     }
     let next = ssid - 1;
-    let counted = format!("WIDE{n}-{next}");
     let mut hops: Vec<(String, bool)> = frame
         .via
         .iter()
@@ -961,8 +962,18 @@ pub fn digipeat_wide(frame: &Ax25Frame, mycall: &str, max_hops: u8) -> Option<Ve
             )
         })
         .collect();
-    hops[idx] = (counted, next == 0);
-    hops.insert(idx, (mycall.to_string(), true));
+    if frame.via.len() + 1 > AX25_VIA_CAP {
+        // The path is already full. The last remaining hop can still be
+        // taken by replacing that WIDE alias with our call.
+        if next != 0 {
+            return None;
+        }
+        hops[idx] = (mycall.to_string(), true);
+    } else {
+        let counted = format!("WIDE{n}-{next}");
+        hops[idx] = (counted, next == 0);
+        hops.insert(idx, (mycall.to_string(), true));
+    }
     let hop_refs: Vec<(&str, bool)> = hops
         .iter()
         .map(|(call, done)| (call.as_str(), *done))
@@ -1522,19 +1533,44 @@ mod address_validation_tests {
     fn wide_hop_counts_the_requested_hops_down() {
         let raw = build_ui("CQ", "DL1ABC", &["WIDE2-2"], b"hello");
         let frame = parse_frame(&raw).expect("UI");
-        assert!(digipeat_wide(&frame, "PA0XYZ", 1).is_none());
+        assert!(digipeat_wide(&frame, "PA0XYZ", 0).is_none());
+        assert!(digipeat_wide(&frame, "PA0XYZ", 1).is_some());
         assert!(digipeat_wide(&frame, "PA0XYZ", 2).is_some());
         assert!(digipeat_wide(&frame, "DL1ABC", 2).is_none());
         let out = digipeat_wide(&frame, "PA0XYZ", 2).expect("first hop");
         let heard = parse_frame(&out).expect("our call is now in the path");
         assert_eq!(heard.via, vec!["PA0XYZ", "WIDE2-1"]);
         assert!(digipeat_wide(&heard, "PA0XYZ", 2).is_none());
+        let spent = build_ui("CQ", "DL1ABC", &["WIDE2-0"], b"hello");
+        let spent = parse_frame(&spent).expect("UI");
+        assert!(digipeat_wide(&spent, "PA0XYZ", 2).is_none());
 
-        let far = build_ui("CQ", "DL1ABC", &["WIDE8-8"], b"hello");
-        let far = parse_frame(&far).expect("UI");
-        let out = digipeat_wide(&far, "PA0XYZ", 8).expect("eight hops");
-        let heard = parse_frame(&out).expect("relayed");
-        assert_eq!(heard.via, vec!["PA0XYZ", "WIDE8-7"]);
+        for n in 3..=8 {
+            let start = format!("WIDE{n}-{n}");
+            let raw = build_ui("CQ", "DL1ABC", &[start.as_str()], b"hello");
+            let mut frame = parse_frame(&raw).expect("UI");
+            // Our own send path can be shorter. A wider request is still counted down.
+            assert!(digipeat_wide(&frame, "PA0XYZ", 1).is_some(), "{start}");
+            for left in (1..=n).rev() {
+                let relay = format!("N{left}CALL");
+                let out = digipeat_wide(&frame, &relay, 1)
+                    .unwrap_or_else(|| panic!("WIDE{n} with {left} left, via {:?}", frame.via));
+                frame = parse_frame(&out).expect("relayed");
+                if left == 1 && n == 8 {
+                    // Seven earlier inserts already filled the eight via slots.
+                    assert_eq!(frame.via.last().map(String::as_str), Some(relay.as_str()));
+                    assert_eq!(frame.repeated.last(), Some(&true));
+                } else if left == 1 {
+                    assert_eq!(frame.via.last(), Some(&format!("WIDE{n}")));
+                    assert_eq!(frame.repeated.last(), Some(&true));
+                } else {
+                    assert_eq!(frame.via.last(), Some(&format!("WIDE{n}-{}", left - 1)));
+                    assert_eq!(frame.repeated.last(), Some(&false));
+                }
+                assert!(digipeat_wide(&frame, "PB0AAA", 1).is_none() || left > 1);
+            }
+            assert!(digipeat_wide(&frame, "PB0AAA", 1).is_none());
+        }
     }
 
     #[test]

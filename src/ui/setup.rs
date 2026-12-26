@@ -100,7 +100,8 @@ pub enum RowId {
     SubRepeats,
     /// Minutes between those sends. Default 10. At most 15.
     SubInterval,
-    /// WIDEx-y hops requested, and the highest WIDEx we repeat. Default 2. 0 is off.
+    /// WIDEx-y hops requested on our sends. Default 2. 0 is off.
+    /// Above 0, any WIDEn-x with hops left is relayed and x is counted down.
     SubHops,
     /// Most stations kept on MHeard.
     MhStations,

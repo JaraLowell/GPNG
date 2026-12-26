@@ -834,7 +834,7 @@ impl Config {
         )?;
         let rooms = toml_string_list(&self.subscriptions.rooms);
         let body = format!(
-            "# Lines kept in each Subscription room.\nbuffer = {}\n# Times our chat is sent. 1 is once.\nrepeats = {}\n# Minutes between those sends. At most 15.\ninterval_minutes = {}\n# WIDEx-y hops requested on our Subscription sends, and the highest WIDEx we repeat.\n# 2 goes out as WIDE2-2. 0 is off. At most 8.\nmax_hops = {}\n# UI destinations. ADD / DEL write this list. Empty becomes GLOBAL and GPNG.\nrooms = {rooms}\n",
+            "# Lines kept in each Subscription room.\nbuffer = {}\n# Times our chat is sent. 1 is once.\nrepeats = {}\n# Minutes between those sends. At most 15.\ninterval_minutes = {}\n# WIDEx-y hops requested on our Subscription sends. Above 0, any WIDEn-x\n# with hops left is relayed and y is counted down. 0 is off. At most 8.\nmax_hops = {}\n# UI destinations. ADD / DEL write this list. Empty becomes GLOBAL and GPNG.\nrooms = {rooms}\n",
             self.subscriptions.buffer,
             self.subscriptions.repeats,
             self.subscriptions.interval_minutes,
@@ -1647,8 +1647,9 @@ pub struct SubscriptionConfig {
     /// UI destinations the window listens to (`CQ`, `APZ001`, …).
     pub rooms: Vec<String>,
     /// Hops requested on our Subscription sends, as `WIDEn-n`. Default `2` is `WIDE2-2`.
-    /// The same number is the highest `WIDEx` we repeat. `0` leaves UI frames alone
-    /// and sends with no WIDE path. At most `8`.
+    /// `0` sends with no WIDE path and does not relay WIDE frames. A value above
+    /// `0` relays any `WIDEn-x` that still has hops left, counting `x` down.
+    /// At most `8`.
     pub max_hops: u32,
 }
 
