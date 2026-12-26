@@ -3294,14 +3294,16 @@ impl GpGuiApp {
     /// Port column on MHeard when TFPCX is running more than one radio.
     fn mheard_shows_port(&self) -> bool {
         if self.mqtt_phase == MqttPhase::On
-            || self.mheard.entries.iter().any(|entry| {
-                entry.port == Some(MQTT_PORT)
-                    || entry.radios.len() > 1
-                    || entry
-                        .radios
-                        .iter()
-                        .any(|radio| radio.port == Some(MQTT_PORT))
-            })
+            || self
+                .mheard
+                .entries
+                .iter()
+                .any(|entry| entry.port == Some(MQTT_PORT))
+            || {
+                let mut ports = self.mheard.entries.iter().filter_map(|entry| entry.port);
+                let first = ports.next();
+                first.is_some() && ports.any(|port| Some(port) != first)
+            }
         {
             return true;
         }
@@ -8332,19 +8334,22 @@ impl GpGuiApp {
     }
 
     fn apply_mheard_clean(&mut self, days: u32) {
-        let kept = self
-            .mheard_selected
-            .and_then(|i| self.mheard.entries.get(i).map(|e| e.call.clone()));
+        let kept = self.mheard_selected.and_then(|i| {
+            self.mheard
+                .entries
+                .get(i)
+                .map(|e| (e.call.clone(), e.port, e.via.clone()))
+        });
         let now_ms = Local::now().timestamp_millis();
         let removed = self.mheard.drop_older_than(days, now_ms);
         if removed == 0 {
             return;
         }
-        self.mheard_selected = kept.and_then(|call| {
+        self.mheard_selected = kept.and_then(|(call, port, via)| {
             self.mheard
                 .entries
                 .iter()
-                .position(|e| e.call.eq_ignore_ascii_case(&call))
+                .position(|e| e.call.eq_ignore_ascii_case(&call) && e.port == port && e.via == via)
         });
         self.status = format!("MHeard auto clean removed {removed}");
     }
@@ -14269,13 +14274,23 @@ impl GpGuiApp {
             self.map_view.fit_world(aspect as f64);
             self.map_needs_world_fit = false;
         }
+        let mut seen_calls: Vec<String> = Vec::new();
         let markers = map::collect_markers(
             &self.cfg.station.locator,
             self.mheard
                 .entries
                 .iter()
                 .filter(|e| e.listed())
-                .map(|e| (e.call.clone(), e.locator.clone(), e.lat, e.lon)),
+                .filter_map(|e| {
+                    if seen_calls
+                        .iter()
+                        .any(|call| call.eq_ignore_ascii_case(&e.call))
+                    {
+                        return None;
+                    }
+                    seen_calls.push(e.call.clone());
+                    Some((e.call.clone(), e.locator.clone(), e.lat, e.lon))
+                }),
         );
         let colors = map::MapColors {
             background: self.map_bg,
@@ -14313,22 +14328,29 @@ impl GpGuiApp {
         let qth_ll = crate::locator::normalize_locator(&self.cfg.station.locator)
             .and_then(|loc| crate::locator::locator_to_lat_lon(&loc));
         let geo = crate::geo::global();
-        let rows: Vec<(usize, HeardSheetRow)> = self
+        let listed: Vec<(usize, &mheard::HeardStation)> = self
             .mheard
             .entries
             .iter()
             .enumerate()
             .filter(|(_, e)| e.listed())
-            .map(|(i, e)| {
-                let geo_line = geo.station_detail_line(e.locator.as_deref(), e.lat, e.lon, qth_ll);
+            .collect();
+        let rows: Vec<(usize, HeardSheetRow, bool)> = listed
+            .iter()
+            .enumerate()
+            .map(|(n, (i, e))| {
+                let last_of_call = listed
+                    .get(n + 1)
+                    .is_none_or(|(_, next)| !next.call.eq_ignore_ascii_case(&e.call));
+                let geo_line = if last_of_call {
+                    geo.station_detail_line(e.locator.as_deref(), e.lat, e.lon, qth_ll)
+                } else {
+                    None
+                };
                 let mut row = HeardSheetRow::from_station(e, geo_line);
                 row.port = sheet_port_label(&self.cfg.tnc, e.port);
-                row.others = e
-                    .other_radios()
-                    .into_iter()
-                    .map(|radio| HeardRadioLine::from_radio(radio, &self.cfg.tnc))
-                    .collect();
-                (i, row)
+                let station_gap = n == 0 || !listed[n - 1].1.call.eq_ignore_ascii_case(&e.call);
+                (*i, row, station_gap)
             })
             .collect();
         let mut clicked: Option<usize> = None;
@@ -14428,7 +14450,7 @@ impl GpGuiApp {
                                     .font(row_font.clone()),
                                 );
                             } else {
-                                for (i, row) in &rows {
+                                for (i, row, station_gap) in &rows {
                                     let is_sel = selected == Some(*i);
                                     let fill = if is_sel {
                                         text_inv
@@ -14436,18 +14458,20 @@ impl GpGuiApp {
                                         Color32::TRANSPARENT
                                     };
                                     let fg = if is_sel { bg } else { text_fg };
-                                    let body_rows = 1 + row.others.len();
+                                    let gap = if *station_gap {
+                                        MHEARD_STATION_GAP
+                                    } else {
+                                        0.0
+                                    };
+                                    let body_rows = 1;
                                     let text_h = row_h
                                         * (body_rows + usize::from(row.geo_line.is_some())) as f32;
                                     let (block_rect, resp) = ui.allocate_exact_size(
-                                        Vec2::new(body.width(), text_h + MHEARD_STATION_GAP),
+                                        Vec2::new(body.width(), text_h + gap),
                                         Sense::click(),
                                     );
                                     let content = Rect::from_min_size(
-                                        Pos2::new(
-                                            block_rect.left(),
-                                            block_rect.top() + MHEARD_STATION_GAP,
-                                        ),
+                                        Pos2::new(block_rect.left(), block_rect.top() + gap),
                                         Vec2::new(block_rect.width(), text_h),
                                     );
                                     ui.painter().rect_filled(content, 0.0, fill);
@@ -14463,23 +14487,6 @@ impl GpGuiApp {
                                         &row_font,
                                         fg,
                                     );
-                                    for (n, other) in row.others.iter().enumerate() {
-                                        let line = Rect::from_min_size(
-                                            Pos2::new(
-                                                content.left(),
-                                                content.top() + row_h * (n + 1) as f32,
-                                            ),
-                                            Vec2::new(content.width(), row_h),
-                                        );
-                                        paint_mheard_radio_line(
-                                            ui.painter(),
-                                            line,
-                                            &cols,
-                                            other,
-                                            &row_font,
-                                            fg,
-                                        );
-                                    }
                                     let has_geo = row.geo_line.is_some();
                                     if let Some(geo_line) = row.geo_line.as_deref() {
                                         let table_w: f32 = cols.iter().map(|c| c.width).sum();
@@ -14543,16 +14550,23 @@ impl GpGuiApp {
         if let Some(i) = clicked {
             self.mheard_selected = Some(i);
             if let Some(e) = self.mheard.entries.get(i) {
+                let via = if e.via.is_empty() {
+                    String::new()
+                } else {
+                    format!(" via {}", e.via.replace(',', " "))
+                };
                 self.status = if show_port {
                     match e.port {
-                        Some(MQTT_PORT) => format!("MHeard: {} on {MQTT_NAME}", e.call),
-                        Some(port) => {
-                            format!("MHeard: {} on {}", e.call, self.channel_place(port))
+                        Some(MQTT_PORT) => {
+                            format!("MHeard: {} on {MQTT_NAME}{via}", e.call)
                         }
-                        None => format!("MHeard: {}", e.call),
+                        Some(port) => {
+                            format!("MHeard: {} on {}{via}", e.call, self.channel_place(port))
+                        }
+                        None => format!("MHeard: {}{via}", e.call),
                     }
                 } else {
-                    format!("MHeard: {}", e.call)
+                    format!("MHeard: {}{via}", e.call)
                 };
                 if self.mheard_spy_pick {
                     self.open_mheard_spy_confirm(e.call.clone());
@@ -15646,6 +15660,7 @@ impl GpGuiApp {
         };
         let call = e.call.clone();
         let heard_port = e.port;
+        let vias = station_connect_via(e.connect_via(), self.cfg.primary_mycall());
         let Some(ch) = self.first_free_channel() else {
             self.status = "no free channel for Connect".into();
             return;
@@ -15656,8 +15671,8 @@ impl GpGuiApp {
         {
             self.connect_force_port = Some(port);
         }
-        match self.resolve_connect_target(&call) {
-            Ok((dest, vias, down)) => self.begin_connect(ch, &dest, &vias, down),
+        match crate::config::normalize_mycall(&call) {
+            Ok(dest) => self.begin_connect(ch, &dest, &vias, Vec::new()),
             Err(err) => self.status = err,
         }
     }
@@ -16296,6 +16311,8 @@ impl GpGuiApp {
     }
 
     fn begin_connect(&mut self, channel: u8, dest: &str, vias: &[String], downlinks: Vec<String>) {
+        let vias = station_connect_via(vias.to_vec(), "");
+        let vias = vias.as_slice();
         let forced = self.connect_force_port.take();
         if !(1..=self.channels).contains(&channel) || self.channel_connected(channel) {
             self.status = format!("connect: channel {channel} is unavailable");
@@ -16392,30 +16409,13 @@ impl GpGuiApp {
         ports
     }
 
-    /// Last path stored for `call`: the radio, then the digipeaters.
-    /// Our own hop is left out. That hop is the copy we transmitted.
+    /// Last path stored for `call`: the radio, then the digipeaters in
+    /// connect order. Our own hop is left out. That hop is the copy we transmitted.
     fn heard_path(&self, call: &str) -> (Option<u8>, Vec<String>) {
-        let Some(entry) = self
-            .mheard
-            .entries
-            .iter()
-            .find(|entry| entry.listed() && entry.call.eq_ignore_ascii_case(call))
-        else {
+        let Some(entry) = self.mheard.newest_line(call) else {
             return (None, Vec::new());
         };
-        let via = entry
-            .via
-            .split(',')
-            .map(|hop| hop.trim().trim_end_matches('*').to_string())
-            .filter(|hop| {
-                !hop.is_empty()
-                    && !outgoing_digipeat(
-                        true,
-                        self.cfg.primary_mycall(),
-                        std::slice::from_ref(hop),
-                    )
-            })
-            .collect();
+        let via = station_connect_via(entry.connect_via(), self.cfg.primary_mycall());
         (entry.port, via)
     }
 
@@ -16981,21 +16981,28 @@ impl GpGuiApp {
         let Some(i) = self.mheard_selected else {
             return;
         };
-        let Some(call) = self.mheard.entries.get(i).map(|entry| entry.call.clone()) else {
+        let Some(entry) = self.mheard.entries.get(i) else {
             self.mheard_selected = None;
             return;
         };
-        self.mheard_delete_call = call;
+        self.mheard_delete_call = if entry.via.is_empty() {
+            entry.call.clone()
+        } else {
+            format!("{} via {}", entry.call, entry.via.replace(',', " "))
+        };
         self.show_mheard_delete = true;
     }
 
     fn confirm_mheard_delete(&mut self) {
-        let call = std::mem::take(&mut self.mheard_delete_call);
+        let label = std::mem::take(&mut self.mheard_delete_call);
         self.show_mheard_delete = false;
+        let Some(index) = self.mheard_selected else {
+            return;
+        };
         self.mheard_selected = None;
-        match self.mheard.remove_call(&call) {
-            Ok(true) => self.status = format!("MHeard: {call} deleted"),
-            Ok(false) => self.status = format!("MHeard: {call} was not on the list"),
+        match self.mheard.remove_line(index) {
+            Ok(true) => self.status = format!("MHeard: {label} deleted"),
+            Ok(false) => self.status = format!("MHeard: {label} was not on the list"),
             Err(err) => self.status = err,
         }
     }
@@ -17983,48 +17990,8 @@ struct HeardSheetRow {
     packets: String,
     payload: String,
     via: String,
-    /// Other radios under this station. From stays blank; date and time are that radio's.
-    others: Vec<HeardRadioLine>,
-    /// Locator line under the radio lines: `GRID  Region  Country  N Km from QTH`.
+    /// Locator line under the station: `GRID  Region  Country  N Km from QTH`.
     geo_line: Option<String>,
-}
-
-/// A further radio for one station. From stays blank.
-struct HeardRadioLine {
-    date: String,
-    time: String,
-    port: String,
-    to: String,
-    packets: String,
-    payload: String,
-    via: String,
-}
-
-impl HeardRadioLine {
-    fn from_radio(radio: &mheard::HeardRadio, tnc: &crate::config::TncConfig) -> Self {
-        Self {
-            date: radio.date.clone(),
-            time: radio.time.clone(),
-            port: sheet_port_label(tnc, radio.port),
-            to: radio.to.clone(),
-            packets: mheard::format_packet_count(radio.packets),
-            payload: radio.last_msg.clone(),
-            via: radio.via.clone(),
-        }
-    }
-
-    fn cell(&self, key: &str) -> &str {
-        match key {
-            "date" => &self.date,
-            "time" => &self.time,
-            "port" => &self.port,
-            "to" => &self.to,
-            "packets" => &self.packets,
-            "payload" => &self.payload,
-            "via" => &self.via,
-            _ => "",
-        }
-    }
 }
 
 impl HeardSheetRow {
@@ -18041,7 +18008,6 @@ impl HeardSheetRow {
             packets: mheard::format_packet_count(e.packets),
             payload: e.last_msg.clone(),
             via: e.via.clone(),
-            others: Vec::new(),
             geo_line,
         }
     }
@@ -18066,7 +18032,7 @@ mod mheard_sheet_tests {
     use super::*;
 
     #[test]
-    fn additional_radio_displays_its_own_relay_path() {
+    fn relayed_line_keeps_its_own_path_without_a_star() {
         let frame = super::super::session::Ax25UiFrame {
             src: "NL1WNB".into(),
             dest: "QRV".into(),
@@ -18075,32 +18041,41 @@ mod mheard_sheet_tests {
             info_raw: Vec::new(),
         };
         let direct = mheard::HeardStation::from_ax25(&frame, chrono::Local::now(), Some(1));
-        let relayed = mheard::HeardRadio {
-            port: Some(2),
-            date: direct.date.clone(),
-            time: direct.time.clone(),
-            heard_ms: direct.heard_ms,
-            to: "NL0MSK".into(),
-            via: "NL1AS*".into(),
-            heard_direct: Some(false),
-            packets: 23,
-            last_msg: String::new(),
-        };
-        let mut tnc = crate::config::TncConfig::default();
-        tnc.protocol = "tfpcx".into();
-        tnc.links.push(crate::config::TncLink {
-            protocol: "kiss".into(),
-            ports: vec![2],
-            alias: "MR14".into(),
-            ..Default::default()
-        });
+        let mut relayed = direct.clone();
+        relayed.port = Some(2);
+        relayed.to = "NL0MSK".into();
+        relayed.via = "NL1AS".into();
+        relayed.heard_direct = Some(false);
+        relayed.packets = 23;
 
         let primary = HeardSheetRow::from_station(&direct, None);
-        let secondary = HeardRadioLine::from_radio(&relayed, &tnc);
+        let secondary = HeardSheetRow::from_station(&relayed, None);
         assert_eq!(primary.cell("via"), "");
-        assert_eq!(secondary.cell("port"), "MR14");
-        assert_eq!(secondary.cell("via"), "NL1AS*");
-        assert_eq!(secondary.cell("from"), "");
+        assert_eq!(secondary.cell("via"), "NL1AS");
+        assert_eq!(secondary.cell("from"), "NL1WNB");
+        assert_eq!(relayed.connect_via(), vec!["NL1AS"]);
+        relayed.via = "NL2MVV,WIDE1".into();
+        assert_eq!(relayed.connect_via(), vec!["NL2MVV"]);
+        relayed.via = "WIDE1-1".into();
+        assert!(relayed.connect_via().is_empty());
+
+        let (choices, default_index) = connect_radio_choices(
+            &[99],
+            Some(99),
+            &station_connect_via(vec!["WIDE2-2".into()], ""),
+            None,
+            |_| "iNET".into(),
+        );
+        assert_eq!(choices[default_index].label, "iNET");
+        assert!(choices[default_index].via.is_empty());
+        let (choices, _) = connect_radio_choices(
+            &[99],
+            Some(99),
+            &station_connect_via(vec!["WIDE1".into(), "NL2MVV".into()], ""),
+            None,
+            |_| "iNET".into(),
+        );
+        assert_eq!(choices[1].label, "iNET via NL2MVV");
 
         let cols = mheard_sheet_cols(500.0, true, 8.0);
         let via = cols.iter().find(|col| col.key == "via").unwrap();
@@ -18196,18 +18171,6 @@ fn paint_mheard_sheet_row(
     fg: Color32,
 ) {
     paint_mheard_sheet_cells(painter, rect, cols, |key| row.cell(key), font, fg);
-}
-
-/// Extra radio under a station. From stays empty.
-fn paint_mheard_radio_line(
-    painter: &egui::Painter,
-    rect: Rect,
-    cols: &[HeardSheetCol],
-    line: &HeardRadioLine,
-    font: &FontId,
-    fg: Color32,
-) {
-    paint_mheard_sheet_cells(painter, rect, cols, |key| line.cell(key), font, fg);
 }
 
 fn paint_mheard_sheet_cells<'a>(
@@ -20518,6 +20481,20 @@ fn connect_radio_choices(
         })
         .unwrap_or(0);
     (choices, default_index)
+}
+
+/// Digipeater hops that are real stations. `WIDE` is an alias, not a station,
+/// so it is never a connect path.
+fn station_connect_via(hops: Vec<String>, mycall: &str) -> Vec<String> {
+    hops.into_iter()
+        .map(|hop| hop.trim().trim_end_matches('*').trim().to_string())
+        .filter(|hop| {
+            !hop.is_empty()
+                && !ax25::wide_call(hop)
+                && (mycall.is_empty()
+                    || !outgoing_digipeat(true, mycall, std::slice::from_ref(hop)))
+        })
+        .collect()
 }
 
 /// `direct` drops a typed path. Otherwise the typed path wins, then the row.
