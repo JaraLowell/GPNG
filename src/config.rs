@@ -1003,6 +1003,14 @@ impl Config {
                     if on { "true" } else { "false" },
                 )?;
             }
+            if let Some(on) = self.tnc.kiss_defaults_modem_saved(slot) {
+                put_key(
+                    path,
+                    "tnc",
+                    &format!("kiss_defaults_modem_{slot}"),
+                    if on { "true" } else { "false" },
+                )?;
+            }
         }
         Ok(())
     }
@@ -1915,7 +1923,8 @@ pub struct TncConfig {
     pub dos_shell: Vec<String>,
     /// `"wa8ded"` / `"jhost"` (TNC2 TheFirmware), `"tfpcx"`, `"kiss"`, or `"baycom"` (hardware unavailable).
     pub protocol: String,
-    /// KISSINIT-style file (default `KISS.INI`). `[params]` still lives here.
+    /// KISSINIT-style file (default `KISS.INI`). `[params]` holds PACLEN and
+    /// the TXDELAY / PERSIST / SLOTTIME values a modem sends when Defaults is ON.
     /// Open and close command scripts are per modem (`kiss_ini_modem_N`).
     pub kiss_ini: String,
     /// Section used when a modem has no saved open script yet.
@@ -1956,12 +1965,24 @@ pub struct TncConfig {
     /// DTR pulse for TFPCX modem 3. Absent keeps [`Self::kiss_dtr_pulse`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kiss_dtr_pulse_modem_2: Option<bool>,
+    /// Send `[params]` timing after KISS for modem 0. Absent means ON, unless the script is AXLoRa.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiss_defaults_modem_0: Option<bool>,
+    /// Send `[params]` timing after KISS for TFPCX modem 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiss_defaults_modem_1: Option<bool>,
+    /// Send `[params]` timing after KISS for TFPCX modem 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiss_defaults_modem_2: Option<bool>,
     /// Open script the driver that is about to run should send. Not stored.
     #[serde(skip)]
     pub kiss_open_script: String,
     /// Close script the driver that is about to run should send. Not stored.
     #[serde(skip)]
     pub kiss_close_script: String,
+    /// Whether the driver that is about to run should send `[params]` timing. Not stored.
+    #[serde(skip)]
+    pub kiss_send_defaults: bool,
     /// WA8DED open/close INI (`[open]` / `[status]` / `[close]`). Empty → use `init`/`deinit` vectors.
     pub wa8ded_ini: String,
     /// Pause after each WA8DED.INI hostmode command while waiting for a reply (ms).
@@ -1998,6 +2019,10 @@ pub struct TncConfig {
     /// [`Self::links`] or fall back to the COM / TCP name.
     #[serde(skip)]
     pub runtime_alias: String,
+    /// Modem slot whose KISS script and Defaults switch this driver is running.
+    /// Not stored. Standalone KISS is 0.
+    #[serde(skip)]
+    pub runtime_kiss_modem: usize,
     /// TFPCX hardware links. Empty unless protocol is `tfpcx`. At most three are used.
     pub links: Vec<TncLink>,
 }
@@ -2045,8 +2070,12 @@ impl Default for TncConfig {
             kiss_dtr_pulse_modem_0: None,
             kiss_dtr_pulse_modem_1: None,
             kiss_dtr_pulse_modem_2: None,
+            kiss_defaults_modem_0: None,
+            kiss_defaults_modem_1: None,
+            kiss_defaults_modem_2: None,
             kiss_open_script: String::new(),
             kiss_close_script: String::new(),
+            kiss_send_defaults: true,
             wa8ded_ini: "data/WA8DED.INI".into(),
             wa8ded_line_delay_ms: 300,
             monitor_mode: "IUSC".into(),
@@ -2061,6 +2090,7 @@ impl Default for TncConfig {
             runtime_log_dir: PathBuf::new(),
             runtime_modem_max: 10,
             runtime_alias: String::new(),
+            runtime_kiss_modem: 0,
             links: Vec::new(),
         }
     }
@@ -2271,6 +2301,31 @@ impl TncConfig {
     pub fn kiss_dtr_for(&self, slot: usize) -> bool {
         self.kiss_dtr_modem_saved(slot)
             .unwrap_or(self.kiss_dtr_pulse)
+    }
+
+    /// `Some` once this modem's Defaults switch has been saved.
+    pub fn kiss_defaults_modem_saved(&self, slot: usize) -> Option<bool> {
+        match slot {
+            0 => self.kiss_defaults_modem_0,
+            1 => self.kiss_defaults_modem_1,
+            2 => self.kiss_defaults_modem_2,
+            _ => None,
+        }
+    }
+
+    pub fn set_kiss_defaults_modem(&mut self, slot: usize, on: bool) {
+        let saved = Some(on);
+        match slot {
+            0 => self.kiss_defaults_modem_0 = saved,
+            1 => self.kiss_defaults_modem_1 = saved,
+            2 => self.kiss_defaults_modem_2 = saved,
+            _ => {}
+        }
+    }
+
+    /// Defaults for this modem. Unsaved AXLoRa stays OFF; every other radio starts ON.
+    pub fn kiss_defaults_for(&self, slot: usize, axlora: bool) -> bool {
+        self.kiss_defaults_modem_saved(slot).unwrap_or(!axlora)
     }
 
     /// True when KISS should use a TCP socket (Soundmodem, Direwolf, …).

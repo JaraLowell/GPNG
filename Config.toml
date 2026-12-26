@@ -147,7 +147,8 @@ sabm_dedup_ms = 2000
 # Legacy: TNCINI / TNCDEI / TNCDOS — WA8DED / TFPCX hostmode command strings.
 # "DateTime" is a GP pseudo-command that syncs the TNC clock from the host.
 # KISS does not read this list. After enter-KISS it sends data/KISS.INI
-# [params] (Esc T / P / W update that section). O and F stay host-side.
+# [params] when that modem's Defaults switch is ON (Esc T / P / W update that section).
+# Defaults OFF leaves timing to the modem. O and F stay host-side.
 init = [
     "DateTime",
     "@V0",

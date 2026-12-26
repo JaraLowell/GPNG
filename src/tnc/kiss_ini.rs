@@ -310,10 +310,14 @@ fn extract_section(text: &str, section: &str) -> Option<Vec<String>> {
 }
 
 /// Command lines from a saved modem script. Section headers, blanks, and `;` comments drop out.
+/// `[DEFAULTS]` and the lines under it stay off the command-mode wire.
 pub fn script_commands(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
+        if is_section(trimmed, "defaults") {
+            break;
+        }
         if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('[') {
             continue;
         }
@@ -351,10 +355,33 @@ pub fn resolve_script(stored: &str, path: &Path, section: &str, fallback: &str) 
     fallback.to_string()
 }
 
-/// Copy this modem's open script, close script, and DTR pulse onto the driver copy.
+/// Command text of a modem KISS INI, without a leftover `[DEFAULTS]` block.
+pub fn command_ini(text: &str) -> String {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if is_section(line.trim(), "defaults") {
+            break;
+        }
+        out.push(line);
+    }
+    out.join("\n").trim().to_string()
+}
+
+/// AXLoRa is opened with `KISS ON` and keeps the modem's own timing.
+pub fn axlora_ini(text: &str) -> bool {
+    command_fingerprint(text).eq_ignore_ascii_case("KISS ON")
+}
+
+/// Open script for one modem. A leftover `[DEFAULTS]` block is left out of the commands.
+pub fn resolve_open_script(stored: &str, path: &Path, section: &str, fallback: &str) -> String {
+    command_ini(&resolve_script(stored, path, section, fallback))
+}
+
+/// Copy this modem's open script, close script, DTR pulse, and Defaults switch onto the driver copy.
 pub fn prepare_modem(cfg: &mut crate::config::TncConfig, modem: usize) {
+    cfg.runtime_kiss_modem = modem;
     let path = resolve_kiss_ini(&cfg.kiss_ini);
-    cfg.kiss_open_script = resolve_script(
+    cfg.kiss_open_script = resolve_open_script(
         cfg.kiss_ini_modem(modem),
         &path,
         &cfg.kiss_section,
@@ -367,6 +394,56 @@ pub fn prepare_modem(cfg: &mut crate::config::TncConfig, modem: usize) {
         DEFAULT_CLOSE,
     );
     cfg.kiss_dtr_pulse = cfg.kiss_dtr_for(modem);
+    cfg.kiss_send_defaults = cfg.kiss_defaults_for(modem, axlora_ini(&cfg.kiss_open_script));
+}
+
+/// Read the saved KISS modem settings again, then prepare this driver's slot.
+///
+/// The 12-hour serial refresh and a reconnect use this so Defaults ON/OFF is
+/// the switch stored for that modem, including a change saved after the radio opened.
+pub fn reload_modem(cfg: &mut crate::config::TncConfig) {
+    let slot = cfg.runtime_kiss_modem;
+    if let Some(path) = config_toml_path() {
+        match crate::config::Config::from_toml_file(&path) {
+            Ok(fresh) => copy_kiss_modem_settings(cfg, &fresh.tnc),
+            Err(err) => warn!(
+                file = %path.display(),
+                "kiss modem settings not reloaded: {err}"
+            ),
+        }
+    }
+    prepare_modem(cfg, slot);
+}
+
+fn config_toml_path() -> Option<PathBuf> {
+    for name in ["Config.toml", "config.toml"] {
+        if let Some(path) = crate::paths::find_file(name) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn copy_kiss_modem_settings(dst: &mut crate::config::TncConfig, src: &crate::config::TncConfig) {
+    dst.kiss_ini = src.kiss_ini.clone();
+    dst.kiss_section = src.kiss_section.clone();
+    dst.kiss_close_section = src.kiss_close_section.clone();
+    dst.kiss_char_delay_ms = src.kiss_char_delay_ms;
+    dst.kiss_line_delay_ms = src.kiss_line_delay_ms;
+    dst.kiss_exit_delay_ms = src.kiss_exit_delay_ms;
+    dst.kiss_dtr_pulse = src.kiss_dtr_pulse;
+    dst.kiss_ini_modem_0 = src.kiss_ini_modem_0.clone();
+    dst.kiss_ini_modem_1 = src.kiss_ini_modem_1.clone();
+    dst.kiss_ini_modem_2 = src.kiss_ini_modem_2.clone();
+    dst.kiss_close_modem_0 = src.kiss_close_modem_0.clone();
+    dst.kiss_close_modem_1 = src.kiss_close_modem_1.clone();
+    dst.kiss_close_modem_2 = src.kiss_close_modem_2.clone();
+    dst.kiss_dtr_pulse_modem_0 = src.kiss_dtr_pulse_modem_0;
+    dst.kiss_dtr_pulse_modem_1 = src.kiss_dtr_pulse_modem_1;
+    dst.kiss_dtr_pulse_modem_2 = src.kiss_dtr_pulse_modem_2;
+    dst.kiss_defaults_modem_0 = src.kiss_defaults_modem_0;
+    dst.kiss_defaults_modem_1 = src.kiss_defaults_modem_1;
+    dst.kiss_defaults_modem_2 = src.kiss_defaults_modem_2;
 }
 
 /// One row of `KISS.INI` `[params]`: Esc letter, TAPR command, current arg.
@@ -478,6 +555,10 @@ pub fn parse_esc(line: &str) -> EscKiss {
 
 /// `[params]` from `text`. `None` when the section header is absent.
 pub fn parse_params_section(text: &str) -> Option<Vec<KissParam>> {
+    parse_param_block(text, "params")
+}
+
+fn parse_param_block(text: &str, section: &str) -> Option<Vec<KissParam>> {
     let mut in_section = false;
     let mut found = false;
     let mut out = Vec::new();
@@ -487,13 +568,7 @@ pub fn parse_params_section(text: &str) -> Option<Vec<KissParam>> {
             if in_section {
                 break;
             }
-            let name = trimmed
-                .trim_start_matches('[')
-                .split(']')
-                .next()
-                .unwrap_or("")
-                .trim();
-            in_section = name.eq_ignore_ascii_case("params");
+            in_section = is_section(trimmed, section);
             if in_section {
                 found = true;
             }
@@ -512,7 +587,7 @@ pub fn parse_params_section(text: &str) -> Option<Vec<KissParam>> {
         if let Some(param) = parse_param_line(code) {
             out.push(param);
         } else if !code.is_empty() {
-            warn!(line = code, "kiss [params] line ignored");
+            warn!(line = code, section, "kiss parameter line ignored");
         }
     }
     if found {
@@ -520,6 +595,24 @@ pub fn parse_params_section(text: &str) -> Option<Vec<KissParam>> {
     } else {
         None
     }
+}
+
+fn is_section(line: &str, section: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') {
+        return false;
+    }
+    let name = trimmed
+        .trim_start_matches('[')
+        .split(']')
+        .next()
+        .unwrap_or("")
+        .trim();
+    name.eq_ignore_ascii_case(section)
+}
+
+fn command_fingerprint(text: &str) -> String {
+    script_commands(text).join("\n")
 }
 
 fn parse_param_line(line: &str) -> Option<KissParam> {
@@ -926,4 +1019,43 @@ fn expand_line(line: &str) -> (Vec<Action>, bool) {
     }
 
     (actions, !suppress_cr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axlora_script_is_kiss_on_only() {
+        assert!(axlora_ini("KISS ON\n"));
+        assert!(!axlora_ini(DEFAULT_OPEN));
+        assert_eq!(script_commands("KISS ON"), vec!["KISS ON".to_string()]);
+    }
+
+    #[test]
+    fn prepare_modem_keeps_defaults_off_for_axlora() {
+        let mut cfg = crate::config::TncConfig::default();
+        cfg.kiss_ini = "data/KISS.INI".into();
+        cfg.set_kiss_ini_modem(0, "KISS ON".into());
+        cfg.set_kiss_defaults_modem(0, false);
+        prepare_modem(&mut cfg, 0);
+        assert!(!cfg.kiss_send_defaults);
+        cfg.set_kiss_defaults_modem(0, true);
+        prepare_modem(&mut cfg, 0);
+        assert!(cfg.kiss_send_defaults);
+    }
+
+    #[test]
+    fn leftover_defaults_block_stays_off_the_command_wire() {
+        let script = "HB 1200\nKISS ON\nRESTART\n[DEFAULTS]\nT 1 40 TXDELAY\nW 3 20 SLOTTIME\n";
+        assert_eq!(
+            script_commands(script),
+            vec![
+                "HB 1200".to_string(),
+                "KISS ON".to_string(),
+                "RESTART".to_string()
+            ]
+        );
+        assert_eq!(command_ini(script), "HB 1200\nKISS ON\nRESTART");
+    }
 }

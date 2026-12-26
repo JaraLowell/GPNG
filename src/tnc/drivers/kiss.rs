@@ -4,17 +4,17 @@
 //! open script (`kiss_ini_modem_N`), or `KISS.INI` when none is saved yet,
 //! DTR pulse, and exit sequence. After 12 quiet hours the session layer asks
 //! for a refresh: leave KISS, drop the COM handle, open it again, and rerun
-//! the open script. TCP is left alone.
+//! the open script. That refresh reads the saved Defaults switch again and
+//! sends `[params]` only when it is ON. TCP is left alone.
 //!
 //! **TCP** (`kiss_transport = "tcp"`): Soundmodem / Direwolf — raw KISS on a
 //! socket; no radio command-mode init (peer is already in KISS).
 //!
-//! After bring-up, `KISS.INI` `[params]` is sent as TAPR command frames
-//! (`FEND | cmd | arg | FEND`). Esc `T` / `P` / `W` (the letter on each line)
-//! updates that section and sends the one frame. The session layer uses
-//! configured Frack, immediate acknowledgements, T3=300 s, and window=1.
-//! A file with no `[params]` still falls back to
-//! `T`/`P`/`W` from `WA8DED.INI` `[open]` or `[tnc] init`.
+//! After bring-up, a modem whose Defaults switch is ON sends `KISS.INI`
+//! `[params]` as TAPR command frames (`FEND | cmd | arg | FEND`). Esc `T` / `P` / `W`
+//! updates that section and sends the one frame. Defaults OFF leaves TXDELAY,
+//! PERSIST and SLOTTIME to the modem. The session layer uses configured Frack,
+//! immediate acknowledgements, T3=300 s, and window=1.
 //!
 //! AX.25 state, retransmissions and channel counters belong to the session
 //! layer. This driver only frames and transports packets on a radio port.
@@ -22,7 +22,7 @@
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use crate::config::{SerialConfig, TncConfig};
 
@@ -30,7 +30,6 @@ use super::super::hostmode::HostCode;
 use super::super::kiss_ini::{self, resolve_kiss_ini, KissParam};
 use super::super::serial::SerialLink;
 use super::super::tcp::TcpKissLink;
-use super::super::timing::timing_from_tnc_config;
 use super::super::wa8ded_ini;
 use super::super::{TncCommand, TncError, TncEvent};
 
@@ -156,7 +155,7 @@ enum Drive {
 
 pub fn run(
     serial: SerialConfig,
-    tnc_cfg: TncConfig,
+    mut tnc_cfg: TncConfig,
     events: mpsc::Sender<TncEvent>,
     mut commands: mpsc::Receiver<TncCommand>,
 ) -> Result<(), TncError> {
@@ -165,7 +164,7 @@ pub fn run(
     loop {
         match run_link(
             &serial,
-            &tnc_cfg,
+            &mut tnc_cfg,
             &events,
             &mut commands,
             &label,
@@ -206,12 +205,13 @@ pub fn run(
 
 fn run_link(
     serial: &SerialConfig,
-    tnc_cfg: &TncConfig,
+    tnc_cfg: &mut TncConfig,
     events: &mpsc::Sender<TncEvent>,
     commands: &mut mpsc::Receiver<TncCommand>,
     label: &str,
     failures: &mut u8,
 ) -> super::super::reconnect::Attempt {
+    kiss_ini::reload_modem(tnc_cfg);
     let mut link = match KissLink::open(serial, tnc_cfg) {
         Ok(link) => link,
         Err(err) => return super::super::reconnect::Attempt::Again(err),
@@ -226,7 +226,7 @@ fn run_link(
         }
         link.flush_input();
     }
-    // Modem is in KISS now (serial after INI, TCP already). Push [params].
+    // Modem is in KISS now (serial after INI, TCP already). Push [params] when Defaults is ON.
     let timing = load_kiss_params(tnc_cfg);
     if let Err(err) = apply_configured_params(&mut link, tnc_cfg, &timing, events) {
         return super::super::reconnect::Attempt::Again(err);
@@ -380,10 +380,11 @@ fn park_kiss(
 fn recycle_serial(
     link: &mut KissLink,
     serial: &SerialConfig,
-    tnc_cfg: &TncConfig,
+    tnc_cfg: &mut TncConfig,
     events: &mpsc::Sender<TncEvent>,
 ) -> Result<(), TncError> {
     info!(port = %serial.port, "refreshing serial KISS");
+    kiss_ini::reload_modem(tnc_cfg);
     release_serial(link, tnc_cfg);
     // Drop the old handle before open. Windows will not share the COM name.
     drop(std::mem::replace(link, KissLink::Idle));
@@ -412,7 +413,7 @@ fn recycle_serial(
 fn accept_command(
     link: &mut KissLink,
     serial: &SerialConfig,
-    tnc_cfg: &TncConfig,
+    tnc_cfg: &mut TncConfig,
     events: &mpsc::Sender<TncEvent>,
     stream: &mut Vec<u8>,
     sense: &mut Sense,
@@ -501,7 +502,7 @@ fn run_kiss_init(link: &mut KissLink, tnc_cfg: &TncConfig) -> Result<(), TncErro
 fn handle_command(
     link: &mut KissLink,
     serial: &SerialConfig,
-    tnc_cfg: &TncConfig,
+    tnc_cfg: &mut TncConfig,
     events: &mpsc::Sender<TncEvent>,
     cmd: TncCommand,
 ) -> Result<Drive, TncError> {
@@ -537,6 +538,7 @@ fn handle_command(
             }
         }
         TncCommand::Reinitialize => {
+            kiss_ini::reload_modem(tnc_cfg);
             if link.is_tcp() {
                 *link = KissLink::open(serial, tnc_cfg)?;
                 link.watch(events.clone());
@@ -629,23 +631,13 @@ fn encode_kiss(port: u8, command: u8, payload: &[u8]) -> Result<Vec<u8>, TncErro
     Ok(frame)
 }
 
-/// `[params]` when that section exists. Otherwise the old T/P/W lines.
+/// `[params]` when this modem's Defaults switch is ON. Otherwise send nothing.
 fn load_kiss_params(tnc_cfg: &TncConfig) -> Vec<KissParam> {
-    let path = resolve_kiss_ini(&tnc_cfg.kiss_ini);
-    match kiss_ini::load_params(&path) {
-        Some(params) => params,
-        None => {
-            warn!(
-                file = %path.display(),
-                "KISS.INI [params] missing — T/P/W from WA8DED.INI or [tnc] init"
-            );
-            timing_from_tnc_config(tnc_cfg)
-                .kiss_set_commands()
-                .into_iter()
-                .filter_map(|(cmd, value)| KissParam::known(cmd, value))
-                .collect()
-        }
+    if !tnc_cfg.kiss_send_defaults {
+        return Vec::new();
     }
+    let path = resolve_kiss_ini(&tnc_cfg.kiss_ini);
+    kiss_ini::load_params(&path).unwrap_or_default()
 }
 
 fn apply_kiss_params(

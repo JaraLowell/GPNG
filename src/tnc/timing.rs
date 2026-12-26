@@ -1,9 +1,8 @@
 //! Shared TNC timing values from `[tnc] init` / WA8DED.INI `[open]`.
 //!
 //! Hostmode (WA8DED / TFPCX) sends these as text commands (`P 63`, `T 45`, …).
-//! KISS sends the subset the modem understands as TAPR command frames after
-//! `FEND`: TXDELAY / PERSIST / SLOTTIME. KISS sessions use configured Frack,
-//! immediate acknowledgements, T3=300 seconds, and a one-frame TX window.
+//! KISS sessions use configured Frack from `F`, immediate acknowledgements,
+//! T3=300 seconds, and a one-frame TX window.
 
 /// Parsed from lines like `P 63`, `W 9`, `T 45`, `O 3`, `F 5`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -68,23 +67,6 @@ impl TimingParams {
             }
         }
         out
-    }
-
-    /// TAPR KISS host→TNC commands: `(cmd_nibble, arg)`.
-    ///
-    /// 1 = TXDELAY, 2 = PERSIST, 3 = SLOTTIME (each one data byte).
-    pub fn kiss_set_commands(&self) -> Vec<(u8, u8)> {
-        let mut cmds = Vec::new();
-        if let Some(t) = self.txdelay {
-            cmds.push((1, t));
-        }
-        if let Some(p) = self.persist {
-            cmds.push((2, p));
-        }
-        if let Some(w) = self.slottime {
-            cmds.push((3, w));
-        }
-        cmds
     }
 }
 

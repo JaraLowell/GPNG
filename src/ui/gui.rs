@@ -60,12 +60,13 @@ use crate::tnc::mqtt::{
     MQTT_PORT,
 };
 use crate::tnc::{
-    apply_configured_paclen, detect_serial_ports, kiss_param_lines, kiss_payload_len,
+    apply_configured_paclen, axlora_kiss_ini, detect_serial_ports, kiss_param_lines, kiss_payload_len,
     load_kiss_paclen, load_kiss_params, normalize_call, pack_text_payloads, parse_heard,
-    parse_kiss_esc, payload_lines, resolve_kiss_ini, resolve_kiss_script, resolve_wa8ded_ini,
-    store_kiss_paclen, store_kiss_param, take_rx_lines_bytes, timing_banner_fallback,
-    wa8ded_section_lines, BufferReport, ChannelBuffers, DetectedPort, EscKiss, FrameClass,
-    HostCode, LinkPhase, MonitorFilter, MonitorInput, RadioLink, TncCommand, TncEvent,
+    parse_kiss_esc, payload_lines, resolve_kiss_ini, resolve_kiss_open, resolve_kiss_script,
+    resolve_wa8ded_ini, store_kiss_paclen, store_kiss_param, take_rx_lines_bytes,
+    timing_banner_fallback, wa8ded_section_lines, BufferReport, ChannelBuffers, DetectedPort,
+    EscKiss, FrameClass, HostCode, LinkPhase, MonitorFilter, MonitorInput, RadioLink, TncCommand,
+    TncEvent,
     DEFAULT_CLOSE as DEFAULT_KISS_CLOSE, DEFAULT_OPEN as DEFAULT_KISS_OPEN, KISS_PRESETS, TNC_RAM,
 };
 use crate::tnc::{ChannelConfig, SessionCommand, SessionEvent};
@@ -523,6 +524,8 @@ pub struct GpGuiApp {
     kiss_close_edit: [String; 3],
     /// DTR pulse for the same slots.
     kiss_dtr_edit: [bool; 3],
+    /// Send KISS `[params]` timing for the same slots.
+    kiss_defaults_edit: [bool; 3],
     /// KISS script window. `Some(slot)` while it is open.
     kiss_ini_slot: Option<usize>,
     /// WA8DED monitor flags, e.g. `IUSC` (from TNC / local set).
@@ -999,7 +1002,8 @@ impl GpGuiApp {
             &radio_host,
             &radio_tcp_port,
         );
-        let (kiss_open_edit, kiss_close_edit, kiss_dtr_edit) = kiss_script_edits(&cfg.tnc);
+        let (kiss_open_edit, kiss_close_edit, kiss_dtr_edit, kiss_defaults_edit) =
+            kiss_script_edits(&cfg.tnc);
 
         let colors = &cfg.colors;
         let modems = modem_faces(&cfg);
@@ -1193,6 +1197,7 @@ impl GpGuiApp {
             kiss_open_edit,
             kiss_close_edit,
             kiss_dtr_edit,
+            kiss_defaults_edit,
             kiss_ini_slot: None,
             monitor_mode,
             monitor_filter,
@@ -6451,9 +6456,23 @@ impl GpGuiApp {
     fn fallback_timing_banner(&self, mycall: &str) -> String {
         if self.software_ax25() {
             let path = resolve_kiss_ini(&self.cfg.tnc.kiss_ini);
-            if let Some(params) = load_kiss_params(&path) {
-                let lines = kiss_param_lines(&params);
-                return timing_banner_fallback(mycall, &lines, &self.cfg.tnc.monitor_mode);
+            let script = resolve_kiss_open(
+                self.cfg.tnc.kiss_ini_modem(0),
+                &path,
+                &self.cfg.tnc.kiss_section,
+                DEFAULT_KISS_OPEN,
+            );
+            let kiss_defaults_on = self.cfg.tnc.protocol_kind() == HostProtocol::Baycom
+                || self
+                    .cfg
+                    .tnc
+                    .kiss_defaults_for(0, axlora_kiss_ini(&script));
+            if kiss_defaults_on {
+                let path = resolve_kiss_ini(&self.cfg.tnc.kiss_ini);
+                if let Some(params) = load_kiss_params(&path) {
+                    let lines = kiss_param_lines(&params);
+                    return timing_banner_fallback(mycall, &lines, &self.cfg.tnc.monitor_mode);
+                }
             }
         }
         let path = resolve_wa8ded_ini(&self.cfg.tnc.wa8ded_ini);
@@ -12360,7 +12379,8 @@ impl GpGuiApp {
         for slot in 0..3 {
             let mut open = self.kiss_open_edit[slot].trim().to_string();
             if open.is_empty() {
-                open = DEFAULT_KISS_OPEN.to_string();
+                let path = resolve_kiss_ini(&self.cfg.tnc.kiss_ini);
+                open = resolve_kiss_open("", &path, &self.cfg.tnc.kiss_section, DEFAULT_KISS_OPEN);
             }
             let mut close = self.kiss_close_edit[slot].trim().to_string();
             if close.is_empty() {
@@ -12373,6 +12393,9 @@ impl GpGuiApp {
             self.cfg
                 .tnc
                 .set_kiss_dtr_modem(slot, self.kiss_dtr_edit[slot]);
+            self.cfg
+                .tnc
+                .set_kiss_defaults_modem(slot, self.kiss_defaults_edit[slot]);
         }
     }
 
@@ -12380,10 +12403,11 @@ impl GpGuiApp {
         (0..3)
             .map(|slot| {
                 format!(
-                    "{}\u{1e}{}\u{1e}{}",
+                    "{}\u{1e}{}\u{1e}{}\u{1e}{}",
                     self.kiss_open_edit[slot],
                     self.kiss_close_edit[slot],
-                    u8::from(self.kiss_dtr_edit[slot])
+                    u8::from(self.kiss_dtr_edit[slot]),
+                    u8::from(self.kiss_defaults_edit[slot])
                 )
             })
             .collect::<Vec<_>>()
@@ -12408,7 +12432,7 @@ impl GpGuiApp {
         }
     }
 
-    /// Open script, close script, and the DTR switch for one modem.
+    /// Open script, close script, DTR pulse, and Defaults for one modem.
     fn paint_kiss_ini(&mut self, ctx: &Context) {
         let Some(slot) = self.kiss_ini_slot else {
             return;
@@ -12443,6 +12467,8 @@ impl GpGuiApp {
                     for preset in KISS_PRESETS {
                         if retro::button(ui, preset.name, 78.0, 24.0, menu_font(14.0)) {
                             self.kiss_open_edit[slot] = preset.script.to_string();
+                            self.kiss_defaults_edit[slot] =
+                                !preset.name.eq_ignore_ascii_case("AXLoRa");
                         }
                     }
                 });
@@ -12463,11 +12489,17 @@ impl GpGuiApp {
                 );
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(RichText::new("DTR pulse").font(label));
+                    ui.label(RichText::new("DTR pulse").font(label.clone()));
                     let on = self.kiss_dtr_edit[slot];
                     let face = if on { "ON" } else { "OFF" };
                     if retro::button(ui, face, 64.0, 26.0, menu_font(16.0)) {
                         self.kiss_dtr_edit[slot] = !on;
+                    }
+                    ui.label(RichText::new("Defaults").font(label));
+                    let defaults_on = self.kiss_defaults_edit[slot];
+                    let defaults_face = if defaults_on { "ON" } else { "OFF" };
+                    if retro::button(ui, defaults_face, 64.0, 26.0, menu_font(16.0)) {
+                        self.kiss_defaults_edit[slot] = !defaults_on;
                     }
                 });
                 if tcp {
@@ -18705,13 +18737,16 @@ fn link_kind_label(protocol: &str) -> &'static str {
     }
 }
 
-fn kiss_script_edits(tnc: &crate::config::TncConfig) -> ([String; 3], [String; 3], [bool; 3]) {
+fn kiss_script_edits(
+    tnc: &crate::config::TncConfig,
+) -> ([String; 3], [String; 3], [bool; 3], [bool; 3]) {
     let path = resolve_kiss_ini(&tnc.kiss_ini);
     let mut open = std::array::from_fn(|_| String::new());
     let mut close = std::array::from_fn(|_| String::new());
     let mut dtr = [false; 3];
+    let mut defaults = [true; 3];
     for slot in 0..3 {
-        open[slot] = resolve_kiss_script(
+        open[slot] = resolve_kiss_open(
             tnc.kiss_ini_modem(slot),
             &path,
             &tnc.kiss_section,
@@ -18724,8 +18759,9 @@ fn kiss_script_edits(tnc: &crate::config::TncConfig) -> ([String; 3], [String; 3
             DEFAULT_KISS_CLOSE,
         );
         dtr[slot] = tnc.kiss_dtr_for(slot);
+        defaults[slot] = tnc.kiss_defaults_for(slot, axlora_kiss_ini(&open[slot]));
     }
-    (open, close, dtr)
+    (open, close, dtr, defaults)
 }
 
 fn clip_kiss_script(text: &mut String) {

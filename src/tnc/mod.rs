@@ -53,9 +53,10 @@ pub use ax25::{Ax25Frame, Ax25FrameType};
 pub use drivers::baycom::detect_ports as detect_baycom_ports;
 pub use hostmode::{mycall_command, mycall_query, HostCode};
 pub use kiss_ini::{
-    apply_configured_paclen, load_paclen as load_kiss_paclen, load_params as load_kiss_params,
-    open_lines as kiss_param_lines, parse_esc as parse_kiss_esc, payload_len as kiss_payload_len,
-    prepare_modem as prepare_kiss_modem, resolve_kiss_ini, resolve_script as resolve_kiss_script,
+    apply_configured_paclen, axlora_ini as axlora_kiss_ini, load_paclen as load_kiss_paclen,
+    load_params as load_kiss_params, open_lines as kiss_param_lines, parse_esc as parse_kiss_esc,
+    payload_len as kiss_payload_len, prepare_modem as prepare_kiss_modem, resolve_kiss_ini,
+    resolve_open_script as resolve_kiss_open, resolve_script as resolve_kiss_script,
     store_paclen as store_kiss_paclen, store_param as store_kiss_param, EscKiss, KissPreset,
     DEFAULT_CLOSE, DEFAULT_OPEN, PRESETS as KISS_PRESETS,
 };
