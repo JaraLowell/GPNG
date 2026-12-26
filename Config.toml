@@ -118,7 +118,7 @@ packet_payload = 128
 buffer = 512
 # Times our chat is sent. 1 is once. The first send counts.
 repeats = 3
-# Minutes between those sends.
+# Minutes between those sends. At most 15.
 interval_minutes = 10
 # WIDEx-y hops requested on our Subscription sends, and the highest WIDEx
 # we repeat. x is the hops asked for, y is the hops still left. 2 goes out

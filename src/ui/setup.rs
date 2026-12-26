@@ -98,7 +98,7 @@ pub enum RowId {
     ListBuffer,
     /// Times our Subscription chat is sent. Default 3.
     SubRepeats,
-    /// Minutes between those sends. Default 10.
+    /// Minutes between those sends. Default 10. At most 15.
     SubInterval,
     /// WIDEx-y hops requested, and the highest WIDEx we repeat. Default 2. 0 is off.
     SubHops,

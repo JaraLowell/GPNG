@@ -153,6 +153,50 @@ fn is_hhmm(token: &str) -> bool {
         && m.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Callsign on a stored `{date} {time} {from}` row.
+pub fn header_from(line: &str) -> Option<String> {
+    if !is_message_header(line) {
+        return None;
+    }
+    line.split_whitespace()
+        .last()
+        .map(|call| call.to_ascii_uppercase())
+}
+
+/// True when this room log already holds `{from, payload}`, however many
+/// other messages sit between that copy and now.
+pub fn log_has_message<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    from: &str,
+    payload: &str,
+) -> bool {
+    let from = from.trim().to_ascii_uppercase();
+    let want = payload_key(
+        &payload_rows(payload)
+            .into_iter()
+            .map(|row| crate::tnc::ax25::escape_monitor_text(&row))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let mut current: Option<String> = None;
+    let mut rows: Vec<String> = Vec::new();
+    let same = |who: &Option<String>, rows: &[String]| {
+        who.as_deref() == Some(from.as_str()) && payload_key(&rows.join("\n")) == want
+    };
+    for line in lines {
+        if let Some(who) = header_from(line) {
+            if same(&current, &rows) {
+                return true;
+            }
+            current = Some(who);
+            rows.clear();
+        } else if current.is_some() {
+            rows.push(line.to_string());
+        }
+    }
+    same(&current, &rows)
+}
+
 /// Payload rows under that header. Monitor indent is stripped.
 pub fn payload_rows(payload: &str) -> Vec<String> {
     let text = payload.replace("\r\n", "\n").replace('\r', "\n");
@@ -199,6 +243,11 @@ pub struct RepeatStore {
 
 /// How long a relayed `{from, dest, payload}` stays blocked.
 pub const RELAY_SECS: u64 = 120;
+
+/// Chat lines kept waiting for a repeat. A new line drops the oldest.
+/// Five is enough for a short exchange and keeps a LoRa or CB channel
+/// from sending a long backlog at the next interval.
+pub const REPEAT_QUEUE: usize = 5;
 
 /// How long a UI frame we already sent stays in memory.
 /// A copy heard on radio with the same from and payload is not sent again,
@@ -292,6 +341,14 @@ impl RepeatStore {
         self.relayed
             .retain(|entry| now.saturating_sub(entry.at) < RELAY_SECS);
         self.repeats.retain(|entry| entry.left > 0);
+        self.trim_repeats();
+    }
+
+    fn trim_repeats(&mut self) {
+        if self.repeats.len() > REPEAT_QUEUE {
+            let drop = self.repeats.len() - REPEAT_QUEUE;
+            self.repeats.drain(..drop);
+        }
     }
 
     /// True when this `{from, dest, payload}` was already relayed, whatever the WIDE count.
@@ -371,13 +428,14 @@ impl RepeatStore {
         {
             return;
         }
-        let gap = u64::from(interval_minutes.max(1)) * 60;
+        let gap = u64::from(interval_minutes.clamp(1, 15)) * 60;
         self.repeats.push(RepeatEntry {
             dest,
             payload,
             left,
             due: now.saturating_add(gap),
         });
+        self.trim_repeats();
     }
 
     pub fn drop_dest(&mut self, dest: &str) {
@@ -488,6 +546,25 @@ mod tests {
     }
 
     #[test]
+    fn a_repeat_already_in_the_log_is_ignored_after_other_lines() {
+        let lines = [
+            "Dec 22nd 12:00 DL1ABC",
+            "hello",
+            "Dec 22nd 12:01 PE1AAA",
+            "one",
+            "Dec 22nd 12:02 PE1AAA",
+            "two",
+            "Dec 22nd 12:03 PA0XYZ",
+            "three",
+            "Dec 22nd 12:04 PB0AAA",
+            "four",
+        ];
+        assert!(log_has_message(lines, "dl1abc", "hello\r"));
+        assert!(!log_has_message(lines, "DL1ABC", "other"));
+        assert!(!log_has_message(lines, "PE1AAA", "hello"));
+    }
+
+    #[test]
     fn a_repeat_with_the_same_from_dest_and_payload_is_ignored() {
         let mut store = RepeatStore::default();
         assert!(!store.note_seen("dl1abc", "cq", "hello\r\n", 100, 1800));
@@ -508,6 +585,17 @@ mod tests {
         assert_eq!(store.repeats.len(), 1);
         store.queue_repeats("CQ", "once", 1, 10, 1_000);
         assert_eq!(store.repeats.len(), 1);
+    }
+
+    #[test]
+    fn the_repeat_queue_keeps_only_the_last_five_lines() {
+        let mut store = RepeatStore::default();
+        for n in 1..=6 {
+            store.queue_repeats("CQ", &format!("line {n}"), 3, 10, 1_000);
+        }
+        assert_eq!(store.repeats.len(), REPEAT_QUEUE);
+        assert_eq!(store.repeats[0].payload, "line 2");
+        assert_eq!(store.repeats[4].payload, "line 6");
     }
 
     #[test]

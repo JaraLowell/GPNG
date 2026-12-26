@@ -834,7 +834,7 @@ impl Config {
         )?;
         let rooms = toml_string_list(&self.subscriptions.rooms);
         let body = format!(
-            "# Lines kept in each Subscription room.\nbuffer = {}\n# Times our chat is sent. 1 is once.\nrepeats = {}\n# Minutes between those sends.\ninterval_minutes = {}\n# WIDEx-y hops requested on our Subscription sends, and the highest WIDEx we repeat.\n# 2 goes out as WIDE2-2. 0 is off. At most 8.\nmax_hops = {}\n# UI destinations. ADD / DEL write this list. Empty becomes GLOBAL and GPNG.\nrooms = {rooms}\n",
+            "# Lines kept in each Subscription room.\nbuffer = {}\n# Times our chat is sent. 1 is once.\nrepeats = {}\n# Minutes between those sends. At most 15.\ninterval_minutes = {}\n# WIDEx-y hops requested on our Subscription sends, and the highest WIDEx we repeat.\n# 2 goes out as WIDE2-2. 0 is off. At most 8.\nmax_hops = {}\n# UI destinations. ADD / DEL write this list. Empty becomes GLOBAL and GPNG.\nrooms = {rooms}\n",
             self.subscriptions.buffer,
             self.subscriptions.repeats,
             self.subscriptions.interval_minutes,
@@ -1642,7 +1642,7 @@ pub struct SubscriptionConfig {
     pub buffer: u32,
     /// Times our chat goes out. The first send counts. `1` is once.
     pub repeats: u32,
-    /// Minutes between those sends.
+    /// Minutes between those sends. At most 15.
     pub interval_minutes: u32,
     /// UI destinations the window listens to (`CQ`, `APZ001`, …).
     pub rooms: Vec<String>,
@@ -1668,7 +1668,7 @@ impl SubscriptionConfig {
     pub fn clamp(&mut self) {
         self.buffer = nearest_buffer_step(self.buffer);
         self.repeats = self.repeats.clamp(1, 9);
-        self.interval_minutes = self.interval_minutes.clamp(1, 24 * 60);
+        self.interval_minutes = self.interval_minutes.clamp(1, 15);
         self.max_hops = self.max_hops.min(8);
         let mut rooms = Vec::new();
         for raw in &self.rooms {
@@ -1819,6 +1819,10 @@ mod buffer_step_tests {
         assert_eq!(cfg.subscriptions.buffer, 512);
         assert_eq!(cfg.subscriptions.repeats, 3);
         assert_eq!(cfg.subscriptions.interval_minutes, 10);
+        let mut wide_interval = cfg.subscriptions.clone();
+        wide_interval.interval_minutes = 40;
+        wide_interval.clamp();
+        assert_eq!(wide_interval.interval_minutes, 15);
         assert_eq!(cfg.subscriptions.max_hops, 2);
         assert_eq!(cfg.subscriptions.rooms, vec!["GLOBAL", "GPNG"]);
 

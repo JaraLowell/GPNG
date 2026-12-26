@@ -5552,7 +5552,7 @@ impl GpGuiApp {
             self.sub_store.repeats = pending;
             return;
         }
-        let gap = u64::from(self.cfg.subscriptions.interval_minutes.max(1)) * 60;
+        let gap = u64::from(self.cfg.subscriptions.interval_minutes.clamp(1, 15)) * 60;
         let mut keep = Vec::new();
         for mut entry in pending {
             if entry.due > now {
@@ -7428,7 +7428,7 @@ impl GpGuiApp {
             }
             RowId::SubInterval => {
                 let n = self.cfg.subscriptions.interval_minutes as i32 + step;
-                self.cfg.subscriptions.interval_minutes = n.clamp(1, 24 * 60) as u32;
+                self.cfg.subscriptions.interval_minutes = n.clamp(1, 15) as u32;
             }
             RowId::SubHops => {
                 let n = self.cfg.subscriptions.max_hops as i32 + step;
@@ -7838,15 +7838,16 @@ impl GpGuiApp {
             }
             self.sub_own_note = Some((key.0, key.1, key.2, Instant::now()));
         }
-        if self.sub_store.note_seen(
+        // The timed seen list expires. The room log is what the operator still has,
+        // so a resend is ignored while that from and payload are still in the room,
+        // even if other messages arrived in between.
+        let _ = self.sub_store.note_seen(
             src,
             &room_dest,
             payload,
             subscribe::unix_now(),
             self.cfg.subscriptions.seen_secs(),
-        ) {
-            return;
-        }
+        );
         self.save_sub_store();
         let now = Local::now();
         let date = subscribe::date_stamp(now.month(), now.day());
@@ -7862,6 +7863,13 @@ impl GpGuiApp {
         let log_dir = self.cfg.paths.log_dir.clone();
         for room in &mut self.sub_rooms {
             if !subscribe::dest_matches(&room.dest, &room_dest) {
+                continue;
+            }
+            if subscribe::log_has_message(
+                room.pad.lines.iter().map(|line| line.text.as_str()),
+                src,
+                payload,
+            ) {
                 continue;
             }
             room.pad.push_subscription_header(kind, header.clone());

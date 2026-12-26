@@ -161,8 +161,12 @@ Full command / macro table: `docs/COMPATIBILITY.md`.
   `buffer` lines (default 512). Our chat goes out as UI to the selected dest,
   with the configured APRS path `WIDE{n}-{n}` (`WIDE2-2` at the default).
   `0` hops sends with no via. The same path is used for the
-  repeats (`repeats`, default 3) every `interval_minutes` (default 10).
-  A later copy with the same from, destination, and payload is not shown again.
+  repeats (`repeats`, default 3) every `interval_minutes` (default 10, at most 15).
+  Only the last 5 lines stay queued for those repeats. A newer line drops
+  the oldest, so a conversation does not pile up a long backlog.
+  A later copy with the same from and payload is not shown again while that
+  line is still in the room log, even if other messages arrived in between
+  or the resend comes 10 or 15 minutes later.
   Rooms and the repeat queue survive a reload. A `//` line in a room is chat;
   those commands run on a QSO channel only.
 
