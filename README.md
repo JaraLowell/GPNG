@@ -267,7 +267,9 @@ routes between KISS modems remain enabled until customized, while ports on the
 same modem can be selected explicitly. WA8DED host-mode radios do not support
 transparent routes and are shown as unsupported. Explicit AX.25 VIA forwarding
 is separate from these UI-frame routes. Routes are saved by logical port number,
-not alias. UI frames over 128 bytes are not repeated.
+not alias. UI frames over 128 bytes are not repeated. A UI frame heard on iNET
+is not repeated back onto iNET, whether it is a WIDE hop or a digipeater route.
+Radio copies still return on the radio.
 
 The pinned local winit backend preserves Windows Alt+numpad character input;
 other platforms continue to use their native input methods.

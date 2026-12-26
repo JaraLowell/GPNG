@@ -2834,6 +2834,7 @@ mod digipeat_route_tests {
         cfg.tnc.protocol = "kiss".into();
         cfg.session.digipeater = true;
         assert_eq!(cfg.digipeat_targets(0, true), vec![MQTT_PORT]);
+        assert_eq!(cfg.digipeat_targets(MQTT_PORT, true), vec![0]);
         assert!(cfg.digipeat_targets(0, false).is_empty());
         cfg.set_digipeat_route(0, MQTT_PORT, false);
         assert!(cfg.digipeat_targets(0, true).is_empty());

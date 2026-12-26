@@ -1818,7 +1818,7 @@ impl GpGuiApp {
                                     false,
                                 );
                                 if let Some(raw) = ax25::parse_frame(&payload) {
-                                    self.maybe_wide_relay(&raw);
+                                    self.maybe_wide_relay(&raw, self.heard_text_port(channel));
                                 }
                                 (PadKind::Incoming, frame.display_line())
                             } else if text.chars().any(|c| c.is_ascii_graphic()) {
@@ -4625,7 +4625,7 @@ impl GpGuiApp {
             // already carries our call. With the digipeater on, UI frames
             // that have no WIDE hop are repeated as well.
             if ax25::has_wide_hop(frame) {
-                self.maybe_wide_relay(frame);
+                self.maybe_wide_relay(frame, port);
             } else {
                 self.maybe_digipeat(frame, payload, port);
             }
@@ -4674,7 +4674,7 @@ impl GpGuiApp {
     /// Returns true when this frame was handled here, including a duplicate
     /// we already relayed and a path that already carries our call.
     /// The Monitor still lists the frame either way.
-    fn maybe_wide_relay(&mut self, frame: &Ax25Frame) -> bool {
+    fn maybe_wide_relay(&mut self, frame: &Ax25Frame, port: u8) -> bool {
         if frame.kind != Ax25FrameType::Ui || self.cfg.subscriptions.max_hops == 0 {
             return false;
         }
@@ -4706,7 +4706,9 @@ impl GpGuiApp {
         self.sub_store.note_relayed(&frame.src, &dest, &info, now);
         self.save_sub_store();
         self.ui_sent.note_sent(&frame.src, &info, now);
-        self.send_subscription_raw(&raw, frame);
+        // Every iNET station already heard a frame that arrived on iNET.
+        // Radio copies still go back on the radio, and on to iNET while it is up.
+        self.send_subscription_raw(&raw, frame, wide_relay_to_inet(port));
         true
     }
 
@@ -4723,8 +4725,9 @@ impl GpGuiApp {
         ours_base(&frame.src) || frame.via.iter().any(|hop| ours_base(hop))
     }
 
-    /// Send an already built UI frame on every radio and on iNET.
-    fn send_subscription_raw(&mut self, raw: &[u8], frame: &Ax25Frame) {
+    /// Send an already built UI frame on every radio. iNET gets the copy
+    /// unless the frame itself arrived on iNET.
+    fn send_subscription_raw(&mut self, raw: &[u8], frame: &Ax25Frame, to_inet: bool) {
         let ports = self.cfg.tnc.kiss_beacon_ports();
         if !ports.is_empty() {
             let _ = self.cmd_tx.try_send(TncCommand::KissBroadcast {
@@ -4753,7 +4756,7 @@ impl GpGuiApp {
                 id: None,
             });
         }
-        if self.mqtt_phase == MqttPhase::On {
+        if to_inet && self.mqtt_phase == MqttPhase::On {
             if let Some(tx) = &self.mqtt_cmd {
                 let _ = tx.try_send(MqttCmd::Bridge(raw.to_vec()));
             }
@@ -18482,6 +18485,12 @@ fn bridge_echo(recent: &VecDeque<(u64, u8, Instant)>, raw: &[u8], input: u8, now
     })
 }
 
+/// A WIDE relay heard on iNET stays off iNET. Every station there already has it.
+/// A radio copy still goes to iNET while that link is up.
+fn wide_relay_to_inet(port: u8) -> bool {
+    port != MQTT_PORT
+}
+
 fn digipeat_on_inet(frame: &[u8], inet_up: bool, on_inet: impl FnOnce(&str) -> bool) -> bool {
     inet_up && ax25::parse_frame(frame).is_some_and(|parsed| on_inet(parsed.next_hop()))
 }
@@ -18529,6 +18538,13 @@ mod bridge_echo_tests {
             MQTT_PORT,
             now + Duration::from_secs(8)
         ));
+    }
+
+    #[test]
+    fn wide_relay_from_inet_stays_off_inet() {
+        assert!(!wide_relay_to_inet(MQTT_PORT));
+        assert!(wide_relay_to_inet(0));
+        assert!(wide_relay_to_inet(2));
     }
 
     #[test]
