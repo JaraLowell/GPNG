@@ -2657,7 +2657,7 @@ pub struct BeaconConfig {
     #[serde(default = "default_beacon_source")]
     pub source: String,
     pub text: String,
-    /// Path from the file browser. Empty until a file is chosen.
+    /// Path from the file browser or relative to an install root.
     #[serde(default)]
     pub file: String,
     pub period_minutes: u32,
@@ -2766,8 +2766,9 @@ impl BeaconConfig {
             if path.is_empty() {
                 return Ok(None);
             }
-            let bytes =
-                std::fs::read(path).map_err(|e| format!("Beacon file cannot be read ({e})"))?;
+            let path = crate::paths::resolve_configured(path);
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("Beacon file cannot be read ({e})"))?;
             let text = crate::ui::editor::decode_text_file(&bytes)
                 .map_err(|e| format!("Beacon file contains invalid UTF-8 ({e})"))?;
             if text.trim().is_empty() {
@@ -2799,6 +2800,16 @@ pub fn beacon_minutes(text: &str) -> u32 {
 #[cfg(test)]
 mod beacon_radio_tests {
     use super::*;
+
+    #[test]
+    fn beacon_file_resolves_relative_to_install_root() {
+        let beacon = BeaconConfig {
+            source: "file".into(),
+            file: "data/BEACON.GPI".into(),
+            ..BeaconConfig::default()
+        };
+        assert!(beacon.body_for_transmit().unwrap().is_some());
+    }
 
     #[test]
     fn radio_overrides_inherit_and_survive_setup_save() {

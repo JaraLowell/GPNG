@@ -1332,9 +1332,10 @@ impl GpGuiApp {
         }
         // Relative name from Config → try under data/.
         if path.is_relative() {
-            let under_data = crate::paths::data_dir().join(path);
-            if under_data.is_file() {
-                return under_data;
+            let configured = path.to_string_lossy();
+            let resolved = crate::paths::resolve_configured(&configured);
+            if resolved.is_file() {
+                return resolved;
             }
         }
         // Stem-only / renamed: resolve CTEXT.GPI (or leftover GTEXT.GPI).

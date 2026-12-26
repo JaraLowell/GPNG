@@ -88,7 +88,7 @@ pad_font_size = 16
 qrg_text = ""
 [session.chrome]
 qrg_mhz = 27.235
-ctext = "D:\\MyPython\\GPNG\\data\\CTEXT.GPI"
+ctext = "data/CTEXT.GPI"
 channel_ctext = ["", "", "", "", "", "", "", "", "", "", ""]
 umlaut = 0
 softscroll = 0
@@ -256,7 +256,7 @@ map_heard = "LightGreen"
 address = "CQ"
 source = "file"
 text = ""
-file = "D:\\MyPython\\GPNG\\data\\BEACON.GPI"
+file = "data/BEACON.GPI"
 period_minutes = 0
 [print]
 # Legacy ESC/P printer attribute byte sequences.
