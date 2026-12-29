@@ -177,6 +177,11 @@ fn run_hostmode(
                     "KISS parameters are not supported by WA8DED TNC2".into(),
                 ));
             }
+            Ok(TncCommand::AxloraControl { .. }) => {
+                let _ = events.blocking_send(TncEvent::Warning(
+                    "AXLoRaTNC control requires a KISS connection".into(),
+                ));
+            }
             Ok(TncCommand::KissBroadcast { .. }) => {
                 let _ = events.blocking_send(TncEvent::Warning(
                     "KISS beacon is not sent on a WA8DED TNC".into(),

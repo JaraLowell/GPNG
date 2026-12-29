@@ -383,6 +383,10 @@ fn run_loop(
                         format!("only port 0 exists, not {channel}"),
                     ));
                 }
+                Ok(TncCommand::AxloraControl { .. }) => emit(
+                    events,
+                    TncEvent::Warning("AXLoRaTNC control requires a KISS connection".into()),
+                )?,
                 Ok(TncCommand::KissParam { cmd, arg, port: _ }) => match modem.set_parameter(cmd, arg) {
                     Ok(()) => emit(events, TncEvent::TimingBanner(banner(&modem)))?,
                     Err(e) => emit(events, TncEvent::Warning(e.to_string()))?,

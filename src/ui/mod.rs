@@ -5,6 +5,7 @@
 
 pub mod ansi;
 pub mod app;
+mod axlora;
 mod beacon;
 pub mod channel_bits;
 mod digipeat;

@@ -159,6 +159,7 @@ impl UiApp {
 
     pub fn handle_tnc_event(&mut self, ev: TncEvent, cmd_tx: &mpsc::Sender<TncCommand>) {
         match ev {
+            TncEvent::AxloraControl { .. } => {}
             TncEvent::Session(SessionEvent::Data { channel, data, .. }) => {
                 if let Some(pad) = self.pads.get_mut(usize::from(channel)) {
                     pad.push(String::from_utf8_lossy(&data).into_owned());

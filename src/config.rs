@@ -958,6 +958,18 @@ impl Config {
         put_key(
             path,
             "tnc",
+            "kiss_axlora_probe",
+            &self.tnc.kiss_axlora_probe.to_string(),
+        )?;
+        put_key(
+            path,
+            "tnc",
+            "kiss_axlora_port",
+            &self.tnc.kiss_axlora_port.to_string(),
+        )?;
+        put_key(
+            path,
+            "tnc",
             "kiss_tcp_host",
             &toml_string(&self.tnc.kiss_tcp_host),
         )?;
@@ -1883,6 +1895,48 @@ mod modem_name_tests {
         link.alias = "fm".into();
         assert_eq!(link.display_name(), "COM6");
     }
+
+    #[test]
+    fn axlora_probe_defaults_off_and_survives_radio_save() {
+        let path =
+            std::env::temp_dir().join(format!("gpng-axlora-radio-{}.toml", std::process::id()));
+        std::fs::write(&path, "[tnc]\nprotocol = \"kiss\"\n").unwrap();
+        let old = super::Config::from_toml_file(&path).unwrap();
+        assert!(!old.tnc.kiss_axlora_probe);
+        assert_eq!(old.tnc.kiss_axlora_port, 0);
+        assert_eq!(old.tnc.axlora_control_port(), None);
+        let mut cfg = old;
+        cfg.tnc.kiss_axlora_probe = true;
+        assert_eq!(cfg.tnc.axlora_control_port(), Some(0));
+        cfg.persist_radio(&path).unwrap();
+        let saved = super::Config::from_toml_file(&path).unwrap();
+        assert!(saved.tnc.kiss_axlora_probe);
+        assert_eq!(saved.tnc.axlora_control_port(), Some(0));
+
+        cfg.tnc.protocol = "tfpcx".into();
+        cfg.tnc.kiss_axlora_port = 0;
+        cfg.tnc.links = vec![
+            super::TncLink {
+                protocol: "kiss".into(),
+                ports: vec![2],
+                ..super::TncLink::default()
+            },
+            super::TncLink {
+                protocol: "kiss".into(),
+                ports: vec![0, 1],
+                ..super::TncLink::default()
+            },
+        ];
+        assert_eq!(cfg.tnc.axlora_control_port(), Some(0));
+        cfg.tnc.kiss_axlora_port = 1;
+        assert_eq!(cfg.tnc.axlora_control_port(), None);
+        cfg.tnc.kiss_axlora_port = 2;
+        assert_eq!(cfg.tnc.axlora_control_port(), Some(2));
+        cfg.persist_radio(&path).unwrap();
+        let saved = super::Config::from_toml_file(&path).unwrap();
+        assert_eq!(saved.tnc.kiss_axlora_port, 2);
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 /// Filesystem layout — legacy `*DIR` keys.
@@ -1993,6 +2047,10 @@ pub struct TncConfig {
     pub kiss_close_section: String,
     /// KISS wire: `"serial"` (Kenwood COM) or `"tcp"` (Soundmodem / Direwolf).
     pub kiss_transport: String,
+    /// Opt in to AXLoRaTNC discovery. Off unless the operator enables it.
+    pub kiss_axlora_probe: bool,
+    /// TFPCX logical radio flagged as AXLoRaTNC. Commands go only to that port.
+    pub kiss_axlora_port: u8,
     /// TCP KISS host (only when `kiss_transport = "tcp"`).
     pub kiss_tcp_host: String,
     /// TCP KISS port — UZ7HO Soundmodem often `8100`, Direwolf `8001`.
@@ -2081,6 +2139,8 @@ impl Default for TncConfig {
             monitor_mode: "IUSC".into(),
             kiss_close_section: "close".into(),
             kiss_transport: "serial".into(),
+            kiss_axlora_probe: false,
+            kiss_axlora_port: 0,
             kiss_tcp_host: "127.0.0.1".into(),
             kiss_tcp_port: 8100,
             kiss_port: 0,
@@ -2236,6 +2296,26 @@ impl TncConfig {
             "baycom" => HostProtocol::Baycom,
             // `wa8ded`, `jhost`, `hostmode`, or anything else → WA8DED.
             _ => HostProtocol::Wa8ded,
+        }
+    }
+
+    /// Logical radio that may receive AXLoRaTNC control, if probing is opted in.
+    /// Single KISS always uses port 0. TFPCX uses the flagged radio port.
+    pub fn axlora_control_port(&self) -> Option<u8> {
+        if !self.kiss_axlora_probe {
+            return None;
+        }
+        match self.protocol_kind() {
+            HostProtocol::Kiss => Some(0),
+            HostProtocol::Tfpcx => self
+                .links
+                .iter()
+                .any(|link| {
+                    link.protocol.eq_ignore_ascii_case("kiss")
+                        && link.ports.first() == Some(&self.kiss_axlora_port)
+                })
+                .then_some(self.kiss_axlora_port),
+            _ => None,
         }
     }
 
@@ -2767,8 +2847,8 @@ impl BeaconConfig {
                 return Ok(None);
             }
             let path = crate::paths::resolve_configured(path);
-            let bytes = std::fs::read(path)
-                .map_err(|e| format!("Beacon file cannot be read ({e})"))?;
+            let bytes =
+                std::fs::read(path).map_err(|e| format!("Beacon file cannot be read ({e})"))?;
             let text = crate::ui::editor::decode_text_file(&bytes)
                 .map_err(|e| format!("Beacon file contains invalid UTF-8 ({e})"))?;
             if text.trim().is_empty() {

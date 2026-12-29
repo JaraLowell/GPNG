@@ -422,7 +422,11 @@ fn accept_command(
     match handle_command(link, serial, tnc_cfg, events, cmd)? {
         Drive::Recycled => {
             stream.clear();
-            *sense = Sense::default();
+            *sense = Sense {
+                proved: link.is_tcp(),
+                binary: 0,
+                text: 0,
+            };
             Ok(Drive::Stay)
         }
         other => Ok(other),
@@ -507,6 +511,12 @@ fn handle_command(
     cmd: TncCommand,
 ) -> Result<Drive, TncError> {
     match cmd {
+        TncCommand::AxloraControl { payload, .. } => {
+            // Firmware accepts control only on KISS port 0, command 0x0E.
+            let frame = encode_kiss(0, 0x0e, &payload)?;
+            link.write_all(&frame)?;
+            debug!(bytes = frame.len(), "tx axlora control");
+        }
         TncCommand::HostFrame { channel, data } => {
             write_kiss_data(link, channel, &data, events)?;
         }
@@ -538,11 +548,16 @@ fn handle_command(
             }
         }
         TncCommand::Reinitialize => {
+            let label = crate::tnc::modem_name(serial, tnc_cfg);
+            let _ = events.blocking_send(TncEvent::Modem {
+                index: 0,
+                label: label.clone(),
+                phase: super::super::LinkPhase::Pending,
+            });
             kiss_ini::reload_modem(tnc_cfg);
             if link.is_tcp() {
                 *link = KissLink::open(serial, tnc_cfg)?;
                 link.watch(events.clone());
-                let label = crate::tnc::modem_name(serial, tnc_cfg);
                 let _ = events
                     .blocking_send(TncEvent::Status(format!("TCP OPEN {label} — KISS listen")));
             } else {
@@ -554,6 +569,12 @@ fn handle_command(
             let timing = load_kiss_params(tnc_cfg);
             apply_configured_params(link, tnc_cfg, &timing, events)?;
             publish_kiss_timing_banner(tnc_cfg, &timing, events);
+            let _ = events.blocking_send(TncEvent::Modem {
+                index: 0,
+                label,
+                phase: super::super::LinkPhase::Open,
+            });
+            return Ok(Drive::Recycled);
         }
         TncCommand::RefreshSerial { .. } => {
             if !link.is_tcp() {
@@ -869,7 +890,7 @@ fn drain_kiss_frames(
         if raw.is_empty() {
             continue;
         }
-        let (port, payload) = match unescape_kiss(&raw) {
+        let (kind, payload) = match unescape_kiss(&raw) {
             Ok(Some(packet)) => packet,
             Ok(None) => continue,
             Err(reason) => {
@@ -886,11 +907,19 @@ fn drain_kiss_frames(
                 continue;
             }
         };
+        if kind == 0x0e {
+            debug!(bytes = payload.len(), "rx axlora control");
+            let _ = events.blocking_send(TncEvent::AxloraControl { port: 0, payload });
+            continue;
+        }
+        if kind & 0x0f != 0 {
+            continue;
+        }
         if let Some(fail) = note_frame(sense, &payload) {
             return Some(fail);
         }
         let _ = events.blocking_send(TncEvent::HostFrame {
-            channel: port,
+            channel: kind >> 4,
             code: HostCode::Data,
             payload,
         });
@@ -915,10 +944,7 @@ fn unescape_kiss(raw: &[u8]) -> Result<Option<(u8, Vec<u8>)>, &'static str> {
         i += 1;
     }
     let (&type_byte, payload) = out.split_first().ok_or("missing type byte")?;
-    if type_byte & 0x0F != 0 {
-        return Ok(None);
-    }
-    Ok(Some((type_byte >> 4, payload.to_vec())))
+    Ok(Some((type_byte, payload.to_vec())))
 }
 
 #[cfg(test)]
@@ -927,6 +953,21 @@ mod wire_tests {
 
     fn sink() -> tokio::sync::mpsc::Sender<crate::tnc::TncEvent> {
         tokio::sync::mpsc::channel(4).0
+    }
+
+    #[test]
+    fn axlora_control_frames_are_not_delivered_as_ax25() {
+        let (events, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut sense = Sense::default();
+        let payload = b"AXLoRaTNC\x01\x81\xc0\x00\x00\x00";
+        let mut stream = encode_kiss(0, 0x0e, payload).unwrap();
+        assert!(drain_kiss_frames(&mut stream, &events, &mut sense).is_none());
+        assert!(!sense.proved);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::tnc::TncEvent::AxloraControl { port: 0, payload: data }) if data == payload
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

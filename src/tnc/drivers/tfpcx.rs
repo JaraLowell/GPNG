@@ -160,6 +160,20 @@ fn dispatch(
     cmd: TncCommand,
 ) -> Result<bool, TncError> {
     match cmd {
+        TncCommand::AxloraControl { port, payload } => {
+            if let Some(plugin) = plugins
+                .iter()
+                .find(|plugin| !plugin.wa8ded && plugin.ports.first() == Some(&port))
+            {
+                let _ = plugin
+                    .commands
+                    .blocking_send(TncCommand::AxloraControl { port: 0, payload });
+            } else {
+                let _ = events.blocking_send(TncEvent::Warning(format!(
+                    "AXLoRaTNC control needs KISS radio port {port}"
+                )));
+            }
+        }
         TncCommand::Shutdown => {
             shutdown(plugins)?;
             let _ = events.blocking_send(TncEvent::LinkDown("shutdown".into()));
@@ -571,6 +585,16 @@ fn lift(
                 phase,
             });
         }
+        TncEvent::AxloraControl { payload, .. } if !plugin.wa8ded => {
+            // Control replies arrive on the modem's hardware port 0.
+            let Some(logical) = plugin.ports.first().copied() else {
+                return;
+            };
+            let _ = events.blocking_send(TncEvent::AxloraControl {
+                port: logical,
+                payload,
+            });
+        }
         TncEvent::KissTx { port, frame } => {
             let Some(logical) = known_hosts::logical_port(&plugin.ports, port) else {
                 return;
@@ -731,6 +755,105 @@ mod digipeat_route_tests {
     use crate::tnc::known_hosts::{KnownHosts, Route};
     use crate::tnc::TncCommand;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn axlora_control_goes_only_to_the_flagged_kiss_port() {
+        let (first_tx, mut first_rx) = mpsc::channel(8);
+        let (second_tx, mut second_rx) = mpsc::channel(8);
+        let (events, _event_rx) = mpsc::channel(8);
+        let plugins = [
+            Plugin {
+                wa8ded: false,
+                ports: vec![2],
+                commands: first_tx,
+            },
+            Plugin {
+                wa8ded: false,
+                ports: vec![0, 1],
+                commands: second_tx,
+            },
+        ];
+        let mut hosts = KnownHosts::load(
+            std::env::temp_dir().join(format!(
+                "gpng-axlora-port-{}-{}.txt",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )),
+            &[],
+        );
+        dispatch(
+            &TncConfig::default(),
+            &plugins,
+            &[2, 0, 1],
+            &mut hosts,
+            &events,
+            &mut Stagger::new(),
+            TncCommand::AxloraControl {
+                port: 0,
+                payload: b"probe".to_vec(),
+            },
+        )
+        .unwrap();
+        assert!(first_rx.try_recv().is_err());
+        assert!(matches!(
+            second_rx.try_recv(),
+            Ok(TncCommand::AxloraControl { port: 0, payload }) if payload == b"probe"
+        ));
+        dispatch(
+            &TncConfig::default(),
+            &plugins,
+            &[2, 0, 1],
+            &mut hosts,
+            &events,
+            &mut Stagger::new(),
+            TncCommand::AxloraControl {
+                port: 1,
+                payload: b"nope".to_vec(),
+            },
+        )
+        .unwrap();
+        assert!(first_rx.try_recv().is_err());
+        assert!(second_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn axlora_reply_is_lifted_to_the_modems_first_port() {
+        let (commands, _command_rx) = mpsc::channel(8);
+        let plugin = Plugin {
+            wa8ded: false,
+            ports: vec![0, 1],
+            commands,
+        };
+        let (events, mut rx) = mpsc::channel(8);
+        let mut hosts = KnownHosts::load(
+            std::env::temp_dir().join(format!(
+                "gpng-axlora-lift-{}-{}.txt",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )),
+            &[],
+        );
+        lift(
+            1,
+            &plugin,
+            &mut hosts,
+            &events,
+            crate::tnc::TncEvent::AxloraControl {
+                port: 0,
+                payload: b"reply".to_vec(),
+            },
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::tnc::TncEvent::AxloraControl { port: 0, payload }) if payload == b"reply"
+        ));
+    }
 
     #[test]
     fn incoming_kiss_port_is_lifted_to_its_logical_radio() {

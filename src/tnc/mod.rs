@@ -206,6 +206,12 @@ pub enum TncEvent {
         label: String,
         phase: LinkPhase,
     },
+    /// AXLoRaTNC control payload, separate from AX.25 traffic.
+    /// `port` is the logical radio that owns the modem.
+    AxloraControl {
+        port: u8,
+        payload: Vec<u8>,
+    },
     /// A decoded hostmode frame or raw KISS/BayCom AX.25 (radio port + payload).
     HostFrame {
         channel: u8,
@@ -256,6 +262,12 @@ pub enum LinkPhase {
 #[derive(Debug, Clone)]
 pub enum TncCommand {
     Session(SessionCommand),
+    /// Send an AXLoRaTNC control payload on one logical radio.
+    /// The KISS driver puts it on that modem's port 0, command `0E`.
+    AxloraControl {
+        port: u8,
+        payload: Vec<u8>,
+    },
     /// Send a hostmode command, or raw AX.25 on a KISS/BayCom radio port.
     HostFrame {
         channel: u8,
