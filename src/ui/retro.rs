@@ -373,10 +373,9 @@ fn field_inner(
 ) -> Response {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     paint(ui.painter(), rect, FIELD, true, ROW_ROUND);
-    // Same 3px lift as the buttons, so the typed line sits on the middle.
-    // A short alias box is centred instead; that lift would push it into the rim.
+    // TextEdit's default padding puts its glyphs low in these short fields.
     let text_h = (font.size + 4.0).min(rect.height() - 4.0);
-    let lift = if compact { 0.0 } else { 1.0 - 3.0 };
+    let lift = if compact { -2.0 } else { 0.0 };
     let inner = Rect::from_center_size(
         rect.center() + Vec2::new(0.0, lift),
         Vec2::new((rect.width() - inset).max(8.0), text_h),
@@ -391,9 +390,11 @@ fn field_inner(
     }
     let mut edit = egui::TextEdit::singleline(text)
         .desired_width(inner.width().max(8.0))
+        .min_size(Vec2::new(0.0, inner.height()))
         .font(font)
         .vertical_align(Align::Center)
         .frame(false)
+        .margin(egui::Margin::ZERO)
         .char_limit(char_limit)
         .text_color(Color32::BLACK);
     if !hint.is_empty() {
