@@ -5,7 +5,7 @@
 //! The bottom of a form is always Apply. The main window's top buttons
 //! use the same edges with a slightly rounder corner.
 
-use egui::{Color32, FontId, Rect, Response, Sense, Stroke, Ui, Vec2};
+use egui::{Align, Color32, FontId, Rect, Response, Sense, Stroke, Ui, Vec2};
 
 /// Channel row and clock badges: a little more round than a menu row.
 pub const TOP_ROUND: f32 = 4.0;
@@ -392,6 +392,7 @@ fn field_inner(
     let mut edit = egui::TextEdit::singleline(text)
         .desired_width(inner.width().max(8.0))
         .font(font)
+        .vertical_align(Align::Center)
         .frame(false)
         .char_limit(char_limit)
         .text_color(Color32::BLACK);
