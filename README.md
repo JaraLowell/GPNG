@@ -222,6 +222,10 @@ cargo run -- --tui
 1. The splash shows **Radio setup**. Set **Call sign**, **Protocol**, then either
    serial **Port** / **Baud to TNC**, or (KISS + TCP) **IP address** / **TCP port**.
    Also supports Lora Kiss from https://github.com/JaraLowell/AXLoRaTNC
+   For TFPCX, enable **AXLoRaTNC** separately on each KISS modem that runs
+   that firmware. Once discovered, each active modem has its own radio setup
+   entry; when more than one is active, entries show the radio alias or fm port.
+   Do not enable discovery for other TNCs: it sends a proprietary KISS command.
 2. Click **Use this** — the modem link opens and the choices are saved to
    `Config.toml`.
 3. Inside the session, **ALT-U** or **SETUP** opens Program parameters for the

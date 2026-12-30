@@ -299,6 +299,43 @@ struct RadioLinkForm {
     tcp_port: String,
     /// Monitor name. `fm` keeps `fm` / `fm1`. At most four letters or digits.
     alias: String,
+    axlora_probe: bool,
+}
+
+impl RadioLinkForm {
+    fn connection_key(&self) -> (&str, &[u8], bool, &str, u32, &str, &str) {
+        (
+            &self.protocol,
+            &self.ports,
+            self.tcp,
+            &self.port_name,
+            self.baud,
+            &self.host,
+            &self.tcp_port,
+        )
+    }
+}
+
+fn clear_changed_axlora_probes(before: &[RadioLinkForm], after: &mut [RadioLinkForm]) {
+    for (old, link) in before.iter().zip(after) {
+        if old.connection_key() != link.connection_key() {
+            link.axlora_probe = false;
+        }
+    }
+}
+
+fn axlora_radio_label(tnc: &crate::config::TncConfig, port: u8, ports: &[u8]) -> String {
+    if ports.len() <= 1 {
+        return "AXLoRaTNC radio".into();
+    }
+    let name = crate::tnc::radio_name(tnc, port);
+    if ports.iter().any(|&other| {
+        other != port && crate::tnc::radio_name(tnc, other).eq_ignore_ascii_case(&name)
+    }) {
+        format!("AXLoRaTNC radio ({name}, fm{port})")
+    } else {
+        format!("AXLoRaTNC radio ({name})")
+    }
 }
 
 /// Text captured by `//Write` until `//END` or Ctrl-Z.
@@ -455,7 +492,7 @@ pub struct GpGuiApp {
     link_tex: Option<TextureHandle>,
     /// Startup gate. The serial or TCP link stays closed until Use this.
     show_radio_gate: bool,
-    axlora: super::axlora::Axlora,
+    axlora: std::collections::BTreeMap<u8, super::axlora::Axlora>,
     radio: RadioLink,
     rt: tokio::runtime::Handle,
     mqtt_cmd: Option<mpsc::Sender<MqttCmd>>,
@@ -1158,7 +1195,7 @@ impl GpGuiApp {
             start_card_height: 0.0,
             link_tex,
             show_radio_gate: true,
-            axlora: super::axlora::Axlora::default(),
+            axlora: std::collections::BTreeMap::new(),
             radio,
             rt,
             mqtt_cmd: None,
@@ -1658,7 +1695,9 @@ impl GpGuiApp {
                     }
                 }
                 TncEvent::LinkDown(m) => {
-                    self.axlora.reset();
+                    for radio in self.axlora.values_mut() {
+                        radio.reset();
+                    }
                     self.timing_banner = None;
                     self.pending_timing = None;
                     self.status = format!("link down: {m}");
@@ -1726,10 +1765,16 @@ impl GpGuiApp {
                     self.note_axlora_modem(index, phase);
                 }
                 TncEvent::AxloraControl { port, payload } => {
-                    if self.cfg.tnc.axlora_control_port() == Some(port) {
-                        self.axlora.receive(&payload, &self.cmd_tx);
-                        if !self.axlora.message.is_empty() {
-                            self.status = self.axlora.message.clone();
+                    if self.cfg.tnc.axlora_control_ports().contains(&port) {
+                        if let Some(radio) = super::axlora::receive_on(
+                            &mut self.axlora,
+                            port,
+                            &payload,
+                            &self.cmd_tx,
+                        ) {
+                            if !radio.message.is_empty() {
+                                self.status = radio.message.clone();
+                            }
                         }
                     }
                 }
@@ -6987,7 +7032,7 @@ impl GpGuiApp {
 
     fn modal_open(&self) -> bool {
         self.icon_editor.is_some()
-            || self.axlora.open
+            || self.axlora.values().any(|radio| radio.open)
             || self.session.show_qrg_dialog
             || self.session.show_connect_dialog
             || self.session.show_mycall_dialog
@@ -7012,7 +7057,7 @@ impl GpGuiApp {
             || self.sub_add_open
             || self.show_connect_names
             || self.show_radio_gate
-            || self.axlora.open
+            || self.axlora.values().any(|radio| radio.open)
     }
 
     fn active_channel(&self) -> Option<u8> {
@@ -8667,19 +8712,29 @@ impl GpGuiApp {
                 }
             }
         }
-        if matches!(place, MenuPlace::Main) && self.axlora.verified {
-            let resp = retro::entry(
-                ui,
-                "AXLoRaTNC radio",
-                "",
-                retro::TAB_OPEN,
-                false,
-                retro::ROW_W,
-                menu_font(17.0),
-            );
-            if resp.clicked() && !resp.double_clicked() {
-                self.axlora.open = true;
-                self.show_setup = false;
+        if matches!(place, MenuPlace::Main) {
+            let ports: Vec<u8> = self
+                .axlora
+                .iter()
+                .filter_map(|(&port, radio)| radio.verified.then_some(port))
+                .collect();
+            for &port in &ports {
+                let label = axlora_radio_label(&self.cfg.tnc, port, &ports);
+                let resp = retro::entry(
+                    ui,
+                    &label,
+                    "",
+                    retro::TAB_OPEN,
+                    false,
+                    retro::ROW_W,
+                    menu_font(17.0),
+                );
+                if resp.clicked() && !resp.double_clicked() {
+                    for (&other_port, radio) in &mut self.axlora {
+                        radio.open = other_port == port;
+                    }
+                    self.show_setup = false;
+                }
             }
         }
     }
@@ -9680,16 +9735,27 @@ impl GpGuiApp {
     }
 
     fn paint_axlora(&mut self, ctx: &Context) {
-        if !self.axlora.open || !self.axlora.verified {
+        let Some(port) = self
+            .axlora
+            .iter()
+            .find_map(|(&port, radio)| (radio.open && radio.verified).then_some(port))
+        else {
             return;
-        }
+        };
+        let ports: Vec<u8> = self
+            .axlora
+            .iter()
+            .filter_map(|(&port, radio)| radio.verified.then_some(port))
+            .collect();
+        let title = axlora_radio_label(&self.cfg.tnc, port, &ports);
+        let radio = self.axlora.get_mut(&port).expect("selected AXLoRaTNC");
         let mut open = true;
         let mut refresh = false;
         let mut write = None;
-        let busy = self.axlora.busy();
+        let busy = radio.busy();
         centered_popup(
-            "AXLoRaTNC radio",
-            egui::Id::new("gp_axlora_radio"),
+            title,
+            egui::Id::new(("gp_axlora_radio", port)),
             &mut open,
         )
         .show(ctx, |ui| {
@@ -9697,15 +9763,15 @@ impl GpGuiApp {
             let font = menu_font(17.0);
             ui.set_min_width(row_w);
             ui.label(
-                RichText::new(format!("{}  ({})", self.axlora.board, self.axlora.chip))
+                RichText::new(format!("{}  ({})", radio.board, radio.chip))
                     .font(menu_font(18.0))
                     .color(Color32::BLACK),
             );
-            if !self.axlora.build.is_empty() {
+            if !radio.build.is_empty() {
                 ui.label(
                     RichText::new(format!(
                         "Build: {}   Max power: {} dBm",
-                        self.axlora.build, self.axlora.max_power
+                        radio.build, radio.max_power
                     ))
                     .font(menu_font(15.0))
                     .color(Color32::BLACK),
@@ -9739,11 +9805,10 @@ impl GpGuiApp {
                         for (field, label) in row {
                             ui.vertical(|ui| {
                                 ui.set_min_width(cell_w);
-                                if field == "correction" && self.axlora.chip != "SX1276" {
+                                if field == "correction" && radio.chip != "SX1276" {
                                     return;
                                 }
-                                if let Some((_, value)) = self
-                                    .axlora
+                                if let Some((_, value)) = radio
                                     .values
                                     .iter_mut()
                                     .find(|(name, _)| name == field)
@@ -9875,9 +9940,9 @@ impl GpGuiApp {
                         ui.end_row();
                     }
                 });
-            if !self.axlora.message.is_empty() {
+            if !radio.message.is_empty() {
                 ui.label(
-                    RichText::new(&self.axlora.message)
+                    RichText::new(&radio.message)
                         .font(menu_font(15.0))
                         .color(Color32::from_rgb(140, 0, 0)),
                 );
@@ -9886,13 +9951,13 @@ impl GpGuiApp {
                 refresh = true;
             }
         });
-        self.axlora.open = open;
+        radio.open = open;
         if refresh {
-            self.axlora.message.clear();
-            self.axlora.refresh(&self.cmd_tx);
+            radio.message.clear();
+            radio.refresh(&self.cmd_tx);
         }
         if let Some((field, value)) = write {
-            self.axlora.set(&self.cmd_tx, &field, &value);
+            radio.set(&self.cmd_tx, &field, &value);
         }
     }
 
@@ -11626,10 +11691,12 @@ impl eframe::App for GpGuiApp {
         self.poll_external();
         self.own_tx_hold = true;
         self.drain_tnc();
-        let axlora_message = self.axlora.message.clone();
-        self.axlora.tick(&self.cmd_tx);
-        if self.axlora.message != axlora_message && !self.axlora.message.is_empty() {
-            self.status = self.axlora.message.clone();
+        for radio in self.axlora.values_mut() {
+            let previous = radio.message.clone();
+            radio.tick(&self.cmd_tx);
+            if radio.message != previous && !radio.message.is_empty() {
+                self.status = radio.message.clone();
+            }
         }
         self.poll_mqtt();
         self.own_tx_hold = false;
@@ -11655,7 +11722,7 @@ impl eframe::App for GpGuiApp {
             left.max(Duration::from_millis(50))
         } else if self.external_run.iter().any(|run| run.occupied()) {
             Duration::from_millis(50)
-        } else if self.axlora.busy() || self.axlora.open {
+        } else if self.axlora.values().any(|radio| radio.busy() || radio.open) {
             Duration::from_millis(100)
         } else if self.mqtt_phase == MqttPhase::Connecting {
             Duration::from_millis(100)
@@ -11872,6 +11939,7 @@ impl GpGuiApp {
         self.refresh_radio_ports();
         let before = self.radio_form_key();
         let connection_before = self.radio_connection_key();
+        let links_before = self.radio_links.clone();
         let screen = ctx.screen_rect();
         let tfpcx = self.radio_protocol == HostProtocol::Tfpcx;
         // The short card hangs under the picture and stays clear of the credits.
@@ -11923,6 +11991,7 @@ impl GpGuiApp {
         if self.radio_connection_key() != connection_before {
             self.cfg.tnc.kiss_axlora_probe = false;
         }
+        clear_changed_axlora_probes(&links_before, &mut self.radio_links);
         if self.radio_form_key() != before {
             let saved = self.store_radio_form();
             self.note_radio_save(saved);
@@ -12144,7 +12213,7 @@ impl GpGuiApp {
         });
         if kiss {
             if let Some(port) = self.radio_links[index].ports.first().copied() {
-                let on = self.cfg.tnc.kiss_axlora_probe && self.cfg.tnc.kiss_axlora_port == port;
+                let on = self.radio_links[index].axlora_probe;
                 let value = if on { "On" } else { "Off" };
                 if retro::entry(
                     ui,
@@ -12160,10 +12229,7 @@ impl GpGuiApp {
                 )
                 .clicked()
                 {
-                    self.cfg.tnc.kiss_axlora_probe = !on;
-                    if !on {
-                        self.cfg.tnc.kiss_axlora_port = port;
-                    }
+                    self.radio_links[index].axlora_probe = !on;
                 }
             }
         }
@@ -12493,7 +12559,7 @@ impl GpGuiApp {
                 .iter()
                 .map(|link| {
                     format!(
-                        "{}:{:?}:{}:{}:{}:{}:{}:{}",
+                        "{}:{:?}:{}:{}:{}:{}:{}:{}:{}",
                         link.protocol,
                         link.ports,
                         link.tcp,
@@ -12501,7 +12567,8 @@ impl GpGuiApp {
                         link.baud,
                         link.host,
                         link.tcp_port,
-                        link.alias
+                        link.alias,
+                        link.axlora_probe
                     )
                 })
                 .collect(),
@@ -12649,6 +12716,7 @@ impl GpGuiApp {
                     tcp_host: link.host.clone(),
                     tcp_port: link.tcp_port.trim().parse().unwrap_or(0),
                     alias: crate::config::normalize_link_alias(&link.alias),
+                    axlora_probe: Some(link.axlora_probe),
                 })
                 .collect();
             self.cfg.tnc.validated_links()?;
@@ -12877,25 +12945,26 @@ impl GpGuiApp {
     }
 
     fn note_axlora_modem(&mut self, index: u8, phase: LinkPhase) {
-        let Some(port) = self.cfg.tnc.axlora_control_port() else {
-            if phase != LinkPhase::Open {
-                self.axlora.reset();
-            }
+        let Some(port) = self
+            .cfg
+            .tnc
+            .axlora_control_ports()
+            .into_iter()
+            .find(|&port| self.axlora_modem_index(port) == Some(index))
+        else {
             return;
         };
-        if self.axlora_modem_index(port) != Some(index) {
-            return;
-        }
+        let mycall = self.cfg.primary_mycall().to_owned();
+        let radio = self.axlora.entry(port).or_default();
         if phase == LinkPhase::Open {
             // A second Open on the same live radio must not wipe a write
             // that is still waiting for its reply.
-            if self.axlora.verified && self.axlora.port == port {
+            if (radio.verified || radio.busy()) && radio.port == port {
                 return;
             }
-            let mycall = self.cfg.primary_mycall().to_owned();
-            self.axlora.discover(&self.cmd_tx, port, &mycall);
+            radio.discover(&self.cmd_tx, port, &mycall);
         } else {
-            self.axlora.reset();
+            radio.reset();
         }
     }
 
@@ -12937,7 +13006,9 @@ impl GpGuiApp {
     }
 
     fn open_chosen_radio(&mut self) {
-        self.axlora.reset();
+        for radio in self.axlora.values_mut() {
+            radio.reset();
+        }
         apply_configured_paclen(&mut self.cfg);
         if !self.radio.is_open() {
             let mut tnc = self.cfg.tnc.clone();
@@ -19191,6 +19262,12 @@ fn radio_link_forms(
                     alias
                 }
             },
+            axlora_probe: link.axlora_probe.unwrap_or(
+                tnc.protocol_kind() == HostProtocol::Tfpcx
+                    && tnc.kiss_axlora_probe
+                    && link.ports.first() == Some(&tnc.kiss_axlora_port)
+                    && link.protocol.eq_ignore_ascii_case("kiss"),
+            ),
         })
         .collect();
     if forms.is_empty() {
@@ -19203,6 +19280,7 @@ fn radio_link_forms(
             host: host.to_string(),
             tcp_port: tcp_port.to_string(),
             alias: "fm".into(),
+            axlora_probe: false,
         });
     }
     while forms.len() < 3 {
@@ -19215,9 +19293,77 @@ fn radio_link_forms(
             host: host.to_string(),
             tcp_port: tcp_port.to_string(),
             alias: "fm".into(),
+            axlora_probe: false,
         });
     }
     forms
+}
+
+#[cfg(test)]
+mod axlora_radio_tests {
+    use super::*;
+    use crate::config::{TncConfig, TncLink};
+
+    fn two_radios() -> TncConfig {
+        let mut tnc = TncConfig::default();
+        tnc.protocol = "tfpcx".into();
+        tnc.links = vec![
+            TncLink {
+                protocol: "kiss".into(),
+                ports: vec![1],
+                serial_port: "COM1".into(),
+                alias: "LoRa".into(),
+                ..TncLink::default()
+            },
+            TncLink {
+                protocol: "kiss".into(),
+                ports: vec![3],
+                serial_port: "COM2".into(),
+                ..TncLink::default()
+            },
+        ];
+        tnc
+    }
+
+    #[test]
+    fn menu_uses_aliases_only_when_multiple_radios_are_verified() {
+        let mut tnc = two_radios();
+        assert_eq!(axlora_radio_label(&tnc, 1, &[1]), "AXLoRaTNC radio");
+        assert_eq!(
+            axlora_radio_label(&tnc, 1, &[1, 3]),
+            "AXLoRaTNC radio (LoRa)"
+        );
+        assert_eq!(
+            axlora_radio_label(&tnc, 3, &[1, 3]),
+            "AXLoRaTNC radio (fm3)"
+        );
+        tnc.links[1].alias = "lora".into();
+        assert_eq!(
+            axlora_radio_label(&tnc, 1, &[1, 3]),
+            "AXLoRaTNC radio (LoRa, fm1)"
+        );
+        assert_eq!(
+            axlora_radio_label(&tnc, 3, &[1, 3]),
+            "AXLoRaTNC radio (lora, fm3)"
+        );
+    }
+
+    #[test]
+    fn legacy_selection_is_preserved_and_connection_changes_reset_only_that_link() {
+        let mut tnc = two_radios();
+        tnc.kiss_axlora_probe = true;
+        tnc.kiss_axlora_port = 3;
+        let mut forms = radio_link_forms(&tnc, "", 9600, "127.0.0.1", "8100");
+        assert!(!forms[0].axlora_probe);
+        assert!(forms[1].axlora_probe);
+        forms[0].axlora_probe = true;
+        let before = forms.clone();
+        forms[0].port_name = "COM4".into();
+        forms[1].alias = "new".into();
+        clear_changed_axlora_probes(&before, &mut forms);
+        assert!(!forms[0].axlora_probe);
+        assert!(forms[1].axlora_probe);
+    }
 }
 
 fn port_menu_label(ports: &[DetectedPort], selected: &str) -> String {

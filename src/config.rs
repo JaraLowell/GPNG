@@ -1144,8 +1144,12 @@ fn links_toml(links: &[TncLink]) -> String {
                 .map(u8::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
+            let axlora = link
+                .axlora_probe
+                .map(|enabled| format!(", axlora_probe = {enabled}"))
+                .unwrap_or_default();
             format!(
-                "{{ protocol = {}, ports = [{ports}], transport = {}, serial_port = {}, baud = {}, tcp_host = {}, tcp_port = {}, alias = {} }}",
+                "{{ protocol = {}, ports = [{ports}], transport = {}, serial_port = {}, baud = {}, tcp_host = {}, tcp_port = {}, alias = {}{axlora} }}",
                 toml_string(&link.protocol),
                 toml_string(&link.transport),
                 toml_string(&link.serial_port),
@@ -1904,14 +1908,14 @@ mod modem_name_tests {
         let old = super::Config::from_toml_file(&path).unwrap();
         assert!(!old.tnc.kiss_axlora_probe);
         assert_eq!(old.tnc.kiss_axlora_port, 0);
-        assert_eq!(old.tnc.axlora_control_port(), None);
+        assert_eq!(old.tnc.axlora_control_ports(), Vec::<u8>::new());
         let mut cfg = old;
         cfg.tnc.kiss_axlora_probe = true;
-        assert_eq!(cfg.tnc.axlora_control_port(), Some(0));
+        assert_eq!(cfg.tnc.axlora_control_ports(), vec![0]);
         cfg.persist_radio(&path).unwrap();
         let saved = super::Config::from_toml_file(&path).unwrap();
         assert!(saved.tnc.kiss_axlora_probe);
-        assert_eq!(saved.tnc.axlora_control_port(), Some(0));
+        assert_eq!(saved.tnc.axlora_control_ports(), vec![0]);
 
         cfg.tnc.protocol = "tfpcx".into();
         cfg.tnc.kiss_axlora_port = 0;
@@ -1927,14 +1931,24 @@ mod modem_name_tests {
                 ..super::TncLink::default()
             },
         ];
-        assert_eq!(cfg.tnc.axlora_control_port(), Some(0));
+        assert_eq!(cfg.tnc.axlora_control_ports(), vec![0]);
         cfg.tnc.kiss_axlora_port = 1;
-        assert_eq!(cfg.tnc.axlora_control_port(), None);
+        assert!(cfg.tnc.axlora_control_ports().is_empty());
         cfg.tnc.kiss_axlora_port = 2;
-        assert_eq!(cfg.tnc.axlora_control_port(), Some(2));
+        assert_eq!(cfg.tnc.axlora_control_ports(), vec![2]);
         cfg.persist_radio(&path).unwrap();
         let saved = super::Config::from_toml_file(&path).unwrap();
         assert_eq!(saved.tnc.kiss_axlora_port, 2);
+        cfg.tnc.links[0].axlora_probe = Some(true);
+        cfg.tnc.links[1].axlora_probe = Some(true);
+        assert_eq!(cfg.tnc.axlora_control_ports(), vec![2, 0]);
+        cfg.persist_radio(&path).unwrap();
+        let saved = super::Config::from_toml_file(&path).unwrap();
+        assert_eq!(saved.tnc.axlora_control_ports(), vec![2, 0]);
+        cfg.tnc.links[0].axlora_probe = Some(false);
+        assert_eq!(cfg.tnc.axlora_control_ports(), vec![0]);
+        cfg.tnc.links[1].protocol = "wa8ded".into();
+        assert!(cfg.tnc.axlora_control_ports().is_empty());
         std::fs::remove_file(path).unwrap();
     }
 }
@@ -2103,6 +2117,8 @@ pub struct TncLink {
     /// Name shown on the monitor and in `//MHeard`. `fm` keeps `fm` / `fm1`.
     /// At most four letters or digits (`Lora`, `70cm`, `cb27`).
     pub alias: String,
+    /// Opt in per KISS modem; absent retains the legacy global selection.
+    pub axlora_probe: Option<bool>,
 }
 
 impl Default for TncConfig {
@@ -2174,6 +2190,7 @@ impl Default for TncLink {
             tcp_host: "127.0.0.1".into(),
             tcp_port: 8100,
             alias: "fm".into(),
+            axlora_probe: None,
         }
     }
 }
@@ -2299,23 +2316,23 @@ impl TncConfig {
         }
     }
 
-    /// Logical radio that may receive AXLoRaTNC control, if probing is opted in.
-    /// Single KISS always uses port 0. TFPCX uses the flagged radio port.
-    pub fn axlora_control_port(&self) -> Option<u8> {
-        if !self.kiss_axlora_probe {
-            return None;
-        }
+    /// Logical radio for each modem explicitly opted in to AXLoRaTNC control.
+    pub fn axlora_control_ports(&self) -> Vec<u8> {
         match self.protocol_kind() {
-            HostProtocol::Kiss => Some(0),
+            HostProtocol::Kiss if self.kiss_axlora_probe => vec![0],
             HostProtocol::Tfpcx => self
                 .links
                 .iter()
-                .any(|link| {
-                    link.protocol.eq_ignore_ascii_case("kiss")
-                        && link.ports.first() == Some(&self.kiss_axlora_port)
+                .filter_map(|link| {
+                    let port = *link.ports.first()?;
+                    let enabled = link
+                        .axlora_probe
+                        .unwrap_or(self.kiss_axlora_probe && port == self.kiss_axlora_port);
+                    (link.is_enabled() && link.protocol.eq_ignore_ascii_case("kiss") && enabled)
+                        .then_some(port)
                 })
-                .then_some(self.kiss_axlora_port),
-            _ => None,
+                .collect(),
+            _ => Vec::new(),
         }
     }
 

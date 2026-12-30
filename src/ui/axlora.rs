@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -63,6 +64,17 @@ impl Axlora {
             ..Self::default()
         };
     }
+}
+
+pub(super) fn receive_on<'a>(
+    radios: &'a mut BTreeMap<u8, Axlora>,
+    port: u8,
+    payload: &[u8],
+    tx: &mpsc::Sender<TncCommand>,
+) -> Option<&'a Axlora> {
+    let radio = radios.get_mut(&port)?;
+    radio.receive(payload, tx);
+    Some(radio)
 }
 
 #[cfg(test)]
@@ -265,6 +277,70 @@ mod tests {
         client.discover(&tx, 3, "N0CALL");
         assert_eq!(request(&mut rx).0, 3);
         assert_eq!(client.port, 3);
+    }
+
+    #[test]
+    fn simultaneous_radios_keep_replies_writes_and_disconnects_separate() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut radios = BTreeMap::new();
+        radios
+            .entry(1)
+            .or_insert_with(Axlora::default)
+            .discover(&tx, 1, "N0CALL");
+        radios
+            .entry(3)
+            .or_insert_with(Axlora::default)
+            .discover(&tx, 3, "N0CALL");
+        let (first_port, first_probe) = request(&mut rx);
+        let (second_port, second_probe) = request(&mut rx);
+        assert_eq!((first_port, second_port), (1, 3));
+        assert_eq!(&first_probe[11..13], &second_probe[11..13]);
+
+        let discovery = r#"{"product":"AXLoRaTNC","protocol":1,"maxReply":2048}"#;
+        assert!(receive_on(&mut radios, 2, &reply(&first_probe, 0, 0, discovery), &tx).is_none());
+        receive_on(&mut radios, 3, &reply(&second_probe, 0, 0, discovery), &tx);
+        receive_on(&mut radios, 1, &reply(&first_probe, 0, 0, discovery), &tx);
+        let (second_port, second_call) = request(&mut rx);
+        let (first_port, first_call) = request(&mut rx);
+        assert_eq!((second_port, first_port), (3, 1));
+        receive_on(&mut radios, 1, &reply(&first_call, 0, 0, "OK"), &tx);
+        receive_on(&mut radios, 3, &reply(&second_call, 0, 0, "OK"), &tx);
+        let (first_port, first_get) = request(&mut rx);
+        let (second_port, second_get) = request(&mut rx);
+        assert_eq!((first_port, second_port), (1, 3));
+        receive_on(
+            &mut radios,
+            3,
+            &reply(&second_get, 0, 0, &snapshot().replace("433.775", "869.4")),
+            &tx,
+        );
+        receive_on(&mut radios, 1, &reply(&first_get, 0, 0, snapshot()), &tx);
+        assert!(radios[&1]
+            .values
+            .iter()
+            .any(|(key, value)| key == "frequency" && value == "433.775"));
+        assert!(radios[&3]
+            .values
+            .iter()
+            .any(|(key, value)| key == "frequency" && value == "869.4"));
+
+        radios.get_mut(&1).unwrap().set(&tx, "power", "10");
+        radios.get_mut(&3).unwrap().set(&tx, "power", "11");
+        let (first_port, first_set) = request(&mut rx);
+        let (second_port, second_set) = request(&mut rx);
+        assert_eq!((first_port, second_port), (1, 3));
+        assert_eq!(&first_set[15..], b"config set 1 power 10");
+        assert_eq!(&second_set[15..], b"config set 1 power 11");
+        radios.get_mut(&1).unwrap().reset();
+        receive_on(
+            &mut radios,
+            3,
+            &reply(&second_set, 0, 0, "@AXL 1 {\"ok\":true}"),
+            &tx,
+        );
+        assert_eq!(request(&mut rx).0, 3);
+        assert!(!radios[&1].verified);
+        assert!(radios[&3].verified && radios[&3].busy());
     }
 }
 
