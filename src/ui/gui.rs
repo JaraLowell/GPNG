@@ -9718,37 +9718,163 @@ impl GpGuiApp {
                         .color(Color32::BLACK),
                 );
             }
-            for (field, label) in super::axlora::FIELDS {
-                if let Some((_, value)) = self
-                    .axlora
-                    .values
-                    .iter_mut()
-                    .find(|(name, _)| name == field)
-                {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(
-                            RichText::new(label)
-                                .font(font.clone())
-                                .color(Color32::BLACK),
-                        );
-                        ui.add_enabled_ui(!busy, |ui| {
-                            retro::field_slim(
-                                ui,
-                                value,
-                                95.0,
-                                "",
-                                Color32::from_rgb(168, 168, 168),
-                                16,
-                                font.clone(),
-                            );
-                        });
-                        if !busy && retro::button(ui, "Set", 64.0, 26.0, menu_font(16.0)) {
-                            write = Some((field.to_string(), value.clone()));
+            let cell_w = (row_w - 12.0) / 2.0;
+            let rows = [
+                [
+                    ("frequency", "Frequency (MHz)"),
+                    ("bandwidth", "Bandwidth (kHz)"),
+                ],
+                [("sf", "Spreading factor"), ("cr", "Coding rate")],
+                [("power", "TX power (dBm)"), ("duty", "Duty cycle (%)")],
+                [
+                    ("correction", "Correction (kHz)"),
+                    ("guard", "Duty-cycle guard"),
+                ],
+            ];
+            egui::Grid::new("axlora_radio_fields")
+                .num_columns(2)
+                .spacing([12.0, 10.0])
+                .show(ui, |ui| {
+                    for row in rows {
+                        for (field, label) in row {
+                            ui.vertical(|ui| {
+                                ui.set_min_width(cell_w);
+                                if field == "correction" && self.axlora.chip != "SX1276" {
+                                    return;
+                                }
+                                if let Some((_, value)) = self
+                                    .axlora
+                                    .values
+                                    .iter_mut()
+                                    .find(|(name, _)| name == field)
+                                {
+                                    let label_response = ui.label(
+                                        RichText::new(label)
+                                            .font(menu_font(15.0))
+                                            .color(Color32::BLACK),
+                                    );
+                                    if field == "duty" {
+                                        label_response.on_hover_text(
+                                            "Maximum airtime in the rolling 60-minute window (0.0001–100%).",
+                                        );
+                                    } else if field == "guard" {
+                                        label_response.on_hover_text(
+                                            "Enable or disable the airtime limit. Disable only for lab testing.",
+                                        );
+                                    }
+                                    if field == "guard" {
+                                        let enabled = value == "true";
+                                        ui.add_enabled_ui(!busy, |ui| {
+                                            if retro::button(
+                                                ui,
+                                                if enabled { "ON" } else { "OFF" },
+                                                64.0,
+                                                26.0,
+                                                menu_font(16.0),
+                                            ) {
+                                                write = Some((
+                                                    field.to_string(),
+                                                    (!enabled).to_string(),
+                                                ));
+                                            }
+                                        });
+                                    } else {
+                                        let options: &[&str] = match field {
+                                            "bandwidth" => &[
+                                                "7.8", "10.4", "15.6", "20.8", "31.25", "62.5",
+                                                "125", "250", "500",
+                                            ],
+                                            "sf" => &["6", "7", "8", "9", "10", "11", "12"],
+                                            "cr" => &["4/5", "4/6", "4/7", "4/8"],
+                                            _ => &[],
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            if options.is_empty() {
+                                                ui.add_enabled_ui(!busy, |ui| {
+                                                    retro::field_slim(
+                                                        ui,
+                                                        value,
+                                                        132.0,
+                                                        "",
+                                                        Color32::from_rgb(168, 168, 168),
+                                                        16,
+                                                        font.clone(),
+                                                    );
+                                                });
+                                            } else {
+                                                let selected_value = value.clone();
+                                                ui.add_enabled_ui(!busy, |ui| {
+                                                    ui.allocate_ui(
+                                                        egui::Vec2::new(132.0, 26.0),
+                                                        |ui| {
+                                                            name_selector(
+                                                                ui,
+                                                                &format!("axlora_{field}"),
+                                                                &selected_value,
+                                                                |ui| {
+                                                                    for option in
+                                                                        options.iter().copied()
+                                                                    {
+                                                                        let selected = if field
+                                                                            == "bandwidth"
+                                                                        {
+                                                                            match (
+                                                                                selected_value
+                                                                                    .parse::<f64>(),
+                                                                                option
+                                                                                    .parse::<f64>(),
+                                                                            ) {
+                                                                                (
+                                                                                    Ok(current),
+                                                                                    Ok(candidate),
+                                                                                ) => {
+                                                                                    (current
+                                                                                        - candidate)
+                                                                                        .abs()
+                                                                                        < 0.0001
+                                                                                }
+                                                                                _ => false,
+                                                                            }
+                                                                        } else {
+                                                                            selected_value.as_str()
+                                                                                == option
+                                                                        };
+                                                                        if name_select_row(
+                                                                            ui, option, selected,
+                                                                            false,
+                                                                        )
+                                                                        .clicked()
+                                                                        {
+                                                                            value.clear();
+                                                                            value.push_str(option);
+                                                                        }
+                                                                    }
+                                                                },
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                            }
+                                            if !busy
+                                                && retro::button(
+                                                    ui,
+                                                    "Set",
+                                                    54.0,
+                                                    26.0,
+                                                    menu_font(16.0),
+                                                )
+                                            {
+                                                write = Some((field.to_string(), value.clone()));
+                                            }
+                                        });
+                                    }
+                                }
+                            });
                         }
-                    });
-                }
-            }
+                        ui.end_row();
+                    }
+                });
             if !self.axlora.message.is_empty() {
                 ui.label(
                     RichText::new(&self.axlora.message)
@@ -12766,7 +12892,8 @@ impl GpGuiApp {
             if self.axlora.verified && self.axlora.port == port {
                 return;
             }
-            self.axlora.discover(&self.cmd_tx, port);
+            let mycall = self.cfg.primary_mycall().to_owned();
+            self.axlora.discover(&self.cmd_tx, port, &mycall);
         } else {
             self.axlora.reset();
         }

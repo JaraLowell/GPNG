@@ -11,18 +11,21 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// Radio writes apply the setting, save it, and only then answer. That pause
 /// is longer than a discovery or snapshot read, especially on KISS TCP.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-pub(super) const FIELDS: [(&str, &str); 6] = [
+pub(super) const FIELDS: [(&str, &str); 8] = [
     ("frequency", "Frequency (MHz)"),
     ("bandwidth", "Bandwidth (kHz)"),
     ("sf", "Spreading factor"),
-    ("cr", "Coding rate (5–8)"),
+    ("cr", "Coding rate"),
     ("power", "Power (dBm)"),
+    ("duty", "Duty cycle (%)"),
+    ("guard", "Duty-cycle guard"),
     ("correction", "Correction (kHz)"),
 ];
 
 #[derive(Clone, Debug)]
 enum Operation {
     Discover,
+    Callsign,
     Get,
     Set(String),
 }
@@ -49,6 +52,7 @@ pub(super) struct Axlora {
     pub values: Vec<(String, String)>,
     pub message: String,
     max_reply: usize,
+    mycall: String,
 }
 
 impl Axlora {
@@ -86,7 +90,7 @@ mod tests {
         tx: &mpsc::Sender<TncCommand>,
         rx: &mut mpsc::Receiver<TncCommand>,
     ) -> Vec<u8> {
-        client.discover(tx, 0);
+        client.discover(tx, 0, "N0CALL");
         let (port, probe) = request(rx);
         assert_eq!(port, 0);
         client.receive(
@@ -99,11 +103,15 @@ mod tests {
             tx,
         );
         assert!(client.verified);
+        let (port, callsign) = request(rx);
+        assert_eq!(port, 0);
+        assert_eq!(&callsign[15..], b"callsign N0CALL\n");
+        client.receive(&reply(&callsign, 0, 0, "OK"), tx);
         request(rx).1
     }
 
     fn snapshot() -> &'static str {
-        r#"@AXL 1 {"schema":1,"board":"heltec_v4","chip":"SX1262","maxPower":22,"build":"test","settings":{"frequency":433.775,"bandwidth":125.0,"sf":9,"cr":5,"power":12}}"#
+        r#"@AXL 1 {"schema":1,"board":"heltec_v4","chip":"SX1262","maxPower":22,"build":"test","settings":{"frequency":433.775,"bandwidth":125.0,"sf":9,"cr":5,"power":12,"duty":9.5,"guard":true}}"#
     }
 
     #[test]
@@ -118,15 +126,27 @@ mod tests {
         assert!(client.values.is_empty());
         client.receive(&reply(&get, 1, 0, &text[split..]), &tx);
         assert_eq!(client.board, "heltec v4");
-        assert_eq!(client.values.len(), 5);
+        assert_eq!(client.values.len(), 7);
         assert!(!client.values.iter().any(|(name, _)| name == "correction"));
+        assert!(client
+            .values
+            .iter()
+            .any(|(name, value)| name == "duty" && value == "9.5"));
+        assert!(client
+            .values
+            .iter()
+            .any(|(name, value)| name == "guard" && value == "true"));
+        assert!(client
+            .values
+            .iter()
+            .any(|(name, value)| name == "cr" && value == "4/5"));
     }
 
     #[test]
     fn rejects_stale_and_out_of_order_chunks() {
         let (tx, mut rx) = mpsc::channel(8);
         let mut client = Axlora::default();
-        client.discover(&tx, 0);
+        client.discover(&tx, 0, "N0CALL");
         let probe = request(&mut rx).1;
         let mut stale = reply(
             &probe,
@@ -142,6 +162,20 @@ mod tests {
         assert!(!client.verified);
         assert!(!client.busy());
         assert!(client.message.contains("malformed"));
+    }
+
+    #[test]
+    fn coding_rate_uses_fraction_in_ui_and_firmware_value_in_command() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut client = Axlora::default();
+        let get = discovered(&mut client, &tx, &mut rx);
+        client.receive(&reply(&get, 0, 0, snapshot()), &tx);
+        assert!(client
+            .values
+            .iter()
+            .any(|(name, value)| name == "cr" && value == "4/5"));
+        client.set(&tx, "cr", "4/5");
+        assert_eq!(&request(&mut rx).1[15..], b"config set 1 cr 5");
     }
 
     #[test]
@@ -171,8 +205,16 @@ mod tests {
         assert_eq!(&get[15..], b"config get 1");
         client.receive(&reply(&get, 0, 0, snapshot()), &tx);
         assert!(!client.busy());
+        client.set(&tx, "guard", "false");
+        let set = request(&mut rx).1;
+        assert_eq!(&set[15..], b"config set 1 guard false");
+        client.receive(&reply(&set, 0, 0, "\r\n@AXL 1 {\"ok\":true}\r\n"), &tx);
+        let get = request(&mut rx).1;
+        client.receive(&reply(&get, 0, 0, snapshot()), &tx);
+        client.set(&tx, "duty", "1.5");
+        assert_eq!(&request(&mut rx).1[15..], b"config set 1 duty 1.5");
         client.set(&tx, "power", "15");
-        let _set = request(&mut rx);
+        assert!(client.message.contains("busy"));
         client.pending.as_mut().unwrap().deadline = Instant::now() - Duration::from_secs(1);
         client.tick(&tx);
         assert!(client.message.contains("outcome may be unknown"));
@@ -192,6 +234,9 @@ mod tests {
         client.receive(&reply(&get, 0, 0, snapshot()), &tx);
         client.set(&tx, "sf", "9.5");
         assert!(client.message.contains("integer"));
+        assert!(rx.try_recv().is_err());
+        client.set(&tx, "guard", "1");
+        assert!(client.message.contains("valid"));
         assert!(rx.try_recv().is_err());
     }
 
@@ -217,17 +262,18 @@ mod tests {
     fn commands_keep_the_flagged_radio_port() {
         let (tx, mut rx) = mpsc::channel(8);
         let mut client = Axlora::default();
-        client.discover(&tx, 3);
+        client.discover(&tx, 3, "N0CALL");
         assert_eq!(request(&mut rx).0, 3);
         assert_eq!(client.port, 3);
     }
 }
 
 impl Axlora {
-    pub fn discover(&mut self, tx: &mpsc::Sender<TncCommand>, port: u8) {
+    pub fn discover(&mut self, tx: &mpsc::Sender<TncCommand>, port: u8, mycall: &str) {
         self.reset();
         self.port = port;
         self.max_reply = LIMIT;
+        self.mycall = mycall.to_owned();
         self.send(tx, Operation::Discover, "");
     }
 
@@ -246,25 +292,41 @@ impl Axlora {
             self.message = "Cannot write this field while the radio is unavailable or busy".into();
             return;
         }
-        let number = match serde_json::from_str::<Value>(value.trim()) {
-            Ok(Value::Number(n))
-                if !matches!(field, "sf" | "cr" | "power") || n.as_i64().is_some() =>
+        let raw_value = if field == "cr" {
+            match value.trim() {
+                "4/5" => "5",
+                "4/6" => "6",
+                "4/7" => "7",
+                "4/8" => "8",
+                value => value,
+            }
+        } else {
+            value.trim()
+        };
+        let parsed = serde_json::from_str::<Value>(raw_value);
+        let encoded = match (field, parsed) {
+            ("guard", Ok(value @ Value::Bool(_))) => value.to_string(),
+            (_, Ok(Value::Number(n)))
+                if field != "guard"
+                    && (!matches!(field, "sf" | "cr" | "power") || n.as_i64().is_some()) =>
             {
-                n
+                n.to_string()
             }
             _ => {
                 self.message = format!(
-                    "{field}: enter a valid {}number",
-                    if matches!(field, "sf" | "cr" | "power") {
-                        "integer "
+                    "{field}: enter a valid {}",
+                    if field == "guard" {
+                        "true/false value"
+                    } else if matches!(field, "sf" | "cr" | "power") {
+                        "integer number"
                     } else {
-                        ""
+                        "number"
                     }
                 );
                 return;
             }
         };
-        let command = format!("config set 1 {field} {number}");
+        let command = format!("config set 1 {field} {encoded}");
         self.message.clear();
         self.send(tx, Operation::Set(field.to_owned()), &command);
     }
@@ -274,7 +336,11 @@ impl Axlora {
             self.message = "AXLoRaTNC is busy".into();
             return;
         }
-        if command.len() > 240 || !command.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        if command.len() > 240
+            || !command.bytes().enumerate().all(|(index, byte)| {
+                (0x20..=0x7e).contains(&byte) || (byte == b'\n' && index + 1 == command.len())
+            })
+        {
             self.message = "Invalid AXLoRaTNC command".into();
             return;
         }
@@ -367,7 +433,14 @@ impl Axlora {
         let result = self.complete(&p);
         match result {
             Ok(()) => match p.op {
-                Operation::Discover => self.refresh(tx),
+                Operation::Discover => {
+                    let command = format!("callsign {}\n", self.mycall);
+                    self.send(tx, Operation::Callsign, &command);
+                    if !self.busy() {
+                        self.refresh(tx);
+                    }
+                }
+                Operation::Callsign => self.refresh(tx),
                 Operation::Set(_) => {
                     self.values.clear();
                     self.refresh(tx);
@@ -378,6 +451,8 @@ impl Axlora {
                 self.message = format!("AXLoRaTNC {:?}: {error}", p.op);
                 if matches!(p.op, Operation::Set(_)) {
                     self.values.clear();
+                    self.refresh(tx);
+                } else if matches!(p.op, Operation::Callsign) {
                     self.refresh(tx);
                 } else if matches!(p.op, Operation::Get) {
                     self.values.clear();
@@ -395,6 +470,8 @@ impl Axlora {
             if matches!(p.op, Operation::Set(_)) {
                 self.values.clear();
                 self.refresh(tx);
+            } else if matches!(p.op, Operation::Callsign) {
+                self.refresh(tx);
             } else if matches!(p.op, Operation::Get) {
                 self.values.clear();
             }
@@ -405,6 +482,9 @@ impl Axlora {
         let text = std::str::from_utf8(&p.bytes)
             .map_err(|e| e.to_string())?
             .trim();
+        if matches!(p.op, Operation::Callsign) {
+            return Ok(());
+        }
         if matches!(p.op, Operation::Discover) {
             let json: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
             if json["product"] != "AXLoRaTNC" || json["protocol"] != 1 {
@@ -446,11 +526,25 @@ impl Axlora {
             if field == "correction" && chip != "SX1276" {
                 continue;
             }
-            let number = settings
-                .get(field)
-                .and_then(Value::as_number)
-                .ok_or_else(|| format!("missing or invalid {field}"))?;
-            values.push((field.to_string(), number.to_string()));
+            let value = if field == "guard" {
+                settings
+                    .get(field)
+                    .and_then(Value::as_bool)
+                    .map(|v| v.to_string())
+            } else if field == "cr" {
+                settings
+                    .get(field)
+                    .and_then(Value::as_u64)
+                    .filter(|rate| (5..=8).contains(rate))
+                    .map(|rate| format!("{}/{}", rate - 1, rate))
+            } else {
+                settings
+                    .get(field)
+                    .and_then(Value::as_number)
+                    .map(|number| number.to_string())
+            }
+            .ok_or_else(|| format!("missing or invalid {field}"))?;
+            values.push((field.to_string(), value));
         }
         self.board = board.replace('_', " ");
         self.chip = chip.into();
